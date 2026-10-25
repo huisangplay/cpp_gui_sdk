@@ -399,6 +399,25 @@ namespace detail {
         return px / Scale();
     }
 
+    // A control-ID allocator, for the owner-draw controls.
+    //
+    // Win32 delivers WM_DRAWITEM to the PARENT of an owner-draw control and
+    // puts the control's ID in the message's wParam. An ID of 0 — which is
+    // what CreateWindowExW hands out when hMenu is nullptr — makes wParam
+    // useless for telling several owner-draw controls apart.
+    //
+    // The IDs only have to be unique among the siblings of one parent, so
+    // a plain counter is enough. thread_local for the same reason
+    // g_dpiScale is: widgets may be created on a worker thread, and each
+    // thread has its own window tree.
+    //
+    // The base is 0x8000 to stay clear of the ranges the SDK already uses
+    // for WM_COMMAND dispatch: StatusBar 100-200, Toolbar 3000+, MenuBar
+    // 5000+. A control id of 0 is reserved by Win32 (it means "no id"),
+    // which is exactly the value that broke owner-draw before.
+    inline thread_local int g_nextControlId = 0x8000;
+    inline int NextControlId() { return ++g_nextControlId; }
+
     // A DIP rectangle converted to physical pixels, ready to be handed to
     // CreateWindowExW (which takes x, y, w, h as four separate ints).
     //
@@ -465,7 +484,31 @@ namespace detail {
 //   void OnBtnClick(const gui::ClickEvent& e) { ... }
 //   btn.onClick.connect(OnBtnClick);
 
-struct ClickEvent  { Widget* sender = nullptr; Point screenPos{}; uint8_t modifiers = 0; };
+// The modifier keys that were held down when an event was produced.
+//
+// The values ARE the Win32 MK_* bits, so a handler can test them with the
+// constants the platform already defines:
+//
+//     if (e.modifiers & MK_CONTROL) { /* Ctrl was held */ }
+//
+// They are spelled out here because the SDK did not define its own
+// constants for this, which left the field awkward to use in practice — the
+// only way to test it was to write the raw number.
+//
+// MK_MENU is 0x4000, which does not fit in a byte — that is why the
+// modifier field is a uint16_t and not a uint8_t. MinGW's winuser.h does
+// not define MK_MENU at all (the Windows SDK's own headers do), so the
+// value is written out here; it is the same number either way.
+enum Modifier : uint16_t {
+    ModifierLeft    = 0x0001,   // MK_LBUTTON
+    ModifierRight   = 0x0002,   // MK_RBUTTON
+    ModifierShift   = 0x0004,   // MK_SHIFT
+    ModifierControl = 0x0008,   // MK_CONTROL
+    ModifierMiddle  = 0x0010,   // MK_MBUTTON
+    ModifierAlt     = 0x4000,   // MK_MENU
+};
+
+struct ClickEvent  { Widget* sender = nullptr; Point screenPos{}; uint16_t modifiers = 0; };
 struct ChangeEvent { Widget* sender = nullptr; };
 struct SelectEvent { Widget* sender = nullptr; int index = -1; int subIndex = -1; };
 struct ScrollEvent { Widget* sender = nullptr; int value = 0; int code = 0; };
@@ -497,6 +540,57 @@ template<class T> struct Signal {
     bool empty() const { return handlers.empty(); }
     void disconnect() { handlers.clear(); }
 };
+
+namespace detail {
+    // The modifier keys held down at the moment of a click.
+    //
+    // Every event source in the SDK reports the state this way — the
+    // button's BN_CLICKED, the toolbar's command, a link's NM_CLICK, a
+    // menu item's command. None of those messages carries the modifier
+    // state itself:
+    //
+    //   * A WM_COMMAND carries the notification code and the command id,
+    //     not the key state.
+    //   * A menu command carries no position and no key state at all.
+    //
+    // GetKeyState is therefore the one source that works for all of them.
+    // It reports the keys as they are WHILE the message is being
+    // dispatched, which is exactly the state the user was in when they
+    // triggered the event — the notification is dispatched synchronously
+    // from the mouse message, before the user can release a key.
+    //
+    // The MK_* bits are used verbatim, so `Modifier::ModifierControl` is
+    // MK_CONTROL and a handler can also compare against the Win32
+    // constants directly.
+    inline uint16_t CurrentModifiers() {
+        uint16_t m = 0;
+        if (::GetKeyState(VK_SHIFT)   & 0x8000) m |= ModifierShift;
+        if (::GetKeyState(VK_CONTROL) & 0x8000) m |= ModifierControl;
+        if (::GetKeyState(VK_MENU)    & 0x8000) m |= ModifierAlt;
+        if (::GetKeyState(VK_LBUTTON) & 0x8000) m |= ModifierLeft;
+        if (::GetKeyState(VK_RBUTTON) & 0x8000) m |= ModifierRight;
+        if (::GetKeyState(VK_MBUTTON) & 0x8000) m |= ModifierMiddle;
+        return m;
+    }
+
+    // The modifiers carried by a mouse message's key-state word.
+    //
+    // A mouse message puts the Shift / Control / Alt state at the instant
+    // the event was generated into the HIGH word of wParam. The values are
+    // the MK_* constants.
+    //
+    // MinGW's winuser.h does not define MK_MENU (the Windows SDK's own
+    // headers do), so the ALT bit is spelled out here rather than relying
+    // on the header — the same value either way.
+    inline uint16_t ModifiersFromKeyState(WPARAM keyState) {
+        const UINT ks = (UINT)HIWORD(keyState);
+        uint16_t m = 0;
+        if (ks & MK_SHIFT)   m |= ModifierShift;
+        if (ks & MK_CONTROL) m |= ModifierControl;
+        if (ks & ModifierAlt) m |= ModifierAlt;    // MK_MENU
+        return m;
+    }
+}
 
 // ───────────────────── Observable<T> ─────────────────────
 //
@@ -533,11 +627,81 @@ public:
 
     Observable() = default;
     explicit Observable(T v) : value_(std::move(v)) {}
+
+    // ── Copy ──────────────────────────────────────────────────────────────
+    //
+    // A copy gets a FRESH, EMPTY watcher table; the watchers stay with the
+    // Observable they were registered on.
+    //
+    // The default copy constructor would SHARE `shared_`, and that is a
+    // landmine in two separate ways:
+    //
+    //  1. ~Observable() clears the shared table. So destroying the original
+    //     silently orphaned the copy: the copy kept its value but stopped
+    //     notifying, and any `Binding` still holding a weak_ptr to that
+    //     table would later write `alive[id]` into an EMPTY vector — a heap
+    //     write out of bounds.
+    //
+    //  2. Two Observables that share a table have independent VALUES but a
+    //     shared set of watchers, so `a.set(1)` would fire watchers that
+    //     were registered against `b`. That is not what "a copy of the
+    //     value" means.
+    //
+    // Independent tables make the destruction of one Observable harmless to
+    // every other, which is the property the weak_ptr design exists for.
+    Observable(const Observable& o) : value_(o.value_) {}
+    Observable& operator=(const Observable& o) {
+        if (this != &o) {
+            value_ = o.value_;
+            // A table of our own. The old table's watchers stay with it —
+            // they were registered against that Observable, not against us.
+            shared_ = std::make_shared<WatcherMap>();
+        }
+        return *this;
+    }
+
+    // ── Move ──────────────────────────────────────────────────────────────
+    //
+    // The watcher table moves WITH the value, so the watchers registered
+    // against the moved-from Observable keep working — they now belong to
+    // the moved-to one. The moved-from Observable gets a fresh empty table
+    // so it stays usable instead of dereferencing a null shared_ptr.
+    Observable(Observable&& o) : value_(std::move(o.value_)) {
+        shared_ = std::move(o.shared_);
+        if (!shared_) shared_ = std::make_shared<WatcherMap>();
+        o.shared_ = std::make_shared<WatcherMap>();
+    }
+    Observable& operator=(Observable&& o) {
+        if (this != &o) {
+            value_ = std::move(o.value_);
+            shared_ = std::move(o.shared_);
+            if (!shared_) shared_ = std::make_shared<WatcherMap>();
+            o.shared_ = std::make_shared<WatcherMap>();
+        }
+        return *this;
+    }
+
     ~Observable() {
         if (shared_) {
+            // Mark the table orphaned so any unbind that runs later is a
+            // harmless no-op, and so a stray notify() does nothing.
+            //
+            // The vectors are deliberately NOT cleared here. Clearing them
+            // would make every surviving `Binding`'s unbind index into an
+            // empty vector:
+            //
+            //     sp->alive[id] = false;   // id >= alive.size()
+            //     sp->slots[id] = nullptr;
+            //
+            // which is a heap write past the end of both vectors. The
+            // table object is kept alive by the shared_ptr, so a Binding's
+            // weak_ptr can still lock it long after the Observable died.
+            //
+            // Leaving the vectors intact keeps every slot index valid, so
+            // the unbind's write stays in bounds. The closures are released
+            // just as promptly anyway: the table dies with the last
+            // shared_ptr, which is this Observable's.
             shared_->orphaned = true;
-            shared_->slots.clear();
-            shared_->alive.clear();
         }
     }
 
@@ -567,9 +731,12 @@ public:
     }
     void disconnect(int id) {
         if (shared_->orphaned) return;   // Observable already destroyed — no-op
-        if (id < 0 || id >= (int)shared_->alive.size()) return;
-        shared_->alive[id] = false;
-        shared_->slots[id] = nullptr;   // also release the closure's captures
+        if (id < 0) return;
+        // Both vectors are indexed, so BOTH have to be in range. They are
+        // kept the same length by connect(), but a defensive check on each
+        // keeps a mismatch from turning into an out-of-bounds write.
+        if (id < (int)shared_->alive.size()) shared_->alive[id] = false;
+        if (id < (int)shared_->slots.size()) shared_->slots[id] = nullptr;
     }
 
     // Snapshot the watcher closures before iterating. A watcher that
@@ -580,11 +747,51 @@ public:
     // handler that disconnects itself during this same notify() is honoured
     // immediately (its slot is skipped) — without paying for a second
     // vector allocation on every set().
+    //
+    // TWO things have to be kept alive across the loop, and both used to
+    // dangle:
+    //
+    //   * The WatcherMap. A watcher is allowed to destroy the Observable it
+    //     is watching — deleting the Observable releases its `shared_`, so
+    //     `shared_->alive[i]` in the next iteration read freed memory.
+    //     Holding a local copy of the shared_ptr keeps the map alive until
+    //     the loop is done, and the map's own `orphaned` flag then makes the
+    //     remaining slots no-ops.
+    //
+    //   * The VALUE. The handlers are called with `value_`, which lives in
+    //     the Observable. If a handler destroys the Observable, every later
+    //     handler would be handed a reference to a destroyed object. The
+    //     value is copied into a local first, so the reference stays valid
+    //     for the whole dispatch.
     void notify() {
         if (shared_->orphaned) return;
-        std::vector<std::function<void(const T&)>> snap = shared_->slots;
-        for (size_t i = 0; i < snap.size(); ++i) {
-            if (shared_->alive[i] && snap[i]) snap[i](value_);
+        // Keep the map alive for the duration of the dispatch.
+        std::shared_ptr<WatcherMap> map = shared_;
+        std::vector<std::function<void(const T&)>> snap = map->slots;
+        // Keep the value alive for the duration of the dispatch.
+        //
+        // The handlers are called with a reference to the Observable's own
+        // value, so a handler that destroys the Observable would leave every
+        // LATER handler holding a reference to a destroyed object. Copying the
+        // value into a local keeps the reference valid for the whole
+        // dispatch.
+        //
+        // A move-only T cannot be copied, so the copy is conditional — for
+        // those the value is passed by reference as before.
+        if constexpr (std::is_copy_constructible_v<T>) {
+            T v = value_;
+            for (size_t i = 0; i < snap.size(); ++i) {
+                // `alive` may have shrunk if the Observable was destroyed
+                // mid-dispatch (the destructor clears it), so the index is
+                // range-checked before every access.
+                if (i >= map->alive.size()) break;
+                if (map->alive[i] && snap[i]) snap[i](v);
+            }
+        } else {
+            for (size_t i = 0; i < snap.size(); ++i) {
+                if (i >= map->alive.size()) break;
+                if (map->alive[i] && snap[i]) snap[i](value_);
+            }
         }
     }
 };
@@ -892,31 +1099,71 @@ struct Widget {
     template<class T, class F>
     Widget& watch(Observable<T>* obs, F&& apply) {
         if (!obs) return *this;
-        int id = obs->connect(std::forward<F>(apply));
-        // Apply the current value so the widget starts in sync. The
-        // closure that was just stored is invoked directly — keeping a
-        // second copy of the caller's lambda just for this one call
-        // would duplicate the caller's captured state.
-        if (id >= 0 && id < (int)obs->shared_->slots.size() &&
-            obs->shared_->slots[id]) {
-            obs->shared_->slots[id](obs->get());
+        // Take a STRONG reference to the watcher table before the
+        // caller's callback runs. The callback is the caller's own code
+        // and is free to destroy the Observable — "the model is gone, so
+        // tear the view down" is a perfectly reasonable thing for it to
+        // do. After that, `obs` is a dangling pointer and reading
+        // `obs->shared_` or `obs->get()` is a use-after-free.
+        //
+        // The old code read `obs->shared_` again AFTER invoking the
+        // callback, which is exactly the use-after-free.
+        auto map = obs->shared_;
+
+        // Copy the current value BEFORE the callback runs, for the same
+        // reason: the value has to stay valid for the duration of the
+        // call even if the callback destroys the Observable that holds it.
+        //
+        // A move-only T cannot be copied, so it is passed by reference —
+        // that is the caller's own value, and the caller is the one who
+        // destroyed it.
+        if constexpr (std::is_copy_constructible_v<T>) {
+            T current = obs->get();
+            int id = obs->connect(std::forward<F>(apply));
+            // Apply the current value so the widget starts in sync. The
+            // closure that was just stored is invoked directly — keeping a
+            // second copy of the caller's lambda just for this one call
+            // would duplicate the caller's captured state.
+            if (id >= 0 && id < (int)map->slots.size() && map->slots[id]) {
+                map->slots[id](current);
+            }
+            binds_.push_back(MakeBinding<T>(map, id));
+            return *this;
+        } else {
+            int id = obs->connect(std::forward<F>(apply));
+            if (id >= 0 && id < (int)map->slots.size() && map->slots[id]) {
+                map->slots[id](obs->get());
+            }
+            binds_.push_back(MakeBinding<T>(map, id));
+            return *this;
         }
-        std::weak_ptr<typename Observable<T>::WatcherMap> weak = obs->shared_;
+    }
+
+    // Builds the Binding that removes a watcher slot when the widget dies.
+    //
+    // The slot index has to stay valid for the whole lifetime of the
+    // binding, so the unbind checks it against the table's current size
+    // before every write:
+    //
+    //     sp->alive[id] = false;
+    //     sp->slots[id] = nullptr;
+    //
+    // Writing past the end of either vector is a heap corruption. The
+    // table can be emptied out from under the binding — ~Observable used
+    // to clear the vectors — and a table that was rebuilt leaves `id`
+    // pointing past the end.
+    template<class T>
+    static Binding MakeBinding(const std::shared_ptr<typename Observable<T>::WatcherMap>& map, int id) {
+        std::weak_ptr<typename Observable<T>::WatcherMap> weak = map;
         Binding b;
-        // Clear the slot directly rather than going through
-        // Observable::disconnect(): the Observable may already be gone by
-        // the time this Binding is destroyed, and `weak` is the only handle
-        // left. Mirrors disconnect()'s bookkeeping (alive flag + release
-        // the closure) so a destroyed widget's captured state is freed
-        // instead of leaking for the Observable's lifetime.
         b.unbind = [weak, id] {
             if (auto sp = weak.lock()) {
-                sp->alive[id] = false;
-                sp->slots[id] = nullptr;
+                if (id < 0) return;
+                if (id < (int)sp->alive.size()) sp->alive[id] = false;
+                if (id < (int)sp->slots.size()) sp->slots[id] = nullptr;
             }
         };
-        binds_.push_back(std::move(b));
-        return *this;
+        return b;
     }
 
     // Convenience: bind a read-only mirror. `apply` is called when obs changes.
@@ -1174,8 +1421,20 @@ struct Grid : Widget {
             Add(std::forward<W>(w));
             if (!children.empty()) ptr = children.back().get();
         }
+        // A null child (an empty unique_ptr, or a null raw pointer) is
+        // simply not attached. Dereferencing it would be undefined
+        // behaviour — and the SDK does not use exceptions, so there was
+        // nothing to catch the mistake either.
         if (ptr) attach(*ptr, col, row, colSpan, rowSpan);
-        return *ptr;
+        // The return value is the ADDED CHILD (unlike Widget::Add, which
+        // returns the container).
+        //
+        // With no child there is nothing to return, and `Widget` is
+        // abstract so a dummy instance is not an option either. The grid
+        // itself is returned instead: it is a Widget, it is alive for as
+        // long as the caller could hold the reference, and its address
+        // tells the caller that nothing was added.
+        return ptr ? *ptr : static_cast<Widget&>(*this);
     }
 
     const wchar_t* kind() const override { return L"Grid"; }
@@ -1430,10 +1689,26 @@ struct TextEditBase : Widget {
 
     // ── selection (EM_SETSEL / EM_GETSEL / EM_REPLACESEL) ──
     void SelectAll() { if (hwnd) { int n = ::GetWindowTextLengthW(hwnd); ::SendMessageW(hwnd, EM_SETSEL, 0, n); } }
-    void SelectNone() { if (hwnd) ::SendMessageW(hwnd, EM_SETSEL, -1, 0); }
+    // Clear the selection and put the caret at the end of the text.
+    //
+    // EM_SETSEL's wParam of -1 does NOT mean "no selection" — it means
+    // "start at the end of the text", so EM_SETSEL(-1, 0) selects from the
+    // end back to the beginning, i.e. it SELECTS EVERYTHING. That is the
+    // opposite of what the name says.
+    //
+    // The way to have no selection at all is a collapsed caret: start and
+    // end at the same position.
+    void SelectNone() { if (hwnd) { int n = ::GetWindowTextLengthW(hwnd); ::SendMessageW(hwnd, EM_SETSEL, (WPARAM)n, (LPARAM)n); } }
     void Select(int start, int end) { if (hwnd) ::SendMessageW(hwnd, EM_SETSEL, start, end); }
-    int GetSelStart() const { return (int)(hwnd ? LOWORD(::SendMessageW(hwnd, EM_GETSEL, 0, 0)) : 0); }
-    int GetSelEnd()   const { return (int)(hwnd ? HIWORD(::SendMessageW(hwnd, EM_GETSEL, 0, 0)) : 0); }
+    // The selection offsets.
+    //
+    // EM_GETSEL packs the two offsets into the LRESULT as two 16-bit
+    // values. LOWORD/HIWORD read them as UNSIGNED, so an offset of -1
+    // (Win32's "no selection" marker) would come back as 65535. The
+    // casts to (short) put the sign back, so callers get the same numbers
+    // they passed to Select().
+    int GetSelStart() const { return (int)(short)LOWORD(hwnd ? ::SendMessageW(hwnd, EM_GETSEL, 0, 0) : 0); }
+    int GetSelEnd()   const { return (int)(short)HIWORD(hwnd ? ::SendMessageW(hwnd, EM_GETSEL, 0, 0) : 0); }
     void ReplaceSelection(const std::wstring& s) { if (hwnd) ::SendMessageW(hwnd, EM_REPLACESEL, TRUE, (LPARAM)s.c_str()); }
 
     // ── selected text (EM_GETSELTEXT) ──
@@ -1699,6 +1974,16 @@ struct Image : Widget {
       void SetImage(const std::wstring& path) {
         filePath = path;
         resourceName.clear();
+        // An empty path means "clear the image" — it must NOT be handed to
+        // Gdiplus::Image::FromFile. That call would fail (and log a GDI+
+        // error) for every clear, and it would leave the widget's source
+        // path empty, which is indistinguishable from the state where the
+        // caller never assigned a source at all.
+        if (path.empty()) {
+            gdiImage.reset();
+            if (hwnd) ::InvalidateRect(hwnd, nullptr, FALSE);
+            return;
+        }
         Gdiplus::Image* raw = Gdiplus::Image::FromFile(path.c_str());
         if (raw && raw->GetLastStatus() == Gdiplus::Ok) {
             gdiImage.reset(raw);
@@ -1706,6 +1991,10 @@ struct Image : Widget {
             gdiImage.reset();
             if (raw) delete raw;
         }
+        // The widget keeps its layout box, so the surrounding layout does
+        // not move — but the picture itself has to be repainted. The
+        // invalidate is what makes the owner-draw control ask its parent
+        // for a new WM_DRAWITEM.
         if (hwnd) ::InvalidateRect(hwnd, nullptr, FALSE);
     }
     void SetImageResource(const std::wstring& name) {
@@ -1765,11 +2054,18 @@ struct Checkbox : Widget {
     // Tristate setter. Pass 0 (unchecked), 1 (checked), or 2
     // (indeterminate — only effective when triState=true).
     void SetCheckState(int s) {
-        checkState = (s < 0 ? 0 : (s > 2 ? 2 : s));
+        int st = (s < 0 ? 0 : (s > 2 ? 2 : s));
+        // When the widget is NOT in tri-state mode, an "indeterminate"
+        // request cannot be honoured — the control has no way to show it.
+        // The model field must reflect what the control ACTUALLY shows,
+        // otherwise the two disagree: the model would say "indeterminate"
+        // while the box is plainly unchecked.
+        if (st == 2 && !triState) st = 0;
+        checkState = st;
         checked = (checkState == 1);
         if (!hwnd) return;
         WORD v = (checkState == 1 ? BST_CHECKED
-                : checkState == 2 ? (triState ? BST_INDETERMINATE : BST_UNCHECKED)
+                : checkState == 2 ? BST_INDETERMINATE
                 : BST_UNCHECKED);
         ::SendMessageW(hwnd, BM_SETCHECK, v, 0);
     }
@@ -1896,13 +2192,31 @@ struct ComboBox_ : Widget {
     void RemoveItem(int i) {
         if (i < 0 || i >= (int)items.size()) return;
         items.erase(items.begin() + i);
-        if (selectedIndex >= (int)items.size()) selectedIndex = (int)items.size() - 1;
+        // Keep `selectedIndex` pointing at the SAME ITEM after the removal.
+        //
+        // Removing item i shifts every later item down by one, so a
+        // selection at i+1 becomes i. Leaving selectedIndex alone would
+        // silently re-point the model at a DIFFERENT item — which is what
+        // made "remove the selected row" report the wrong row afterwards.
+        if (selectedIndex >= (int)items.size()) {
+            // The selected item was the last one and is now gone.
+            selectedIndex = (int)items.size() - 1;
+        } else if (selectedIndex > i) {
+            // A later item was selected — its index shifted down by one.
+            --selectedIndex;
+        } else if (selectedIndex == i) {
+            // The selected item itself was removed. The item that took its
+            // place now occupies this index, so the selection follows it.
+            // (For the last item, the branch above already handled it.)
+        }
         if (hwnd) {
             ::SendMessageW(hwnd, CB_DELETESTRING, (WPARAM)i, 0);
-            // after removal, the selected index of items >=i drops by 1.
-            // If selectedIndex was being shown as the same item, track it.
-            if (selectedIndex >= 0 && selectedIndex >= i && hwnd)
-                ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)selectedIndex, 0);
+            // Push the corrected selection back into the native control.
+            // CB_DELETESTRING does not touch the selection, so without
+            // this the combo and the model would disagree.
+            int want = (selectedIndex >= 0 && selectedIndex < (int)items.size())
+                ? selectedIndex : -1;
+            ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)want, 0);
         }
     }
     void Clear() {
@@ -1988,8 +2302,27 @@ struct ListBox_ : Widget {
     void RemoveItem(int i) {
         if (i < 0 || i >= (int)items.size()) return;
         items.erase(items.begin() + i);
-        if (selectedIndex >= (int)items.size()) selectedIndex = (int)items.size() - 1;
-        if (hwnd) ::SendMessageW(hwnd, LB_DELETESTRING, (WPARAM)i, 0);
+        // Keep `selectedIndex` pointing at the SAME ITEM after the removal.
+        //
+        // Removing item i shifts every later item down by one, so a
+        // selection at i+1 becomes i. Leaving selectedIndex alone would
+        // silently re-point the model at a DIFFERENT item.
+        if (selectedIndex >= (int)items.size()) {
+            // The selected item was the last one and is now gone.
+            selectedIndex = (int)items.size() - 1;
+        } else if (selectedIndex > i) {
+            // A later item was selected — its index shifted down by one.
+            --selectedIndex;
+        }
+        if (hwnd) {
+            ::SendMessageW(hwnd, LB_DELETESTRING, (WPARAM)i, 0);
+            // LB_DELETESTRING does not touch the selection, so push the
+            // corrected index back into the native control. A multi-select
+            // list box keeps its other selected items; only the caret
+            // index is restored here.
+            if (selectedIndex >= 0 && selectedIndex < (int)items.size())
+                ::SendMessageW(hwnd, LB_SETCURSEL, (WPARAM)selectedIndex, 0);
+        }
     }
     void Clear() {
         items.clear();
@@ -2001,6 +2334,30 @@ struct ListBox_ : Widget {
     int  FindStringExact(const std::wstring& s, int start = -1) { return hwnd ? (int)::SendMessageW(hwnd, LB_FINDSTRINGEXACT, (WPARAM)start, (LPARAM)s.c_str()) : -1; }
     int  SelectString(const std::wstring& s, int start = -1) { return hwnd ? (int)::SendMessageW(hwnd, LB_SELECTSTRING, (WPARAM)start, (LPARAM)s.c_str()) : -1; }
     void SelectRange(int first, int last, bool select = true) { if (hwnd) ::SendMessageW(hwnd, LB_SELITEMRANGE, select ? TRUE : FALSE, MAKELPARAM(first, last)); }
+    // Clear the whole selection.
+    //
+    // LB_SELITEMRANGE (which SelectRange uses) can only turn a RANGE on or
+    // off — it is not a "clear everything" operation, and it also does
+    // nothing at all on a single-select list box. The message that does
+    // clear the entire selection is LB_SETSEL with wParam == FALSE and
+    // lParam == -1 (which means "every item").
+    //
+    // Passing -1 is the documented way to say "all items"; a plain 0 would
+    // only clear item 0, which is what made "Clear selection" look like it
+    // did nothing.
+    //
+    // LB_SETSEL is documented as multi-select only, so on a SINGLE-select
+    // list box it does nothing. The fallback is LB_SETCURSEL with -1,
+    // which is what clears the selection of a single-select list.
+    void ClearSelection() {
+        if (!hwnd) return;
+        if (multiSelect) {
+            ::SendMessageW(hwnd, LB_SETSEL, FALSE, (LPARAM)-1);
+        } else {
+            ::SendMessageW(hwnd, LB_SETCURSEL, (WPARAM)-1, 0);
+        }
+        selectedIndex = -1;
+    }
     bool IsSelected(int i) const { return hwnd ? (::SendMessageW(hwnd, LB_GETSEL, (WPARAM)i, 0) > 0) : false; }
     int  GetItemCount() const { return hwnd ? (int)::SendMessageW(hwnd, LB_GETCOUNT, 0, 0) : 0; }
     int  GetSelectedCount() const { return hwnd ? (int)::SendMessageW(hwnd, LB_GETSELCOUNT, 0, 0) : 0; }
@@ -2176,8 +2533,28 @@ struct ListView_ : Widget {
     void RemoveRow(int i) {
         if (i < 0 || i >= (int)items.size()) return;
         items.erase(items.begin() + i);
-        if (selectedIndex >= (int)items.size()) selectedIndex = (int)items.size() - 1;
-        if (hwnd) ListView_DeleteItem(hwnd, (WPARAM)i);
+        // Keep `selectedIndex` pointing at the SAME ROW after the removal.
+        //
+        // Removing row i shifts every later row down by one, so a selection
+        // at i+1 becomes i. Leaving selectedIndex alone would silently
+        // re-point the model at a DIFFERENT row — which is what made
+        // "remove the selected row" report the wrong row afterwards.
+        if (selectedIndex >= (int)items.size()) {
+            // The selected row was the last one and is now gone.
+            selectedIndex = (int)items.size() - 1;
+        } else if (selectedIndex > i) {
+            // A later row was selected — its index shifted down by one.
+            --selectedIndex;
+        }
+        if (hwnd) {
+            ListView_DeleteItem(hwnd, (WPARAM)i);
+            // LVM_DELETEITEM does not move the selection, so the native
+            // control can now be pointing at a different row than the
+            // model. Put them back in agreement.
+            if (selectedIndex >= 0 && selectedIndex < (int)items.size()) {
+                ListView_SetItemState(hwnd, selectedIndex, LVIS_SELECTED, LVIS_SELECTED);
+            }
+        }
     }
     void ClearRows() {
         items.clear();
@@ -2259,9 +2636,88 @@ struct ListView_ : Widget {
     // Sort — pass a callback: cmp(lhs_index, rhs_index, client_data) returns <0/>0/=0
     // where the two indices are lParam values from the items themselves
     // (see AddItem, which takes an `itemData` for exactly this purpose).
+    //
+    // NOTE: LVM_SORTITEMSEX reorders the NATIVE rows only. The `items`
+    // model is left alone, so after a sort the model and the view are in
+    // DIFFERENT ORDERS — a later SetCell / RemoveRow would then act on
+    // the wrong row. Use SortRows() when the model has to stay in sync.
     typedef int (*SortFn)(LPARAM, LPARAM, LPARAM);
     void SortItems(SortFn cmp, LPARAM ctx = 0) {
         if (hwnd) ::SendMessageW(hwnd, LVM_SORTITEMSEX, ctx, (LPARAM)cmp);
+    }
+    // Sort the MODEL and the native rows together, by one column.
+    //
+    // The comparator receives the two ROWS (as ListViewRow), so it can
+    // look at any column — not just the one being sorted. `ascending`
+    // picks the direction; the sort is stable, so rows that compare equal
+    // keep their relative order.
+    //
+    // The native control is rebuilt from the sorted model afterwards,
+    // because the native rows are in the OLD order at that point (the
+    // model is the source of truth).
+    //
+    // The selection follows the row it was on: its index is recomputed
+    // from the sorted order, so the same ROW stays selected instead of
+    // the same INDEX.
+    void SortRows(int column, bool ascending = true,
+                  std::function<int(const ListViewRow&, const ListViewRow&)> cmp = {}) {
+        if (column < 0) return;
+        // The comparator. Without one, the column is compared as text.
+        auto less = [&](const ListViewRow& a, const ListViewRow& b) {
+            if (cmp) return cmp(a, b) < 0;
+            if (column >= (int)a.cells.size() || column >= (int)b.cells.size())
+                return false;
+            return a.cells[column] < b.cells[column];
+        };
+        // Sort an INDEX VECTOR rather than the rows themselves, so each
+        // row's original index travels with it. That is what makes it
+        // possible to find the selected row again afterwards.
+        //
+        // Sorting the rows directly loses the identity in two ways:
+        //
+        //   * `std::stable_sort` MOVES the row objects, so the address of
+        //     a row is not stable across the sort — `&items[oldSel]` is
+        //     the address of a SLOT, and after the sort that slot holds a
+        //     different row.
+        //   * Matching the selected row by its CELL CONTENTS found the
+        //     FIRST row with equal cells, so with duplicate rows the
+        //     selection jumped onto a row the user never picked.
+        std::vector<size_t> order(items.size());
+        for (size_t i = 0; i < items.size(); ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(),
+            [&](size_t ai, size_t bi) {
+                if (ascending) return less(items[ai], items[bi]);
+                return less(items[bi], items[ai]);
+            });
+        // Remember where the selected row went before the model is
+        // permuted.
+        const int oldSel = GetSelectedIndex();
+        int newSel = -1;
+        if (oldSel >= 0 && oldSel < (int)items.size()) {
+            for (size_t k = 0; k < order.size(); ++k) {
+                if (order[k] == (size_t)oldSel) { newSel = (int)k; break; }
+            }
+        }
+        // Permute the model.
+        {
+            std::vector<ListViewRow> sorted;
+            sorted.reserve(items.size());
+            for (size_t idx : order) sorted.push_back(items[idx]);
+            items.swap(sorted);
+        }
+        // Rebuild the native rows from the sorted model.
+        if (hwnd) {
+            ListView_DeleteAllItems(hwnd);
+            for (int i = 0; i < (int)items.size(); ++i)
+                pushRowToHwnd(i, items[i]);
+        }
+        // Re-select the row that was selected before, wherever it moved to.
+        if (newSel >= 0) {
+            selectedIndex = newSel;
+            if (hwnd) ListView_SetItemState(hwnd, newSel, LVIS_SELECTED, LVIS_SELECTED);
+        } else {
+            selectedIndex = -1;
+        }
     }
     // Hot tracking / activation
     void SetOneClickActivate(bool on) { if (hwnd) ListView_SetExtendedListViewStyleEx(hwnd, LVS_EX_ONECLICKACTIVATE, on ? LVS_EX_ONECLICKACTIVATE : 0); }
@@ -2298,14 +2754,27 @@ struct TreeNode {
     std::wstring text;
     std::vector<TreeNode> children;
     bool checked = false;        // for TVS_CHECKBOXES
-    int  state = -1;             // -1 = derive from `checked`; else explicit TVIS_*
+    int  state = -1;             // state-IMAGE index; -1 = derive from `checked`
+    bool expanded = false;       // expand this node when it is created
+    // The bold / disabled state of the node.
+    //
+    // These live in the MODEL so they survive a rebuild. A tree is
+    // rebuilt whenever a node is added or removed, and a rebuild
+    // re-creates every item from the model — so a state that was only
+    // ever applied to the native control (through SetItemBold /
+    // SetItemEnabled) would be silently lost the next time a node is
+    // added.
+    bool bold = false;           // TVIS_BOLD
+    bool enabled = true;         // false = TVIS_CUT (greyed out)
 
     // Constructor so callers can write `TreeNode{ L"label", isChecked }`
     // without having to spell out an empty `children` vector (and without
     // tripping -Wmissing-field-initializers on the `state` field).
     TreeNode() = default;
-    TreeNode(std::wstring t, bool isChecked = false, int explicitState = -1)
-        : text(std::move(t)), checked(isChecked), state(explicitState) {}
+    TreeNode(std::wstring t, bool isChecked = false, int explicitState = -1,
+             bool startExpanded = false)
+        : text(std::move(t)), checked(isChecked), state(explicitState),
+          expanded(startExpanded) {}
 
     // Constructor that takes the children, so a whole subtree can be
     // written as one nested literal:
@@ -2316,10 +2785,20 @@ struct TreeNode {
     //
     // `children` is a vector, so the initialiser list is copied into it.
     TreeNode(std::wstring t, bool isChecked, int explicitState,
-             std::vector<TreeNode> kids)
+             std::vector<TreeNode> kids, bool startExpanded = false)
         : text(std::move(t)), children(std::move(kids)),
-          checked(isChecked), state(explicitState) {}
+          checked(isChecked), state(explicitState), expanded(startExpanded) {}
 };
+
+// Finds the model node at DFS index `index`, or nullptr.
+//
+// Declared here (rather than next to its definition further down) because
+// TreeView_'s inline member functions need to call it, and an inline
+// member function body is compiled at the point of the class definition.
+namespace detail {
+    inline TreeNode* TreeNodeAt(std::vector<TreeNode>& roots, int index);
+}
+
 struct TreeView_ : Widget {
     struct Options {
         using WidgetType = TreeView_;
@@ -2388,6 +2867,59 @@ struct TreeView_ : Widget {
     void Collapse(HTREEITEM h) { if (hwnd) ::SendMessageW(hwnd, TVM_EXPAND, TVE_COLLAPSE, (LPARAM)h); }
     void Toggle(HTREEITEM h) { if (hwnd) ::SendMessageW(hwnd, TVM_EXPAND, TVE_TOGGLE, (LPARAM)h); }
     bool IsExpanded(HTREEITEM h) const { return hwnd && (::SendMessageW(hwnd, TVM_GETITEMSTATE, (WPARAM)h, TVIS_EXPANDED) & TVIS_EXPANDED) != 0; }
+    // Collapse every node in the tree, at every depth.
+    //
+    // There is no Win32 message for "collapse everything" — TVM_EXPAND
+    // works on one node at a time — so this walks the tree itself.
+    //
+    // The walk is DEPTH-FIRST. A node's children are collected BEFORE the
+    // node is collapsed, so the walk never depends on a collapsed node
+    // still reporting its children (which Win32 does, but which is not
+    // worth relying on).
+    //
+    // Collapsing a node that is already collapsed is a no-op in Win32, so
+    // the walk does not need to check IsExpanded first.
+    void CollapseAll() {
+        if (!hwnd) return;
+        // An explicit stack instead of recursion: the tree can be deeper
+        // than we want to recurse, and the sibling links make a stack walk
+        // straightforward.
+        std::vector<HTREEITEM> stack;
+        for (HTREEITEM root = GetRoot(); root; root = GetNextSiblingNode(root))
+            stack.push_back(root);
+        while (!stack.empty()) {
+            HTREEITEM h = stack.back();
+            stack.pop_back();
+            // Collect the children FIRST — collapsing the parent hides
+            // them, and the walk still needs to reach every one of them.
+            std::vector<HTREEITEM> kids;
+            for (HTREEITEM c = GetChild(h); c; c = GetNextSiblingNode(c))
+                kids.push_back(c);
+            Collapse(h);
+            for (HTREEITEM c : kids)
+                stack.push_back(c);
+        }
+    }
+    // Expand every node in the tree, at every depth.
+    //
+    // The mirror image of CollapseAll: the children are collected first and
+    // the node is expanded afterwards, so the whole tree ends up visible.
+    void ExpandAll() {
+        if (!hwnd) return;
+        std::vector<HTREEITEM> stack;
+        for (HTREEITEM root = GetRoot(); root; root = GetNextSiblingNode(root))
+            stack.push_back(root);
+        while (!stack.empty()) {
+            HTREEITEM h = stack.back();
+            stack.pop_back();
+            std::vector<HTREEITEM> kids;
+            for (HTREEITEM c = GetChild(h); c; c = GetNextSiblingNode(c))
+                kids.push_back(c);
+            Expand(h);
+            for (HTREEITEM c : kids)
+                stack.push_back(c);
+        }
+    }
     // Programmatic selection
     void Select(HTREEITEM h) { if (hwnd) ::SendMessageW(hwnd, TVM_SELECTITEM, TVGN_CARET, (LPARAM)h); }
     HTREEITEM GetSelection() const { return hwnd ? (HTREEITEM)::SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_CARET, 0) : nullptr; }
@@ -2407,8 +2939,31 @@ struct TreeView_ : Widget {
         ::SendMessageW(hwnd, TVM_SETITEM, 0, (LPARAM)&it);
     }
     UINT GetItemState(HTREEITEM h) const { return hwnd ? (UINT)::SendMessageW(hwnd, TVM_GETITEMSTATE, (WPARAM)h, 0xFFFF) : 0; }
-    void SetItemBold(HTREEITEM h, bool bold) { SetItemState(h, bold ? TVIS_BOLD : 0, TVIS_BOLD); }
-    void SetItemEnabled(HTREEITEM h, bool on) { SetItemState(h, on ? 0 : TVIS_CUT, TVIS_CUT); }
+    // Bold / enabled.
+    //
+    // These update BOTH the model and the native control. The model is
+    // the copy that matters: a tree is rebuilt whenever a node is added
+    // or removed, and a rebuild re-creates every item from the model, so
+    // a state that only ever reached the native control would be lost
+    // at the next AddNode.
+    void SetItemBold(HTREEITEM h, bool bold) {
+        TreeNode* node = ModelNodeFor(h);
+        if (node) node->bold = bold;
+        SetItemState(h, bold ? TVIS_BOLD : 0, TVIS_BOLD);
+    }
+    void SetItemEnabled(HTREEITEM h, bool on) {
+        TreeNode* node = ModelNodeFor(h);
+        if (node) node->enabled = on;
+        SetItemState(h, on ? 0 : TVIS_CUT, TVIS_CUT);
+    }
+    // The model node behind a native handle, or nullptr when the handle
+    // is not part of this tree.
+    TreeNode* ModelNodeFor(HTREEITEM h) {
+        if (!h) return nullptr;
+        auto it = handleIndex.find(h);
+        if (it == handleIndex.end()) return nullptr;
+        return detail::TreeNodeAt(roots, (int)it->second);
+    }
     // Image list
     void SetImageList(HIMAGELIST il) { if (hwnd) ::SendMessageW(hwnd, TVM_SETIMAGELIST, TVSIL_NORMAL, (LPARAM)il); }
     HIMAGELIST GetImageList() const { return hwnd ? (HIMAGELIST)::SendMessageW(hwnd, TVM_GETIMAGELIST, TVSIL_NORMAL, 0) : nullptr; }
@@ -2493,6 +3048,22 @@ struct TabControl_ : Widget {
       int InsertTab(int i, const std::wstring& title);
     void RemoveTab(int i);
     void SetTabTitle(int i, const std::wstring& title);
+    // Attach a body to a tab that was inserted AT RUNTIME.
+    //
+    // A tab's body is a widget tree, and a widget tree only gets native
+    // windows when it is created. OnCreate creates the bodies that existed
+    // at that time — a tab added afterwards has a body that was never
+    // created, so its widgets have no HWND at all and never appear.
+    //
+    // This is the supported way to finish a runtime tab: it creates the
+    // body's native windows, lays the body out inside the tab control and
+    // makes it visible if the tab is the selected one.
+    //
+    // Assigning `tabs[i].body` directly still works for the "the tab body
+    // is set before the window is shown" case (that is what OnCreate
+    // handles), but for a tab added while the window is already up the body
+    // has to be handed to this method — otherwise the page stays blank.
+    void SetTabBody(int i, std::unique_ptr<Widget> body);
     int  GetTabCount() const { return (int)tabs.size(); }
     // Programmatic selection
     void SetSelectedIndex(int i) {
@@ -2571,6 +3142,14 @@ struct Slider : Widget {
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
 
     void SetValue(int v) {
+        // Clamp to the range BEFORE storing it.
+        //
+        // TBM_SETPOS clamps the thumb itself, so without this the model
+        // would keep the out-of-range value while the control shows the
+        // clamped one — and the two would disagree about what the slider
+        // is set to.
+        if (v < minValue) v = minValue;
+        if (v > maxValue) v = maxValue;
         value = v;
         if (hwnd) ::SendMessageW(hwnd, TBM_SETPOS, TRUE, v);
     }
@@ -2660,6 +3239,11 @@ struct Progress : Widget {
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
 
     void SetValue(int v) {
+        // Clamp to the range BEFORE storing it — PBM_SETPOS clamps the
+        // bar itself, so an unclamped model value would disagree with
+        // what the control actually shows.
+        if (v < minValue) v = minValue;
+        if (v > maxValue) v = maxValue;
         value = v;
         if (hwnd) ::SendMessageW(hwnd, PBM_SETPOS, v, 0);
     }
@@ -2681,8 +3265,32 @@ struct Progress : Widget {
     // Step / delta / state (PBS_NORMAL, PBS_ERROR, PBS_PAUSED)
     void SetStep(int step) { if (hwnd) ::SendMessageW(hwnd, PBM_SETSTEP, (WPARAM)step, 0); }
     int  GetStep() const { return hwnd ? (int)::SendMessageW(hwnd, PBM_GETSTEP, 0, 0) : 0; }
-    int  Step() { value += GetStep(); if (value > maxValue) value = maxValue; if (hwnd) ::SendMessageW(hwnd, PBM_STEPIT, 0, 0); return value; }
-    int  Delta(int d) { value += d; if (value < minValue) value = minValue; if (value > maxValue) value = maxValue; if (hwnd) ::SendMessageW(hwnd, PBM_DELTAPOS, (WPARAM)d, 0); return value; }
+    // Advance by one step.
+    //
+    // The step size is read from the CONTROL (PBM_GETSTEP), because that
+    // is where the authoritative step lives. If the control has no step
+    // set, PBM_GETSTEP returns 0 — and PBM_STEPIT with a step of 0 would
+    // never advance the bar, while the model would have been incremented
+    // by 0 too, so the two stayed in agreement but nothing happened.
+    //
+    // A step of 0 is replaced by 1 so that "step" always means "advance
+    // by something", which is what a caller pressing the button expects.
+    int  Step() {
+        int st = GetStep();
+        if (st <= 0) st = 1;
+        value += st;
+        if (value > maxValue) value = maxValue;
+        if (value < minValue) value = minValue;
+        if (hwnd) ::SendMessageW(hwnd, PBM_SETPOS, (WPARAM)value, 0);
+        return value;
+    }
+    int  Delta(int d) {
+        value += d;
+        if (value < minValue) value = minValue;
+        if (value > maxValue) value = maxValue;
+        if (hwnd) ::SendMessageW(hwnd, PBM_SETPOS, (WPARAM)value, 0);
+        return value;
+    }
     enum class State { Normal = 0, Error = 1, Paused = 2 };
     void SetState(State s) { if (hwnd) ::SendMessageW(hwnd, PBM_SETSTATE, (WPARAM)(int)s, 0); }
     State GetState() const { return hwnd ? (State)(int)::SendMessageW(hwnd, PBM_GETSTATE, 0, 0) : State::Normal; }
@@ -2749,6 +3357,15 @@ struct Scrollbar_ : Widget {
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
 
     void SetValue(int v) {
+        // Clamp to the range BEFORE storing it.
+        //
+        // SetScrollPos clamps the position to the scrollbar's own range
+        // (nMin .. nMax - nPage), so an unclamped model value would
+        // disagree with the thumb's real position.
+        if (v < minValue) v = minValue;
+        int top = maxValue - page;
+        if (top < minValue) top = minValue;
+        if (v > top) v = top;
         value = v;
         if (hwnd) ::SetScrollPos(hwnd, SB_CTL, v, TRUE);
     }
@@ -3015,6 +3632,20 @@ struct ToolbarButton {
     Signal<ClickEvent> onClick;
     int  bitmapIndex = -1;              // alternative: user-loaded bitmap index (TBIF_BYINDEX)
     bool dropdown = false;              // BTNS_DROPDOWN — clicking the arrow fires onDropdown
+    // The enabled/hidden state lives in the MODEL, not only in the native
+    // control.
+    //
+    // The toolbar's native buttons are rebuilt from scratch whenever the
+    // model changes (a button is inserted or removed), because a button's
+    // command id is fixed at insert time and cannot be renumbered in
+    // place. A rebuild re-creates every button, so any state that was
+    // only ever applied to the native control would be silently lost —
+    // "disable the Print button" would be undone by the next
+    // "add a button".
+    //
+    // Keeping the state in the model means the rebuild restores it.
+    bool enabled = true;                // false = TBSTATE_DISABLED
+    bool hidden = false;                // true  = TBSTATE_HIDDEN
 };
 struct Toolbar_ : Widget {
     struct Options {
@@ -3079,10 +3710,24 @@ struct Toolbar_ : Widget {
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
 
     // Button state API
-    void EnableButton(int index, bool on) { if (hwnd) ::SendMessageW(hwnd, TB_ENABLEBUTTON, index, on ? TRUE : FALSE); }
-    void HideButton(int index, bool on) { if (hwnd) ::SendMessageW(hwnd, TB_HIDEBUTTON, index, on ? TRUE : FALSE); }
-    void CheckButton(int index, bool on) { if (hwnd) ::SendMessageW(hwnd, TB_CHECKBUTTON, index, on ? TRUE : FALSE); }
-    void PressButton(int index, bool on) { if (hwnd) ::SendMessageW(hwnd, TB_PRESSBUTTON, index, on ? TRUE : FALSE); }
+    //
+    // These update BOTH the model and the native control. The model is
+    // the copy that matters: the toolbar rebuilds its native buttons
+    // whenever the button list changes, and a rebuild restores the state
+    // from the model. Without the model copy, "disable the Print button"
+    // would be undone by the next "add a button".
+    void EnableButton(int index, bool on) {
+        if (index < 0 || index >= (int)buttons.size()) return;
+        buttons[index].enabled = on;
+        if (hwnd) ::SendMessageW(hwnd, TB_ENABLEBUTTON, (WPARAM)index, on ? TRUE : FALSE);
+    }
+    void HideButton(int index, bool on) {
+        if (index < 0 || index >= (int)buttons.size()) return;
+        buttons[index].hidden = on;
+        if (hwnd) ::SendMessageW(hwnd, TB_HIDEBUTTON, (WPARAM)index, on ? TRUE : FALSE);
+    }
+    void CheckButton(int index, bool on) { if (hwnd) ::SendMessageW(hwnd, TB_CHECKBUTTON, (WPARAM)index, on ? TRUE : FALSE); }
+    void PressButton(int index, bool on) { if (hwnd) ::SendMessageW(hwnd, TB_PRESSBUTTON, (WPARAM)index, on ? TRUE : FALSE); }
     // Row count / button size
     //
     // TB_SETBUTTONSIZE takes PHYSICAL pixels, so the size is converted
@@ -3179,7 +3824,17 @@ struct Statusbar_ : Widget {
     void SetPartIcon(int i, StockIcon icon) {
         if (i < 0 || i >= (int)parts.size()) return;
         parts[i].icon = icon;
-    // The on-screen update is applied in Statusbar_::OnSync or by calling RequestSync().
+        // Push it into the native control right away.
+        //
+        // SetPartText does the same thing, so leaving the icon to wait for
+        // the next sync pass made the two setters behave differently for
+        // no reason — and the icon is the slower of the two to appear,
+        // because a sync pass only happens on a layout/DPI change.
+        //
+        // SyncParts() re-issues SB_SETPARTS as well, which is harmless
+        // (the boundaries are unchanged) and keeps the icon push and the
+        // boundary push on one code path.
+        if (hwnd) SyncParts();
     }
     void SetSimple(bool on) { if (hwnd) ::SendMessageW(hwnd, SB_SIMPLE, on ? TRUE : FALSE, 0); }
     bool IsSimple() const { return hwnd ? (::SendMessageW(hwnd, SB_ISSIMPLE, 0, 0) != 0) : false; }
@@ -3213,6 +3868,16 @@ struct Rebar_ : Widget {
     // The same rule applies to GroupBox_::body, ScrollView_::body and
     // Pager_::content: an owned child is assigned after construction.
     std::vector<RebarBand> bands;
+    // How many of the bands have already been handed to the native rebar.
+    //
+    // The native bands are inserted in OnSync (not in OnCreate) because
+    // RB_INSERTBAND refuses to insert into a rebar that still has no
+    // size — and during the creation pass the rebar is 0x0. See
+    // Rebar_::OnCreate.
+    int inserted_ = 0;
+    // Inserts the native bands that do not have one yet. Called from
+    // OnSync, and from AddBand when the rebar is already on screen.
+    void InsertPendingBands();
     const wchar_t* kind() const override { return L"Rebar"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
@@ -3223,11 +3888,33 @@ struct Rebar_ : Widget {
     // Ergonomic helper so existing user code that did
     //   r.Add(std::move(toolbarPtr));
     // continues to compile by transparently wrapping into a RebarBand.
+    //
+    // It returns the REBAR (like Widget::Add does for every other
+    // container), NOT the added child. Returning the child here was a
+    // silent API trap: `r.Add(std::move(x))` looks exactly like
+    // `vstack.Add(std::move(x))`, but the two returned different things,
+    // so code that chained on the result behaved differently depending
+    // on which container it was written against.
+    //
+    // Use AddBand() when the band itself is what you want to configure.
     Widget& Add(std::unique_ptr<Widget> w) {
+        if (!w) return *this;
         RebarBand b; b.child = std::move(w);
         bands.push_back(std::move(b));
-        return *b.child;
+        return *this;
     }
+
+    // Add a band and return its INDEX.
+    //
+    // It returns an index rather than a reference because the bands live
+    // in a std::vector: a reference into it would dangle as soon as the
+    // next band was added. Configure the band through the vector itself
+    // (rebar.bands[i].minWidth = ...) if you need to tune it.
+    //
+    // The band must be configured BEFORE it is inserted into the native
+    // control, because the native band is created from these values once
+    // — later changes to `bands[i].minWidth` do not reach the HWND.
+    int AddBand(std::unique_ptr<Widget> child, const std::wstring& title = {});
 
     // Band manipulation
     void ShowBand(int i, bool show) { if (hwnd) ::SendMessageW(hwnd, RB_SHOWBAND, i, show ? TRUE : FALSE); }
@@ -3263,6 +3950,12 @@ struct Pager_ : Widget {
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
+    // Reports the content's scroll position to the pager control.
+    //
+    // A pager control does not display its child windows until it has
+    // been sent a PGM_SETPOS message, so this is what makes the content
+    // visible at all. See OnCreate.
+    void SendPagerPos();
 };
 using Pager = Pager_;
 
@@ -3395,11 +4088,27 @@ struct MenuBar_ : Widget {
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
-    // Helper for stable per-item command IDs
-    // Bumped MenuBar base to 5000 so it can't collide with
-    // Toolbar (which uses 3000+i) when a window has both. StatusBar
-    // is in WM_COMMAND, IDs 100-200 (kept low to avoid menu/toolbar).
-    int   kindId(int mi, int ii) { return 5000 + mi * 100 + ii; }
+    // The command id of the item at (menu index, item index).
+    //
+    // The base is 5000 so it can't collide with the Toolbar (3000+i) when
+    // a window has both. The Statusbar lives in the 100-200 range.
+    //
+    // The stride is 1000, not 100, so a menu can hold up to 1000 items
+    // without its ids running into the NEXT menu's range. With a stride of
+    // 100, a menu with more than 100 items overflowed:
+    //
+    //     kindId(0, 100) == kindId(1, 0) == 5100
+    //
+    // — two different items sharing one command id, so clicking one fired
+    // the other.
+    //
+    // The whole id space has to stay inside a WORD: a WM_COMMAND carries
+    // the id in the low word of wParam, so an id above 0xFFFF would be
+    // truncated and would no longer match. The base plus the largest
+    // reachable id is well under that.
+    static constexpr int IdBase   = 5000;
+    static constexpr int IdStride = 1000;
+    int   kindId(int mi, int ii) { return IdBase + mi * IdStride + ii; }
 };
 using MenuBar = MenuBar_;
 
@@ -4580,6 +5289,23 @@ namespace detail {
                 return ::SendMessageW(parent, m, w, l);
             }
         }
+        // WM_DRAWITEM joins the list.
+        //
+        // An owner-draw control notifies its DIRECT parent, and the direct
+        // parent of an Image inside a GroupBox (or a ScrollView viewport, or
+        // a tab page) is that container — not the top-level window, where
+        // the dispatcher lives. Without forwarding, the container's
+        // DefWindowProc handled the message and the image stayed blank.
+        //
+        // Forwarding is safe for the same reason as above: the handler
+        // dispatches off DRAWITEMSTRUCT::hwndItem (the ORIGINAL control
+        // HWND), not off which window processed the message last.
+        if (m == WM_DRAWITEM) {
+            HWND parent = GetParent(h);
+            if (parent) {
+                return ::SendMessageW(parent, m, w, l);
+            }
+        }
         // Paint the container's own background with the application's
         // background colour.
         //
@@ -5649,31 +6375,69 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
         // WM_COMMAND would walk the menu tree just to discover no match.
         WORD id = LOWORD(wParam);
         if (lParam == 0 && id >= 100) {
-            // Scan this window's MenuBar (at most one per window) for the
-            // matching menu item. The id space is owned by MenuBar::kindId,
-            // so the dispatcher here stays a pure lookup, no guessing.
+            // Find this window's MenuBar and look the id up in it.
+            //
+            // The MenuBar normally lives in `Window::extras`, which the
+            // Window puts into `win->children` — but a caller may also put
+            // one in the CONTENT tree (a VStack holding a MenuBar), and
+            // that one is not in `win->children`. Both places are searched,
+            // so the menu works wherever it was declared.
+            //
+            // The id space is owned by MenuBar::kindId, so the dispatcher
+            // here stays a pure lookup, no guessing.
+            MenuBar* mb = nullptr;
             for (auto& w : app->windows) {
                 if (w->hwnd != hWnd) continue;
                 for (auto& c : w->children) {
                     if (!c->kind() || wcscmp(c->kind(), L"MenuBar") != 0) continue;
-                    auto* mb = static_cast<MenuBar*>(c.get());
-                    for (size_t i = 0; i < mb->menus.size(); ++i) {
-                        for (size_t j = 0; j < mb->menus[i].items.size(); ++j) {
-                            if ((int)id != mb->kindId((int)i, (int)j)) continue;
-                            ClickEvent ev;
-                            ev.sender = mb;
-                            ev.screenPos = {(double)(short)LOWORD(lParam),
-                                            (double)(short)HIWORD(lParam)};
-                            ev.modifiers = (uint8_t)((wParam & 0xFFFF) >> 16);
-                            if (!mb->menus[i].items[j].onClick.empty())
-                                mb->menus[i].items[j].onClick.emit(ev);
-                            return 0;
-                        }
-                    }
-                    return 0;  // id was in menu range but no match — drop it
+                    mb = static_cast<MenuBar*>(c.get());
+                    break;
+                }
+                if (mb) break;
+                // Not in `extras` — look in the content tree.
+                if (w->root) {
+                    detail::WalkDeep(w->root, [&](Widget& c) {
+                        if (mb) return;
+                        if (c.kind() && wcscmp(c.kind(), L"MenuBar") == 0)
+                            mb = static_cast<MenuBar*>(&c);
+                    });
+                }
+                break;
+            }
+            if (!mb) return 0;   // no MenuBar registered for this window
+            for (size_t i = 0; i < mb->menus.size(); ++i) {
+                for (size_t j = 0; j < mb->menus[i].items.size(); ++j) {
+                    if ((int)id != mb->kindId((int)i, (int)j)) continue;
+                    ClickEvent ev;
+                    ev.sender = mb;
+                    // A menu command carries no position: the menu
+                    // was chosen from a drop-down, and the mouse
+                    // position at dispatch time is wherever the
+                    // pointer happens to be — not where the item
+                    // was clicked. The cursor position is still
+                    // worth reporting, so it is filled in, but it
+                    // must NOT be read out of `lParam`: lParam is
+                    // 0 for a menu command (that is how the
+                    // dispatcher recognises one), so the old code
+                    // reported the point (0, 0) — the top-left
+                    // corner of the screen — for every menu item.
+                    POINT cp{};
+                    ::GetCursorPos(&cp);
+                    ev.screenPos = { (double)cp.x, (double)cp.y };
+                    // The modifier state has to come from
+                    // GetKeyState: a WM_COMMAND has no key-state
+                    // word. The old code shifted the LOWORD of
+                    // wParam — which is the command ID, not a
+                    // modifier mask — so the reported modifiers
+                    // were the command id's low bits, i.e. garbage
+                    // that happened to look like a modifier set.
+                    ev.modifiers = detail::CurrentModifiers();
+                    if (!mb->menus[i].items[j].onClick.empty())
+                        mb->menus[i].items[j].onClick.emit(ev);
+                    return 0;
                 }
             }
-            return 0;          // no MenuBar registered for this window
+            return 0;  // id was in menu range but no match — drop it
         }
         Widget* sender = app->findByHwnd((HWND)lParam);
         if (sender && sender->OnWin32Message(hWnd, msg, wParam, lParam) == 0) return 0;
@@ -5785,6 +6549,12 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
     case WM_DRAWITEM: {
         // Image widgets use SS_OWNERDRAW + GDI+ for DPI-aware rendering.
         // Image::OnWin32Message returns 0 (not handled) so we handle it here.
+        //
+        // The handler resolves the widget from DRAWITEMSTRUCT::hwndItem —
+        // the control that asked to be owner-drawn — so it works no matter
+        // which window in the chain delivered the message. Containers
+        // forward WM_DRAWITEM up to here (see NotifyForwarderSubclassProc),
+        // because Win32 sends it to the DIRECT parent.
         LRESULT r = ImageDrawItem(hWnd, wParam, lParam);
         if (r) return r;
         return DefWindowProcW(hWnd, msg, wParam, lParam);
@@ -5946,6 +6716,7 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
             ev.sender = sender;
             int x = (short)LOWORD(lParam), y = (short)HIWORD(lParam);
             ev.screenPos = {(double)x, (double)y};
+            ev.modifiers = detail::CurrentModifiers();
             sender->onContextMenu.emit(ev);
             return 0;
         }
@@ -6590,6 +7361,25 @@ inline Size Grid::OnMeasure(Size available) {
         auto it = cellHints.find(child.get());
         int col = 0, row = 0, csp = 1, rsp = 1;
         if (it != cellHints.end()) { col = it->second.col; row = it->second.row; csp = it->second.colSpan; rsp = it->second.rowSpan; }
+        // Clamp the cell to the grid.
+        //
+        // The cell indices come from the CALLER (Grid::attach / AddCell),
+        // so they can be out of range — a typo like attach(w, 0, 9) on a
+        // 2-row grid, or a negative index.
+        //
+        // The old code clamped only the END of the range (`colEnd` /
+        // `rowEnd`), so a START index past the end of the grid produced
+        // colEnd < col, the loop body never ran (fine), but a NEGATIVE
+        // index produced `colEnd` below zero as well and the loop DID
+        // run with a negative index — writing colMin[negative][row], which
+        // is an out-of-bounds write on the vector.
+        //
+        // A cell that does not exist is simply skipped: the widget still
+        // gets measured, it just does not contribute to any track's
+        // minimum.
+        if (col < 0 || row < 0 || col >= nc || row >= nr) continue;
+        if (csp < 1) csp = 1;
+        if (rsp < 1) rsp = 1;
         Size cs = child->OnMeasure(available);
         int colEnd = std::min(col + csp, nc);
         int rowEnd = std::min(row + rsp, nr);
@@ -7265,6 +8055,22 @@ inline Size GroupBox_::OnMeasure(Size available) {
         minH_ = 0;
     } else { prefW_ = prefH_ = 0; }
     growX_ = 1; growY_ = 0;
+
+    // Honour a caller-pinned size.
+    //
+    // Without this the GroupBox always reported the height its CONTENT
+    // needed, and a `fixedHeight` was silently dropped. The symptom was
+    // a group box whose caption and frame were clipped: the frame is
+    // drawn by the OS at the control's own edges, so a control that is
+    // shorter than its caption needs shows the caption cut in half, and
+    // a nested group box can lose its top edge entirely.
+    //
+    // A pinned WIDTH wins over the body's width; a pinned HEIGHT wins
+    // over the measured height. The chrome is part of the pinned height
+    // — the caller asks for a 190-DIP group box, and that is the total
+    // height of the frame plus the body, not the body alone.
+    if (fixedWidthDip() > 0)  { prefW_ = fixedWidthDip();  minW_ = prefW_; }
+    if (fixedHeightDip() > 0) { prefH_ = fixedHeightDip(); }
     return { minW_, prefH_ };
 }
 inline void GroupBox_::OnArrange(Rect final) {
@@ -7375,6 +8181,50 @@ inline void GroupBox_::OnSync() {
 // and produce a duplicate-case compile error in the switch below.
 #ifndef SB_THUMBTRACKPOS
 #define SB_THUMBTRACKPOS 5
+#endif
+
+// The pager control's position message payload.
+//
+// MinGW's <commctrl.h> defines PGM_SETPOS but not the PAGERPOS struct that
+// the message carries, so the SDK declares it here. The layout is fixed by
+// the Win32 ABI and identical to MSVC's <commctrl.h>:
+//
+//   typedef struct tagPAGERPOS {
+//     SIZE_T cbSize;
+//     POINT  pos;
+//     int    cx;
+//     int    cy;
+//   } PAGERPOS, *PPAGERPOS;
+//
+// PGM_SETPOS is what makes a pager display its children at all: without it
+// the pager stays an empty frame. See Pager_::SendPagerPos.
+#ifndef PAGERPOS_DEFINED_GUI_SDK
+#define PAGERPOS_DEFINED_GUI_SDK
+typedef struct tagPAGERPOS {
+    SIZE_T cbSize;
+    POINT  pos;
+    int    cx;
+    int    cy;
+} PAGERPOS, *PPAGERPOS;
+#endif
+#ifndef PGM_SETPOS
+#define PGM_SETPOS (PGM_FIRST + 8)
+#endif
+
+// The toolbar's per-button STATE flags. MinGW's <commctrl.h> defines
+// TBSTATE_ENABLED (0x01) but not the other two, and they are needed to
+// carry a button's enabled/hidden state through a toolbar rebuild.
+//
+// The values are part of the stable Win32 ABI: TBSTATE_PRESSED 0x02,
+// TBSTATE_DISABLED 0x04, TBSTATE_HIDDEN 0x08, TBSTATE_INDETERMINATE 0x10.
+#ifndef TBSTATE_PRESSED
+#define TBSTATE_PRESSED 0x02
+#endif
+#ifndef TBSTATE_DISABLED
+#define TBSTATE_DISABLED 0x04
+#endif
+#ifndef TBSTATE_HIDDEN
+#define TBSTATE_HIDDEN 0x08
 #endif
 
 inline Size ScrollView_::OnMeasure(Size available) {
@@ -7929,6 +8779,11 @@ inline LRESULT Button::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w,
         DWORD mp = GetMessagePos();
         ev.screenPos.x = (double)(short)LOWORD(mp);
         ev.screenPos.y = (double)(short)HIWORD(mp);
+        // A WM_COMMAND carries no modifier state of its own, so the
+        // currently-held keys are the only source. Without this the field
+        // was always 0 for buttons, and a handler could never tell a
+        // Ctrl-click from a plain one.
+        ev.modifiers = detail::CurrentModifiers();
         onClick.emit(ev);
         return 0;
     }
@@ -8216,6 +9071,7 @@ inline LRESULT Label::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[maybe_un
                 DWORD mp = GetMessagePos();
                 ev.screenPos.x = (double)(short)LOWORD(mp);
                 ev.screenPos.y = (double)(short)HIWORD(mp);
+                ev.modifiers = detail::CurrentModifiers();
                 onClick.emit(ev);
             }
             if (!linkUrl.empty()) {
@@ -8291,16 +9147,37 @@ inline Size Image::OnMeasure([[maybe_unused]] Size available) {
 // resource-only bitmaps is preserved as fallback.
 inline void Image::OnArrange(Rect final) { bounds_ = final; }
 inline void Image::OnCreate(HWND parent, HINSTANCE hi) {
-    // Empty state is silent visually (the ImageDrawItem handler already
-    // returns FALSE when gdiImage is null) but worth logging so a caller
-    // who forgot to assign a source gets a hint in the debug log.
+    // Empty state is silent visually (the ImageDrawItem handler paints the
+    // background and returns TRUE when there is no image, so the widget
+    // shows as an empty box) but worth logging so a caller who forgot to
+    // assign a source gets a hint in the debug log.
     if (filePath.empty() && resourceName.empty()) {
         wchar_t b[256];
         swprintf(b, 256, L"  Image: no filePath or resourceName set — control will be blank");
         DbgLog(b);
     }
-    hwnd = CreateWindowDip(0, L"STATIC", nullptr,
-        WS_CHILD | WS_VISIBLE | SS_OWNERDRAW, bounds_, parent, hi);
+    // The control needs a NON-ZERO control ID.
+    //
+    // Win32 sends WM_DRAWITEM to the parent of an owner-draw control and
+    // puts the control's ID in wParam. A control created with hMenu ==
+    // nullptr gets ID 0 — and with ID 0 the STATIC control silently
+    // degrades to an ordinary, non-painting static text control: the
+    // WM_DRAWITEM is never sent at all, so the widget stays blank.
+    //
+    // That is exactly what happened before: every Image rendered as an
+    // empty rectangle, because CreateWindowDip passes hMenu = nullptr and
+    // therefore handed out ID 0.
+    //
+    // The ID only has to be unique among the siblings of one parent (the
+    // counter is global, which is stricter than necessary but harmless),
+    // and it must not collide with the SDK's own WM_COMMAND id ranges
+    // (StatusBar 100-200, Toolbar 3000+, MenuBar 5000+).
+    const int ctrlId = detail::NextControlId();
+    const detail::RectPx p = detail::ToPx(bounds_);
+    hwnd = CreateWindowExW(0, L"STATIC", nullptr,
+        WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
+        p.x, p.y, p.w, p.h,
+        parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ctrlId)), hi, nullptr);
     if (!filePath.empty()) {
         // Gdiplus::Image is owned by std::unique_ptr, auto-deleted on
         // Image widget destruction.
@@ -8317,18 +9194,80 @@ inline void Image::OnSync() {
     SyncPosAndEnable();
     SyncInvalidate();
 }
-inline LRESULT ImageDrawItem(HWND h, WPARAM, LPARAM l) {
+inline LRESULT ImageDrawItem([[maybe_unused]] HWND h, WPARAM, LPARAM l) {
     DRAWITEMSTRUCT* dis = (DRAWITEMSTRUCT*)l;
     if (!dis || dis->CtlType != ODT_STATIC) return FALSE;
-    Widget* wgt = (Widget*)GetWindowLongPtrW(h, GWLP_USERDATA);
+    // The Widget* comes from the ITEM window (the STATIC control that asked
+    // to be owner-drawn), NOT from `h`.
+    //
+    // `h` is the window that RECEIVED the WM_DRAWITEM — the control's
+    // parent. Reading GWLP_USERDATA from it gives the parent's own
+    // userdata (0 for the top-level window, whose AppWndProc never sets
+    // it), so the lookup always failed and the image never drew.
+    //
+    // DRAWITEMSTRUCT::hwndItem is the control that owns the item, and
+    // Application::registerHWND stored the Image* there — so this is the
+    // window whose userdata actually points at the widget.
+    Widget* wgt = (Widget*)GetWindowLongPtrW(dis->hwndItem, GWLP_USERDATA);
     if (!wgt) return FALSE;
-    Image& img = wgt->as<Image>();
-    if (!img.gdiImage) return FALSE;
+    Image* img = wgt->dyn<Image>();
+    if (!img) return FALSE;
+    // Fill the item rectangle with the application's background colour
+    // FIRST — and do it EVEN WHEN THERE IS NO IMAGE.
+    //
+    // An owner-draw control does not erase its own background — the owner
+    // is responsible for it. Without this fill a PNG with transparency
+    // shows the previous frame's leftovers through the transparent pixels,
+    // and a partially invalidated item leaves a trail of the old picture.
+    //
+    // The fill must happen for the EMPTY case too: "Clear the image" drops
+    // the GDI+ image and expects the widget to go blank. If the empty case
+    // returned early, the old pixels stayed on screen and the button looked
+    // like it did nothing. Filling first and then returning TRUE turns the
+    // widget into an empty (background-coloured) box, which is exactly
+    // what "cleared" should look like.
+    //
+    // The brush is the same one the window hands out for WM_CTLCOLOR*,
+    // so the image sits on exactly the same surface as the rest of the
+    // content.
+    //
+    // The fill has to happen BEFORE the Gdiplus::Graphics is created: a
+    // Graphics object takes exclusive use of the HDC it is built on, and
+    // drawing GDI onto that DC while the Graphics is alive is undefined.
+    if (Application* app = detail::g_currentApp) {
+        RECT fill{ dis->rcItem.left, dis->rcItem.top,
+                   dis->rcItem.right, dis->rcItem.bottom };
+        HBRUSH br = app->backgroundBrush
+            ? app->backgroundBrush
+            : (HBRUSH)GetSysColorBrush(COLOR_WINDOW);
+        FillRect(dis->hDC, &fill, br);
+    }
+    // No image: the background fill above already cleared the widget, and
+    // the answer is TRUE so Win32 does not fall back to its own painting
+    // (which would put the default STATIC text back on the surface).
+    if (!img->gdiImage) return TRUE;
     Gdiplus::Graphics g(dis->hDC);
-    g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+    // CompositingModeSourceOver — the default — blends the source with what
+    // is already in the DC.
+    //
+    // SourceCopy was used before, but it REPLACES the destination pixels
+    // instead of blending them, so a PNG with a transparent channel wrote
+    // its raw alpha straight into the DC and the transparent areas came
+    // out black. Blending over the background fill above gives the correct
+    // result for both opaque and transparent images.
     g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-    Gdiplus::Image* gdiImg = img.gdiImage.get();
-    Gdiplus::RectF dest(0, 0, (Gdiplus::REAL)dis->rcItem.right, (Gdiplus::REAL)dis->rcItem.bottom);
+    Gdiplus::Image* gdiImg = img->gdiImage.get();
+    // The destination is the WHOLE item rectangle, expressed as a width and
+    // a height.
+    //
+    // Using `rcItem.right` / `rcItem.bottom` as if they were the extent
+    // only works while rcItem starts at the origin. The item rectangle is
+    // in the control's client area, and a partially invalidated item can
+    // start anywhere — so the extent has to be the DIFFERENCE.
+    const Gdiplus::REAL destW = (Gdiplus::REAL)(dis->rcItem.right - dis->rcItem.left);
+    const Gdiplus::REAL destH = (Gdiplus::REAL)(dis->rcItem.bottom - dis->rcItem.top);
+    if (destW <= 0 || destH <= 0) return TRUE;
+    Gdiplus::RectF dest(0, 0, destW, destH);
     g.DrawImage(gdiImg, dest, 0, 0,
         (Gdiplus::REAL)gdiImg->GetWidth(), (Gdiplus::REAL)gdiImg->GetHeight(),
         Gdiplus::UnitPixel);
@@ -8389,8 +9328,14 @@ inline void Checkbox::OnCreate(HWND parent, HINSTANCE hi) {
     //                         it is the only way to express "indeterminate")
     //   * otherwise checked wins (the caller said so)
     int initial = (checkState != 0) ? checkState : (checked ? 1 : 0);
+    // An "indeterminate" initial state can only be shown by a tri-state
+    // checkbox. If the widget is not in tri-state mode, the control would
+    // render it as unchecked — so the MODEL has to say unchecked too,
+    // otherwise the model claims "indeterminate" while the box is plainly
+    // empty.
+    if (initial == 2 && !triState) initial = 0;
     WORD initialWin = (initial == 1 ? BST_CHECKED
-                     : initial == 2 && triState ? BST_INDETERMINATE
+                     : initial == 2 ? BST_INDETERMINATE
                      : BST_UNCHECKED);
     ::SendMessageW(hwnd, BM_SETCHECK, initialWin, 0);
     // Keep the model consistent with what the control now shows.
@@ -8472,9 +9417,9 @@ inline LRESULT Radio::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, 
         // level (Win32 takes care of unchecking other BS_AUTORADIOBUTTON
         // buttons in the same group), but the model-level `checked`
         // field on every other Radio would stay at its old value. We
-        // walk the sibling Radio widgets (those whose hwnd is a child
-        // of the same parent HWND) and explicitly set checked=false
-        // on each so the model stays in sync with what the user sees.
+        // walk the sibling Radio widgets and explicitly set checked=false
+        // on the ones in OUR group, so the model stays in sync with what
+        // the user sees.
         // We also push the new state to bindValue (single source of
         // truth flows back to other bound widgets).
         if (parentHwnd) {
@@ -8482,17 +9427,57 @@ inline LRESULT Radio::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, 
             // Iterate children of parentHwnd and find ones that are
             // also Radio widgets — App's widgetOf map gives us O(1)
             // lookup by hwnd.
-            HWND ch = GetWindow(parentHwnd, GW_CHILD);
-            for (; ch; ch = GetWindow(ch, GW_HWNDNEXT)) {
+            //
+            // The old code cleared EVERY sibling Radio regardless of
+            // group, so two independent radio groups on one form (say
+            // "Male/Female" and "Yes/No") cancelled each other in the
+            // model — the UI showed one selection in each group while
+            // the model claimed only one radio anywhere was checked.
+            //
+            // Win32's grouping rule: a radio with WS_GROUP starts a new
+            // group, and the group runs until the NEXT radio with
+            // WS_GROUP. A run of radios with no WS_GROUP at all is one
+            // implicit group.
+            //
+            // So the group of THIS radio is found by walking BACKWARDS
+            // from it to the nearest WS_GROUP radio (or to the first
+            // radio in the parent, which starts an implicit group), and
+            // it ENDS at the next WS_GROUP radio after this one.
+            //
+            // The walk is done in two passes over the same child list:
+            // one backwards to find the group's start, one forwards to
+            // clear the members.
+            std::vector<Radio*> radios;
+            for (HWND ch = GetWindow(parentHwnd, GW_CHILD); ch;
+                 ch = GetWindow(ch, GW_HWNDNEXT)) {
                 Widget* wgt = app ? app->findByHwnd(ch) : nullptr;
                 if (!wgt) continue;
-                if (wgt == this) continue;
-                if (wgt->kind() && wcscmp(wgt->kind(), L"Radio") == 0) {
-                    // Setting checked=false on every sibling Radio
-                    // (regardless of group) is conservative; WS_GROUP
-                    // already enforces the visible UI so this only
-                    // affects the SDK's model.
-                    static_cast<Radio*>(wgt)->checked = false;
+                if (!wgt->kind() || wcscmp(wgt->kind(), L"Radio") != 0) continue;
+                radios.push_back(static_cast<Radio*>(wgt));
+            }
+            // Where are we in that list?
+            int self = -1;
+            for (size_t i = 0; i < radios.size(); ++i) {
+                if (radios[i] == this) { self = (int)i; break; }
+            }
+            if (self >= 0) {
+                // The group's START: the nearest WS_GROUP radio at or
+                // before us, or the first radio in the parent (the start
+                // of an implicit group).
+                int grpBegin = 0;
+                for (int i = self; i >= 0; --i) {
+                    if (radios[i]->groupStart) { grpBegin = i; break; }
+                    if (i == 0) { grpBegin = 0; break; }
+                }
+                // The group's END: the next WS_GROUP radio after us.
+                int grpEnd = (int)radios.size() - 1;
+                for (int i = self + 1; i < (int)radios.size(); ++i) {
+                    if (radios[i]->groupStart) { grpEnd = i - 1; break; }
+                }
+                // Clear every OTHER radio in our group.
+                for (int i = grpBegin; i <= grpEnd; ++i) {
+                    if (radios[i] == this) continue;
+                    radios[i]->checked = false;
                 }
             }
         }
@@ -9040,8 +10025,29 @@ inline HTREEITEM AddTreeNodeAndReturn(HWND hTv, HTREEITEM parent, const TreeNode
         is.item.state = INDEXTOSTATEIMAGEMASK(2);
         is.item.stateMask = TVIS_STATEIMAGEMASK;
     }
+    // The bold / disabled flags come from the MODEL, so they survive a
+    // rebuild. TVIS_BOLD and TVIS_CUT can be set through TVM_INSERTITEM
+    // (they are plain state bits, not part of the state-image mask), so
+    // they are added to the mask here.
+    if (n.bold) {
+        is.item.state |= TVIS_BOLD;
+        is.item.stateMask |= TVIS_BOLD;
+    }
+    if (!n.enabled) {
+        is.item.state |= TVIS_CUT;
+        is.item.stateMask |= TVIS_CUT;
+    }
     HTREEITEM h = TreeView_InsertItem(hTv, &is);
     for (auto& c : n.children) AddTreeNodeAndReturn(hTv, h, c);
+    // Expand the node when it asked for it (`TreeNode::expanded`).
+    //
+    // TVIS_EXPANDED cannot be set through TVM_INSERTITEM — the state mask
+    // above is TVIS_STATEIMAGEMASK, which only carries the state-image
+    // index — so the only way to expand a node is a separate TVM_EXPAND
+    // once the handle exists. Which is what this does.
+    if (h && n.expanded) {
+        TreeView_Expand(hTv, h, TVE_EXPAND);
+    }
     return h;
 }
 // TreeView model/view sync. Rebuild nodeHandles + handleIndex by
@@ -9152,20 +10158,53 @@ inline void TreeView_::RemoveNode(HTREEITEM h) {
     // HTREEITEMs into a tree that's been shrunk.
     auto it = handleIndex.find(h);
     if (it != handleIndex.end()) {
-        size_t targetIdx = it->second;
-        size_t cur = 0;
-        std::function<void(std::vector<TreeNode>&)> removeAt =
-            [&](std::vector<TreeNode>& v) {
-            for (size_t i = 0; i < v.size(); ++i) {
-                if (cur == targetIdx) {
-                    v.erase(v.begin() + i);
-                    return;
+        const size_t targetIdx = it->second;
+        // Find the VECTOR that holds the node at DFS index `targetIdx`,
+        // and the node's position in it, so the node can be erased from
+        // exactly that vector.
+        //
+        // The old code erased with a recursive walk that compared a
+        // running counter against the target index:
+        //
+        //     for (size_t i = 0; i < v.size(); ++i) {
+        //         if (cur == targetIdx) { v.erase(v.begin() + i); return; }
+        //         ++cur;
+        //         removeAt(v[i].children);
+        //     }
+        //
+        // Two things were wrong with it. The `return` only unwound ONE
+        // level, so the enclosing loop carried on with `cur` still equal
+        // to the target — and erased the node's SIBLING as well. And the
+        // counter was never advanced past a subtree, so the index space
+        // it walked was not the DFS space the rest of the SDK uses.
+        //
+        // Concretely: removing a node from inside a subtree also removed
+        // the subtree's next sibling, and the model and the view drifted
+        // apart for good.
+        //
+        // This walk counts exactly like `detail::TreeNodeAt` — node
+        // first, then its children — so the index means the same thing
+        // here as it does in the events.
+        std::vector<TreeNode>* holder = nullptr;
+        size_t pos = 0;
+        {
+            size_t cur = 0;
+            std::function<bool(std::vector<TreeNode>&)> findIn =
+                [&](std::vector<TreeNode>& v) -> bool {
+                for (size_t i = 0; i < v.size(); ++i) {
+                    if (cur == targetIdx) {
+                        holder = &v;
+                        pos = i;
+                        return true;
+                    }
+                    ++cur;                       // this node
+                    if (findIn(v[i].children)) return true;
                 }
-                ++cur;
-                removeAt(v[i].children);
-            }
-        };
-        removeAt(roots);
+                return false;
+            };
+            findIn(roots);
+        }
+        if (holder) holder->erase(holder->begin() + pos);
     }
     TreeView_DeleteItem(hwnd, h);
     // Drop our handle from the index BEFORE rebuilding, so the
@@ -9464,8 +10503,59 @@ inline void TabControl_::OnCreate(HWND parent, HINSTANCE hi) {
     if (hwnd) {
         TCITEMW t{}; t.mask = TCIF_TEXT; t.pszText = (LPWSTR)tabs[i].title.c_str();
         TabCtrl_InsertItem(hwnd, i, &t);
+        // The new tab is only useful if it can be SEEN. Without this the
+        // runtime tab is added to the strip but the control keeps showing
+        // the old selection, so the user never notices it appeared.
+        //
+        // TCM_SETCURSEL does not send TCN_SELCHANGE, so the widget's own
+        // onSelect signal is not fired from here — the body of the new tab
+        // still has to be created and shown, and the caller decides what
+        // "selected" means for their app.
+        if (!tabs.empty()) {
+            ::SendMessageW(hwnd, TCM_SETCURSEL, (WPARAM)i, 0);
+            selectedIndex = i;
+        }
     }
     return i;
+}
+inline void TabControl_::SetTabBody(int i, std::unique_ptr<Widget> body) {
+    if (i < 0 || i >= (int)tabs.size()) return;
+    // Tear down the previous body, if there was one. Its native windows
+    // live under the TabControl's own hwnd, so they have to be destroyed
+    // explicitly — they are not children of `tabs` and would otherwise
+    // linger as invisible windows.
+    if (tabs[i].body) {
+        detail::WalkDeep(tabs[i].body.get(), [](Widget& cw) {
+            if (cw.hwnd) DestroyWindow(cw.hwnd);
+        });
+    }
+    tabs[i].body = std::move(body);
+    if (!hwnd || !tabs[i].body) return;
+
+    // Create the body's native windows, parented to the TabControl's own
+    // hwnd — the same host OnCreate uses for a tab's body. That keeps the
+    // body clipped to the tab control and makes its coordinates relative
+    // to the tab control.
+    Application* app = detail::g_currentApp;
+    detail::CreateSubtree(tabs[i].body.get(), hwnd, app ? app->hInst : nullptr);
+
+    // Lay the body out and sync it. A freshly created body has never been
+    // measured or arranged, so without this its widgets sit at (0,0) with
+    // no size and the page looks empty even though the windows exist.
+    //
+    // The TabControl arranges its bodies itself (see OnArrange), so the
+    // relayout has to go through the TabControl rather than through the
+    // body — otherwise the body is measured against its own zero bounds
+    // instead of against the tab control's body region.
+    if (app) app->relayout(this);
+
+    // Show the body if this tab is the selected one, hide it otherwise.
+    // The same rule OnAfterSync applies to every other tab.
+    const bool show = (i == selectedIndex);
+    detail::WalkDeep(tabs[i].body.get(), [show](Widget& cw) {
+        cw.ApplyVisible(show);
+        if (cw.hwnd) ShowWindow(cw.hwnd, show ? SW_SHOW : SW_HIDE);
+    });
 }
 inline void TabControl_::RemoveTab(int i) {
     if (i < 0 || i >= (int)tabs.size()) return;
@@ -10311,7 +11401,12 @@ inline void Toolbar_::RebuildButtons() {
         // text-only button.
         auto it = iconIndex.find(buttons[i].icon);
         b.iBitmap = (it != iconIndex.end()) ? it->second : I_IMAGENONE;
+        // The enabled/hidden state comes from the MODEL, not from a
+        // hard-coded "enabled" — the rebuild has to restore whatever the
+        // caller had set through EnableButton / HideButton.
         b.fsState = TBSTATE_ENABLED;
+        if (!buttons[i].enabled) b.fsState |= TBSTATE_DISABLED;
+        if (buttons[i].hidden)    b.fsState |= TBSTATE_HIDDEN;
         b.fsStyle = BTNS_BUTTON;
         if (buttons[i].dropdown) b.fsStyle = BTNS_DROPDOWN;
         // Toolbar IDs in 3000-range to avoid collision
@@ -10356,6 +11451,12 @@ inline LRESULT Toolbar_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM 
         int idx = (id >= 3000) ? (id - 3000) : -1;
         if (idx >= 0 && (size_t)idx < buttons.size() && !buttons[idx].onClick.empty()) {
             ClickEvent ev; ev.sender = this;
+            // Same as for a Button: a WM_COMMAND carries no modifier state,
+            // so the currently-held keys are the only source.
+            ev.modifiers = detail::CurrentModifiers();
+            DWORD mp = GetMessagePos();
+            ev.screenPos.x = (double)(short)LOWORD(mp);
+            ev.screenPos.y = (double)(short)HIWORD(mp);
             buttons[idx].onClick.emit(ev);
             return 0;
         }
@@ -10401,24 +11502,61 @@ inline void Statusbar_::SyncParts() {
     // before being passed to the native control. Without this, the same
     // configuration renders as different physical widths on 100%-DPI vs
     // 200%-DPI monitors.
+    //
+    // SB_SETPARTS takes an array of n+1 RIGHT EDGES, not widths:
+    //
+    //     { 100, 250, -1 }
+    //
+    // means "part 0 ends at x=100, part 1 ends at x=250, part 2 runs to
+    // the right edge". The array is cumulative — the width of part i is
+    // edges[i+1] - edges[i] — so the edges have to be built by ACCUMULATING
+    // the declared widths.
+    //
+    // The old code wrote the distance from the right edge
+    // (wPx - width) and used an equal-split formula for the middle parts,
+    // neither of which is a right edge. With two parts the first one came
+    // out as "window width minus 520" instead of 520, and with three or
+    // more parts the boundaries were simply wrong.
+    //
+    // The last edge is -1, which is how Win32 is told "this part takes the
+    // rest of the bar".
     const double s = detail::Scale();
     const int wPx = (int)std::lround(bounds_.w * s);
     std::vector<int> pp(n + 1);
+    int edge = 0;
     for (int i = 0; i < n; ++i) {
-        if (parts[i].width > 0) pp[i] = wPx - (int)std::lround(parts[i].width * s);
-        else if (i == n - 1)  pp[i] = -1;
-        else                  pp[i] = wPx / n * (n - i);
+        if (parts[i].width > 0) {
+            // A declared width in DIPs — advance the right edge by it.
+            edge += (int)std::lround(parts[i].width * s);
+        } else if (i == n - 1) {
+            // The last part with no declared width takes the rest.
+            edge = -1;
+        } else {
+            // A part with no declared width that is NOT the last one:
+            // give it an equal share of what is left, so the remaining
+            // parts still have somewhere to go.
+            int rest = wPx - edge;
+            int share = rest / (n - i);
+            if (share < 1) share = 1;
+            edge += share;
+        }
+        pp[i] = edge;
     }
+    pp[n] = -1;   // the right edge of the whole bar
     ::SendMessageW(hwnd, SB_SETPARTS, (WPARAM)n, (LPARAM)pp.data());
 
     // Push the part text too — user code that mutates parts[i].text after
     // construction (the common case) needs its edits to reach the HWND.
     for (int i = 0; i < n; ++i) {
         ::SendMessageW(hwnd, SB_SETTEXT, (WPARAM)i, (LPARAM)parts[i].text.c_str());
-        if (parts[i].icon != StockIcon::None) {
-            HICON hi = detail::StockIconHandle(parts[i].icon);
-            if (hi) ::SendMessageW(hwnd, SB_SETICON, (WPARAM)i, (LPARAM)hi);
-        }
+        // The icon is pushed every time, including the "no icon" case.
+        // SB_SETICON with a null handle REMOVES the icon, so skipping the
+        // call when the model says "no icon" would leave the previous
+        // icon on screen — the model and the control would disagree.
+        HICON hi = (parts[i].icon == StockIcon::None)
+            ? nullptr
+            : detail::StockIconHandle(parts[i].icon);
+        ::SendMessageW(hwnd, SB_SETICON, (WPARAM)i, (LPARAM)hi);
     }
 }
 inline void Statusbar_::OnSync() {
@@ -10438,52 +11576,122 @@ inline Size Rebar_::OnMeasure(Size available) {
 }
 inline void Rebar_::OnArrange(Rect final) { bounds_ = final; }
 inline void Rebar_::OnCreate(HWND parent, HINSTANCE hi) {
+    // NOTE: no RBS_AUTOSIZE here.
+    //
+    // RBS_AUTOSIZE makes the rebar size ITSELF to the height of its bands
+    // — which is a chicken-and-egg problem: a rebar with no bands yet
+    // has height 0, and RB_INSERTBAND REFUSES to insert a band into a
+    // rebar that has no room for it. So the insert fails, no band ever
+    // gets in, and the rebar stays 0 pixels tall and completely empty.
+    //
+    // Measured: with RBS_AUTOSIZE the sample's two bands (a Toolbar and
+    // a Label) produced RB_GETBANDCOUNT == 0 and a 2087x0 window.
+    //
+    // The SDK manages the rebar's height itself — the rebar is a pinned
+    // overlay at the top of the window, sized by fixedHeight or by the
+    // 56-DIP default — so the native control must keep the height it is
+    // given instead of overriding it.
     hwnd = CreateWindowDip(0, REBARCLASSNAMEW, nullptr,
-        WS_CHILD | WS_VISIBLE | CCS_TOP | CCS_NODIVIDER | RBS_AUTOSIZE, bounds_, parent, hi);
+        WS_CHILD | WS_VISIBLE | CCS_TOP | CCS_NODIVIDER, bounds_, parent, hi);
     detail::UseModernVisualStyle(hwnd);
     // The rebar owns its band children, so it has to answer the
     // WM_CTLCOLOR* messages they send it.
     detail::InstallNotifyForwarder(hwnd);
     REBARINFO ri{}; ri.cbSize = sizeof(ri);
     ::SendMessageW(hwnd, RB_SETBARINFO, 0, (LPARAM)&ri);
-      // Bands are children of the Rebar (hwnd), not the top-level window
-      // (parent). This makes RB_INSERTBAND work correctly and lets
-      // TabControl's body-hide pass find and hide them.
-      for (auto& band : bands) {
+    // Bands are children of the Rebar (hwnd), not the top-level window
+    // (parent). This makes RB_INSERTBAND work correctly and lets
+    // TabControl's body-hide pass find and hide them.
+    //
+    // The CHILD WINDOWS are created here, but the native bands are
+    // inserted later — in OnSync, once the rebar has a real size.
+    //
+    // RB_INSERTBAND on a rebar that is still 0x0 (which is the case
+    // during the creation pass: bounds_ is {0,0,0,0} until the layout
+    // runs) FAILS. The call returns 0 and RB_GETBANDCOUNT stays 0, so
+    // the rebar renders as an empty strip and every band the user
+    // declared is simply gone — with no error anywhere.
+    //
+    // Win32 needs room to lay a band out, and a band with no room is
+    // rejected outright. Inserting the bands once the control has been
+    // given its real size makes the insert succeed.
+    for (auto& band : bands) {
+        if (!band.child) continue;
+        detail::CreateSubtree(band.child.get(), hwnd, hi);
+    }
+}
+
+// Insert the native bands for every band that does not have one yet.
+//
+// Split out of OnSync so it can also be called after a band is added at
+// runtime. `inserted_` counts the bands already handed to the native
+// control, so the loop only ever adds what is new and never re-inserts
+// an existing band (which would duplicate it).
+inline void Rebar_::InsertPendingBands() {
+    if (!hwnd) return;
+    while (inserted_ < (int)bands.size()) {
+        RebarBand& band = bands[(size_t)inserted_];
+        ++inserted_;
         if (!band.child) continue;
         Widget* b = band.child.get();
-        detail::CreateSubtree(b, hwnd, hi);
-        if (b->hwnd) {
-            REBARBANDINFO rb{}; rb.cbSize = sizeof(rb);
-            rb.fMask = RBBIM_STYLE | RBBIM_CHILD | RBBIM_CHILDSIZE | RBBIM_SIZE | RBBIM_TEXT;
-            rb.fStyle = RBBS_CHILDEDGE | RBBS_GRIPPERALWAYS;
-            rb.hwndChild = b->hwnd;
-              // Per-band sizes come from RebarBand, falling back to the
-              // defaults 200 / 24 / 400.
-              //
-              // REBARBANDINFO's cxMinChild / cyMinChild / cx are in
-              // PHYSICAL pixels, while RebarBand expresses them in DIPs
-              // like every other size in the SDK — so they are converted
-              // on the way out. Passing the raw DIP value would make
-              // every band half as wide on a 200%-DPI display.
-              rb.cxMinChild = detail::DipToPx(band.minWidth   > 0 ? band.minWidth   : 200);
-              rb.cyMinChild = detail::DipToPx(band.minHeight  > 0 ? band.minHeight  : 24);
-              rb.cx        = detail::DipToPx(band.initialCx  > 0 ? band.initialCx  : 400);
-            // Per-band title. If the user didn't set one, fall back to
-            // "Band N" so it's still descriptive — never L"" which
-            // RBS_UNDOC_CHEVRON-styles would render as an ugly blank
-            // gripper.
-            std::wstring titleText = band.title;
-            if (titleText.empty()) {
-                titleText = L"Band";
-            }
-            rb.lpText = (LPWSTR)titleText.c_str();
-            ::SendMessageW(hwnd, RB_INSERTBAND, -1, (LPARAM)&rb);
+        if (!b->hwnd) continue;
+        REBARBANDINFO rb{}; rb.cbSize = sizeof(rb);
+        rb.fMask = RBBIM_STYLE | RBBIM_CHILD | RBBIM_CHILDSIZE | RBBIM_SIZE | RBBIM_TEXT;
+        rb.fStyle = RBBS_CHILDEDGE | RBBS_GRIPPERALWAYS;
+        rb.hwndChild = b->hwnd;
+        // Per-band sizes come from RebarBand, falling back to the
+        // defaults 200 / 24 / 400.
+        //
+        // REBARBANDINFO's cxMinChild / cyMinChild / cx are in
+        // PHYSICAL pixels, while RebarBand expresses them in DIPs
+        // like every other size in the SDK — so they are converted
+        // on the way out. Passing the raw DIP value would make
+        // every band half as wide on a 200%-DPI display.
+        rb.cxMinChild = detail::DipToPx(band.minWidth   > 0 ? band.minWidth   : 200);
+        rb.cyMinChild = detail::DipToPx(band.minHeight  > 0 ? band.minHeight  : 24);
+        rb.cx        = detail::DipToPx(band.initialCx  > 0 ? band.initialCx  : 400);
+        // Per-band title. If the user didn't set one, fall back to
+        // "Band N" so it's still descriptive — never L"" which
+        // RBS_UNDOC_CHEVRON-styles would render as an ugly blank
+        // gripper.
+        std::wstring titleText = band.title;
+        if (titleText.empty()) {
+            titleText = L"Band";
         }
+        rb.lpText = (LPWSTR)titleText.c_str();
+        ::SendMessageW(hwnd, RB_INSERTBAND, -1, (LPARAM)&rb);
     }
 }
 inline void Rebar_::OnSync() {
     SyncPosAndEnable();
+    // The bands go in here, not in OnCreate: by now the rebar has been
+    // given its real size, which is what RB_INSERTBAND needs to accept a
+    // band. See the note in OnCreate.
+    InsertPendingBands();
+}
+
+// Defined out of line because it needs detail::CreateSubtree, which is
+// declared further down the header.
+inline int Rebar_::AddBand(std::unique_ptr<Widget> child, const std::wstring& title) {
+    if (!child) return -1;
+    RebarBand b;
+    b.child  = std::move(child);
+    b.title  = title;
+    bands.push_back(std::move(b));
+    const int idx = (int)bands.size() - 1;
+    // A band added while the rebar is already on screen has to be pushed
+    // into the native control right away — the next sync pass would do it
+    // too, but until then the band would exist in the model and nowhere
+    // on screen, and the child widget would have no native window at all.
+    if (hwnd) {
+        Widget* c = bands[(size_t)idx].child.get();
+        if (c && !c->hwnd) {
+            Application* app = detail::g_currentApp;
+            detail::CreateSubtree(c, hwnd, app ? app->hInst : nullptr);
+        }
+        InsertPendingBands();
+    }
+    return idx;
 }
 
 inline Size Pager_::OnMeasure(Size available) {
@@ -10509,6 +11717,50 @@ inline void Pager_::OnCreate(HWND parent, HINSTANCE hi) {
     // messages they send it.
     detail::InstallNotifyForwarder(hwnd);
     detail::CreateSubtree(content.get(), hwnd, hi);
+    // Tell the pager where the content is.
+    //
+    // A pager control does NOT show its child windows until it is given a
+    // scroll position: the documented contract is that the parent sends
+    // PGM_SETPOS with the scroll offset, and only then does the pager
+    // position and reveal the children.
+    //
+    // Without this message the pager stays an empty frame — the child
+    // windows exist and are even moved to the right coordinates by the
+    // SDK's own sync pass, but the pager never displays them, so the
+    // content is simply invisible.
+    //
+    // The SDK does not implement the pager's scroll-coordinate model (the
+    // content is laid out as a plain frame that fills the pager), so the
+    // position it reports is the neutral one: the content's own size, so
+    // the pager shows it from its top-left corner.
+    SendPagerPos();
+}
+
+// Report the content's position to the pager control.
+//
+// The pager's coordinate space is "scroll offset -> content extent". The
+// SDK lays the content out as a simple frame that fills the pager, so the
+// offset is (0,0) and the extent is the content's measured size.
+inline void Pager_::SendPagerPos() {
+    if (!hwnd) return;
+    RECT client{}; GetClientRect(hwnd, &client);
+    const int cw = client.right - client.left;
+    const int ch = client.bottom - client.top;
+    // The content's own size, in the pager's scroll units. When the
+    // content has not been measured yet, fall back to the client size so
+    // the pager still has a sane extent.
+    int cwContent = cw, chContent = ch;
+    if (content) {
+        if (content->prefW_ > 0) cwContent = detail::DipToPx(content->prefW_);
+        if (content->prefH_ > 0) chContent = detail::DipToPx(content->prefH_);
+    }
+    PAGERPOS pos{};
+    pos.cbSize   = sizeof(pos);
+    pos.pos.x    = 0;
+    pos.pos.y    = 0;
+    pos.cx       = std::max(cw, cwContent);
+    pos.cy       = std::max(ch, chContent);
+    ::SendMessageW(hwnd, PGM_SETPOS, 0, (LPARAM)&pos);
 }
 // Pager's content widgets need to be measured/arranged inside the
 // Pager's bounds AND those bounds need to be propagated to their
@@ -10537,6 +11789,10 @@ inline void Pager_::OnSync() {
     // walk content here too. Without this, content widgets stay at
     // their (0,0,0,0) initial position.
     if (content) detail::WalkDeep(content.get(), [](Widget& cw) { cw.OnSync(); });
+    // Re-report the position: the pager decides whether its children are
+    // visible from this message, so it has to be sent again whenever the
+    // pager was resized.
+    SendPagerPos();
 }
 
 inline Size Animate_::OnMeasure([[maybe_unused]] Size available) {

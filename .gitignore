@@ -1,17 +1,10 @@
-# Build artifacts
+# Build output
 *.exe
 *.o
 *.obj
-*.a
-*.lib
 
-# Runtime / debug logs produced by the SDK's DbgLog
-*.log
-*.out
+# Sample screenshots (regenerate with tools\snap.ps1)
+shots/*.png
 
-# Editor / OS noise
-.vscode/
-.idea/
-*.swp
-Thumbs.db
-Desktop.ini
+# Probe binaries (the sources are tracked)
+tools/probe_*.exe
