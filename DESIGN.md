@@ -9,12 +9,12 @@
 
 **header-only 的现代 C++20 Win32 GUI SDK：用声明式的方式描述控件树，SDK 负责创建原生 HWND、做 measure/arrange 布局、路由消息、保持模型与界面同步。**
 
-两个头文件：
+两个部分，同一个头文件：
 
-| 文件 | 内容 |
+| 位置 | 内容 |
 |---|---|
-| `gui.hpp` | 公开 API：类型、控件、事件、容器。用户只 include 这个。 |
-| `gui_detail.hpp` | 全部 Win32 实现。在 `gui.hpp` 末尾被 include。 |
+| `gui.hpp` 前半 | 公开 API：类型、控件、事件、容器。 |
+| `gui.hpp` 后半 | 全部 Win32 实现。 |
 
 无第三方依赖，只依赖 Windows SDK。构建脚本使用 **C++20**
 （`-std=c++20`）。
@@ -559,8 +559,7 @@ Win32 控件对「谁来持有这份数据」的处理并不统一。SDK 按下�
 gui_sdk/
 ├── DESIGN.md            # 本文件
 ├── README.md            # 使用说明
-├── gui.hpp              # 公开 API（用户 include 这个）
-├── gui_detail.hpp       # 全部实现（被 gui.hpp 末尾 include）
+├── gui.hpp              # 公开 API + 全部实现（单文件，用户 include 这个）
 ├── gui.manifest         # ComCtl32 v6 + PerMonitorV2 DPI
 ├── gui.rc               # 把 manifest 编成 RT_MANIFEST 资源
 ├── embed_manifest.bat   # 把 manifest 注入已构建的 exe

@@ -5,8 +5,7 @@ styles, per-monitor DPI.
 
 ## Getting started
 
-`gui.hpp` includes `gui_detail.hpp` at the bottom, so a single include is
-all you need.
+`gui.hpp` is self-contained — a single include is all you need.
 
 ```cpp
 #include "gui.hpp"

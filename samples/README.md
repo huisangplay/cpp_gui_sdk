@@ -1,15 +1,17 @@
 # Samples
 
-Four standalone sample applications that exercise the SDK's widget set.
-Each one is a separate program with a single focus, so you can tell which
-part of the SDK is responsible for a problem you see.
+Standalone sample applications that exercise the SDK's widget set. Each one
+is a separate program with a single focus, so you can tell which part of the
+SDK is responsible for a problem you see.
 
 | Sample | Source | Focus |
 | --- | --- | --- |
 | 01 — Controls | `01_controls.cpp` | Every basic control: labels, buttons, edits, combo box, list box, checkboxes, radios, IP address, date/time, hotkey, month calendar, slider, progress bar, group box. |
 | 02 — Binding | `02_binding.cpp` | `Observable<T>` models driving the UI, and the UI writing back into the model. |
 | 03 — Views | `03_views.cpp` | Composite views: ListView, TreeView, TabControl, RichEdit, Toolbar, ScrollView. |
-| 04 — Media | `04_media.cpp` | `Image` (GDI+ raster) and `Animate` (AVI playback) — the two widgets that load an external file. |
+| 04 — Menu & Events | `04_menu_events.cpp` | A multi-level `MenuBar` (nested submenus, separators, checkable items, runtime-built submenus) plus every widget event source, all reporting into the status bar. |
+| 05 — Scrolling | `05_scrolling.cpp` | `ScrollView` (container, wheel + keyboard + arrows) and the standalone `Scrollbar` control (range / page / position, two-way binding). |
+| 06 — Child windows | `06_childwindows.cpp` | Container nesting: GroupBox inside GroupBox, TabControl pages, ScrollView bodies, `Grid` with column spans, and adding widgets at runtime. |
 
 ## Building
 
@@ -22,7 +24,7 @@ then embeds `gui.manifest` into the executable's resource section and
 verifies the result. To rebuild a single sample:
 
 ```bat
-build_samples.bat 01
+build_samples.bat 04
 ```
 
 The manifest is what makes the process use the modern common controls
@@ -30,24 +32,6 @@ The manifest is what makes the process use the modern common controls
 render in the flat grey Win95 style, and `SysIPAddress32` / `SysLink` do
 not exist at all — so the IP address and the link label would silently
 fail to appear.
-
-## Assets
-
-`samples/assets/` holds the files the samples load:
-
-| File | Used by | What it is |
-| --- | --- | --- |
-| `checker.png` | `04_media` | a 64×64 PNG: a blue circle on a checkerboard, so any distortion is obvious |
-| `upload.avi` | `04_media` | a 272×60, 34-frame, 10 fps AVI |
-
-The AVI is a `BI_RLE8` (uncompressed) stream. That matters: the Win32
-`ANIMATE_CLASS` control plays **uncompressed** AVIs only, and it refuses
-a file with a compressed codec *silently* — the control just stays
-blank. `tools\avinfo.exe` prints what a given AVI contains:
-
-```bat
-tools\avinfo.exe samples\assets\upload.avi
-```
 
 ## What to check in each sample
 
@@ -84,18 +68,50 @@ tools\avinfo.exe samples\assets\upload.avi
   when the content actually overflows.
 - The Toolbar buttons work and the status bar reports the last action.
 
-### 04_media
+### 04_menu_events
 
-- The PNG renders as a **square** — 64×64 DIPs, not stretched to the
-  width of the window. `Image` draws the bitmap into the control's
-  client rect, so a control that is wider than it is tall would squash
-  it; the widget declares an explicit width to keep the aspect ratio.
-- The AVI plays on its own, in a loop, without a click.
-- The animation keeps its 272×60 shape — it is not scaled up to the
-  width of the window.
-- Resizing the window does not distort either one.
-- The assets are found relative to the **executable**, so the sample
-  works when launched from the repo root and from `samples\` alike.
+- The File / Edit / View / Help menus open. Every item does what its
+  caption says.
+- `File → Recent files` is a submenu that was **built at runtime** — open it
+  and the entries listed there are the ones the status bar reports.
+- Submenus nest more than one level deep; hovering a submenu opens it to
+  the side, and the arrow keys walk the tree.
+- Separators are drawn as a line and cannot be picked.
+- The **Word wrap** item is checkable: clicking it toggles the tick, and
+  the tick state survives opening the menu again.
+- A disabled item is greyed out and does not fire.
+- Toolbar buttons and menu items report the **same** action in the status
+  bar, so the two routes are interchangeable.
+- Clicking anything else — button, checkbox, radio, tristate, edit, combo
+  entry, list row, tree node, tab — updates the status bar with the
+  widget's name and its new value.
+- Hovering a control shows its tooltip.
+
+### 05_scrolling
+
+- The vertical `ScrollView` scrolls with the mouse wheel, with the arrow
+  buttons, and with PageUp / PageDown / Home / End.
+- Its scrollbar appears **only** once the content is taller than the
+  viewport, and the thumb length is proportional to the visible fraction.
+- The standalone horizontal `Scrollbar`'s thumb actually **travels** — it is
+  not a full-length, immovable thumb. Drag it and the label follows.
+- The `Home` / `Up` / `Down` / `End` buttons move the position, and the
+  two scrollbars stay in sync with the model.
+- The standalone vertical `Scrollbar` behaves the same way.
+- The horizontal `ScrollView` scrolls left to right, and its bar sits at the
+  **bottom** of the widget, not the side.
+
+### 06_childwindows
+
+- A button inside a `GroupBox` inside a `GroupBox` still receives its
+  click — the click is forwarded up the parent chain, so the status bar
+  reports it even though it is three levels deep.
+- The tab body is clipped by the `TabControl`, and only the selected page
+  is visible.
+- The `ScrollView`'s body is clipped by its viewport and scrolls.
+- The `Grid`'s cells line up, and a cell can span several columns.
+- Clicking **Add widget** puts a live button into an already-displayed
+  `GroupBox`, in the right place, and it is immediately clickable.
 
 ## Notes
 
