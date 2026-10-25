@@ -1,0 +1,22 @@
+// gui.rc — resource script for the Win32 GUI SDK samples.
+//
+// The manifest is what makes the process use the MODERN common controls
+// (ComCtl32 v6) instead of the ancient v5.81 that MinGW's CRT links by
+// default. Without it:
+//   * every control renders in the flat grey Win95 style
+//   * SysIPAddress32 (IpAddress), SysLink (Label link) and SysPager (Pager)
+//     do not exist at all, so those widgets silently fail to appear
+//
+// Compiled with windres and linked in:
+//   windres -i gui.rc -o gui_res.o
+//   g++ ... gui_res.o -o app.exe
+//
+// See embed_manifest.bat for embedding the manifest into an ALREADY-built
+// exe (post-link), and build_all.bat / build_all.ps1 for the build-time path.
+
+#define RT_MANIFEST 24
+
+// ID 1 is CREATEPROCESS_MANIFEST_RESOURCE_ID — the id the Windows loader
+// looks for first. It is also the id MinGW's default-manifest.o uses, so
+// linking our resource in REPLACES the default rather than racing it.
+1 RT_MANIFEST "gui.manifest"

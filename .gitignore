@@ -1,0 +1,17 @@
+# Build artifacts
+*.exe
+*.o
+*.obj
+*.a
+*.lib
+
+# Runtime / debug logs produced by the SDK's DbgLog
+*.log
+*.out
+
+# Editor / OS noise
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+Desktop.ini
