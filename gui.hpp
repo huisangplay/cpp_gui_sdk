@@ -3373,47 +3373,7 @@ using RichEdit = RichEdit_;
 
 // ===== Menu =====
 
-// A single menu entry.
-//
-// Three shapes are supported, and they compose:
-//
-//   * a plain command — `text` plus an `onClick` signal;
-//   * a SEPARATOR — `text == L"-"` (or `separator = true`). It draws a
-//     horizontal rule and carries no signal;
-//   * a SUBMENU — `subItems` is non-empty. The item becomes a popup menu
-//     whose entries are the nested items.
-//
-// A command can also be CHECKABLE (`checkable = true`), in which case the
-// item gets a check column and `checked` says whether the check is shown.
-// Toggling it from code goes through `MenuBar::SetItemChecked`, which
-// updates both the model and the native menu.
-//
-// `std::vector<MenuItem>` inside `MenuItem` is the one place where a type
-// contains itself. It is legal because `std::vector` only needs the element
-// type to be complete when the vector is instantiated, not when the
-// element type is declared — but it does mean `MenuItem` must be declared
-// before the `std::vector<MenuItem>` member is used.
-struct MenuItem {
-    std::wstring text;
-    Signal<ClickEvent> onClick;
-
-    // Nested items — when this is non-empty the item opens a submenu.
-    std::vector<MenuItem> subItems;
-
-    // Explicit separator flag. A text of L"-" also means "separator", so
-    // this only matters for a separator with a different label.
-    bool separator = false;
-
-    // Checkable items render with a check mark in the left column.
-    bool checkable = false;
-    bool checked   = false;
-
-    // A disabled item is greyed out and cannot be chosen.
-    bool enabled = true;
-
-    MenuItem() = default;
-    MenuItem(std::wstring t) : text(std::move(t)) {}
-};
+struct MenuItem { std::wstring text; Signal<ClickEvent> onClick; };
 struct MenuEntry { std::wstring text; std::vector<MenuItem> items; };
 struct MenuBar_ : Widget {
     struct Options {
@@ -3435,47 +3395,11 @@ struct MenuBar_ : Widget {
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
-
-    // Helper for stable per-item command IDs.
-    //
-    // Bumped MenuBar base to 5000 so it can't collide with Toolbar
-    // (which uses 3000+i) when a window has both. StatusBar is in
-    // WM_COMMAND, IDs 100-200 (kept low to avoid menu/toolbar).
-    //
-    // The ids actually handed out are assigned by Rebuild() and recorded
-    // in `idMap_`; these helpers exist so a caller can compute the id of
-    // a KNOWN top-level item without reaching into the map.
-    static int kindId(int mi, int ii) { return 5000 + mi * 100 + ii; }
-
-    // ── runtime model changes ────────────────────────────────────────────
-    //
-    // The native menu is a PROJECTION of the model, so changing the model
-    // has to be followed by a rebuild — otherwise the popup the user sees
-    // still shows the old entries. Rebuild() destroys the old HMENU and
-    // installs a fresh one built from the current model.
-    void Rebuild();
-
-    // Check/uncheck a menu item. `si` is the index inside the item's
-    // `subItems`; pass -1 for a top-level item.
-    void SetItemChecked(int mi, int ii, int si, bool on);
-    bool GetItemChecked(int mi, int ii, int si) const;
-
-    // Enable/disable a menu item (same index convention as above).
-    void SetItemEnabled(int mi, int ii, int si, bool on);
-
-    // Find an item in the model, or nullptr when the indices are out of
-    // range. Used by the WM_COMMAND dispatcher and by the setters above.
-    MenuItem* findItem(int mi, int ii, int si);
-    const MenuItem* findItem(int mi, int ii, int si) const;
-
-    // The top-level window this menu belongs to. Needed by Rebuild(),
-    // which has to call SetMenu() on it again.
-    HWND ownerHwnd = nullptr;
-
-    // command id -> the model item it belongs to. Filled by Rebuild() and
-    // consulted by the WM_COMMAND dispatcher. This is what lets a nested
-    // item be found again without decoding its id.
-    std::unordered_map<UINT, MenuItem*> idMap_;
+    // Helper for stable per-item command IDs
+    // Bumped MenuBar base to 5000 so it can't collide with
+    // Toolbar (which uses 3000+i) when a window has both. StatusBar
+    // is in WM_COMMAND, IDs 100-200 (kept low to avoid menu/toolbar).
+    int   kindId(int mi, int ii) { return 5000 + mi * 100 + ii; }
 };
 using MenuBar = MenuBar_;
 
@@ -5377,18 +5301,12 @@ inline void Application::layoutRoot(Win& w) {
     // one strip line at the very top (≈20 DIPs).
     int topH = 0, bottomH = 0;
         int menuH = GetMenu(w.hwnd) ? (int)detail::kMenuStripHeight : 0;
-    // Statusbars are pinned to the bottom edge, so they can only be
-    // arranged once the total bottom reservation is known. Their measured
-    // heights are collected here and turned into a real rect after the
-    // loop.
-    std::vector<std::pair<Widget*, double>> statusbars;
     for (auto& c : w.children) {
         const wchar_t* k = c->kind();
         if (!k) continue;
         if (wcscmp(k, L"Statusbar") == 0) {
             // Measure prefers statusbar at its default 20 DIPs.
             Size cs = c->OnMeasure({ (double)cw, (double)(ch - menuH - topH) });
-            statusbars.emplace_back(c.get(), cs.h);
             bottomH += (int)std::lround(cs.h);
         } else if (wcscmp(k, L"Toolbar") == 0) {
             // CCS_TOP-style toolbars take from the top edge.
@@ -5404,19 +5322,6 @@ inline void Application::layoutRoot(Win& w) {
             Size cs = c->OnMeasure({ (double)cw, (double)(ch - menuH - topH - bottomH) });
             c->OnArrange({ 0.0, (double)(menuH + topH), (double)cw, cs.h });
             topH += (int)std::lround(cs.h);
-        }
-    }
-
-    // Now that the total bottom reservation is known, give each statusbar
-    // its real rect along the bottom edge. Without this the statusbar is
-    // measured but never arranged, so it keeps a zero-sized rect and its
-    // native control ends up in the wrong place.
-    {
-        double y = (double)(ch - bottomH);
-        for (auto& sb : statusbars) {
-            const double h = sb.second;
-            sb.first->OnArrange({ 0.0, y, (double)cw, h });
-            y += h;
         }
     }
 
@@ -5744,33 +5649,28 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
         // WM_COMMAND would walk the menu tree just to discover no match.
         WORD id = LOWORD(wParam);
         if (lParam == 0 && id >= 100) {
-            // The MenuBar's own id map is the authority: it records which
-            // model item each command id belongs to, and it is filled when
-            // the native menu is built. That works for nested items too —
-            // the id does not have to encode a path back to the item.
+            // Scan this window's MenuBar (at most one per window) for the
+            // matching menu item. The id space is owned by MenuBar::kindId,
+            // so the dispatcher here stays a pure lookup, no guessing.
             for (auto& w : app->windows) {
                 if (w->hwnd != hWnd) continue;
                 for (auto& c : w->children) {
                     if (!c->kind() || wcscmp(c->kind(), L"MenuBar") != 0) continue;
                     auto* mb = static_cast<MenuBar*>(c.get());
-                    auto it = mb->idMap_.find((UINT)id);
-                    if (it == mb->idMap_.end()) return 0;  // unknown menu id — drop it
-                    MenuItem* item = it->second;
-                    // A checkable item toggles itself when it is chosen,
-                    // and the native menu is rebuilt so the check mark
-                    // follows the model.
-                    if (item->checkable) {
-                        item->checked = !item->checked;
-                        mb->Rebuild();
+                    for (size_t i = 0; i < mb->menus.size(); ++i) {
+                        for (size_t j = 0; j < mb->menus[i].items.size(); ++j) {
+                            if ((int)id != mb->kindId((int)i, (int)j)) continue;
+                            ClickEvent ev;
+                            ev.sender = mb;
+                            ev.screenPos = {(double)(short)LOWORD(lParam),
+                                            (double)(short)HIWORD(lParam)};
+                            ev.modifiers = (uint8_t)((wParam & 0xFFFF) >> 16);
+                            if (!mb->menus[i].items[j].onClick.empty())
+                                mb->menus[i].items[j].onClick.emit(ev);
+                            return 0;
+                        }
                     }
-                    ClickEvent ev;
-                    ev.sender = mb;
-                    ev.screenPos = {(double)(short)LOWORD(lParam),
-                                    (double)(short)HIWORD(lParam)};
-                    ev.modifiers = (uint8_t)((wParam & 0xFFFF) >> 16);
-                    if (!item->onClick.empty())
-                        item->onClick.emit(ev);
-                    return 0;
+                    return 0;  // id was in menu range but no match — drop it
                 }
             }
             return 0;          // no MenuBar registered for this window
@@ -10819,107 +10719,18 @@ inline Size MenuBar_::OnMeasure(Size available) {
 }
 inline void MenuBar_::OnArrange(Rect final) { bounds_ = final; }
 inline void MenuBar_::OnCreate(HWND parent, [[maybe_unused]] HINSTANCE hi) {
-    ownerHwnd = parent;
-    Rebuild();
+    HMENU hMenu = CreateMenu();
+    for (size_t i = 0; i < menus.size(); ++i) {
+        HMENU hSub = CreatePopupMenu();
+        for (size_t j = 0; j < menus[i].items.size(); ++j) {
+            AppendMenuW(hSub, MF_STRING, kindId((int)i, (int)j), menus[i].items[j].text.c_str());
+        }
+        AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hSub, menus[i].text.c_str());
+    }
+    SetMenu(parent, hMenu);
+    DrawMenuBar(parent);
 }
 inline void MenuBar_::OnSync() {}
-
-// ── Menu model → native HMENU ────────────────────────────────────────────
-//
-// The native menu is a PROJECTION of the model. Every entry in the model
-// becomes one native entry, and a nested `subItems` vector becomes a
-// POPUP menu — which is what gives the SDK real submenus.
-//
-// The command ID is assigned here, at build time, and recorded in
-// `idMap_` together with a pointer to the model item it belongs to. That
-// map is the authority for the WM_COMMAND dispatcher: it does not have to
-// DECODE an id back into a (menu, item, sub-item) path, so the nesting
-// depth is not limited by the width of an encoded id.
-namespace detail {
-    // Appends one model item (and, recursively, its submenu) to `hMenu`.
-    //
-    // `nextId` hands out a fresh command id; `idMap` records which model
-    // item each id belongs to.
-    inline void AppendMenuItem(HMENU hMenu, MenuItem& item, UINT& nextId,
-                                std::unordered_map<UINT, MenuItem*>& idMap) {
-        if (item.separator || item.text == L"-") {
-            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-            return;
-        }
-        // MF_CHECKED / MF_UNCHECKED only make sense on a checkable item,
-        // and MF_GRAYED on a disabled one.
-        UINT f = MF_STRING;
-        if (item.checkable) f |= item.checked ? MF_CHECKED : MF_UNCHECKED;
-        if (!item.enabled)  f |= MF_GRAYED | MF_DISABLED;
-
-        if (!item.subItems.empty()) {
-            HMENU hSub = CreatePopupMenu();
-            for (auto& sub : item.subItems)
-                AppendMenuItem(hSub, sub, nextId, idMap);
-            // A popup's own command ID is meaningless — the items inside it
-            // carry the real IDs — so the popup gets MF_POPUP with id 0.
-            AppendMenuW(hMenu, f | MF_POPUP, (UINT_PTR)hSub, item.text.c_str());
-            return;
-        }
-        const UINT id = nextId++;
-        idMap[id] = &item;
-        AppendMenuW(hMenu, f, id, item.text.c_str());
-    }
-}
-
-inline void MenuBar_::Rebuild() {
-    if (!ownerHwnd) return;
-    // Tear the old menu down first. DestroyMenu on the old HMENU frees
-    // the popup menus it owns as well.
-    HMENU old = GetMenu(ownerHwnd);
-    if (old) {
-        SetMenu(ownerHwnd, nullptr);
-        DestroyMenu(old);
-    }
-    idMap_.clear();
-    // Start above the top-level range so a nested id can never collide
-    // with a top-level one.
-    UINT nextId = 5000;
-    HMENU hMenu = CreateMenu();
-    for (auto& entry : menus) {
-        HMENU hSub = CreatePopupMenu();
-        for (auto& item : entry.items)
-            detail::AppendMenuItem(hSub, item, nextId, idMap_);
-        AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hSub, entry.text.c_str());
-    }
-    SetMenu(ownerHwnd, hMenu);
-    DrawMenuBar(ownerHwnd);
-}
-
-inline MenuItem* MenuBar_::findItem(int mi, int ii, int si) {
-    if (mi < 0 || mi >= (int)menus.size()) return nullptr;
-    auto& items = menus[mi].items;
-    if (ii < 0 || ii >= (int)items.size()) return nullptr;
-    MenuItem& item = items[ii];
-    if (si < 0) return &item;
-    if (si >= (int)item.subItems.size()) return nullptr;
-    return &item.subItems[si];
-}
-inline const MenuItem* MenuBar_::findItem(int mi, int ii, int si) const {
-    return const_cast<MenuBar_*>(this)->findItem(mi, ii, si);
-}
-inline void MenuBar_::SetItemChecked(int mi, int ii, int si, bool on) {
-    MenuItem* item = findItem(mi, ii, si);
-    if (!item) return;
-    item->checkable = true;
-    item->checked = on;
-    Rebuild();
-}
-inline bool MenuBar_::GetItemChecked(int mi, int ii, int si) const {
-    const MenuItem* item = findItem(mi, ii, si);
-    return item && item->checked;
-}
-inline void MenuBar_::SetItemEnabled(int mi, int ii, int si, bool on) {
-    MenuItem* item = findItem(mi, ii, si);
-    if (!item) return;
-    item->enabled = on;
-    Rebuild();
-}
 
 // A handful of widgets declare OnWin32Message in gui.hpp without a
 // dedicated implementation here (they don't need to handle any custom
