@@ -2175,9 +2175,29 @@ struct ComboBox_ : Widget {
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
 
+    // Select an item by index.
+    //
+    // `-1` clears the selection, and any index outside the item list is
+    // treated as "no selection" as well — the model must never point at an
+    // item that does not exist, because OnSync pushes the model's index
+    // back into the control and would highlight an arbitrary row.
+    //
+    // The native selection is updated immediately so the change is visible
+    // without waiting for a sync pass. CB_SETCURSEL does NOT send
+    // CBN_SELCHANGE, so this does not fire onSelect — a programmatic
+    // change is not a user action.
     void SetSelectedIndex(int i) {
-        selectedIndex = i;
-        if (hwnd) ::SendMessageW(hwnd, CB_SETCURSEL, i, 0);
+        const bool valid = (i >= 0 && i < (int)items.size());
+        selectedIndex = valid ? i : -1;
+        if (hwnd) ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)selectedIndex, 0);
+    }
+    // The currently selected index, or -1 when nothing is selected.
+    //
+    // Reads the NATIVE control when there is one, so the answer is what
+    // the user actually sees. Before the control exists the model's value
+    // is returned.
+    int GetSelectedIndex() const {
+        return hwnd ? (int)::SendMessageW(hwnd, CB_GETCURSEL, 0, 0) : selectedIndex;
     }
       void AddItem(const std::wstring& s) {
         items.push_back(s);
@@ -2188,6 +2208,17 @@ struct ComboBox_ : Widget {
         if (i > (int)items.size()) i = (int)items.size();
         items.insert(items.begin() + i, s);
         if (hwnd) ::SendMessageW(hwnd, CB_INSERTSTRING, (WPARAM)i, (LPARAM)s.c_str());
+        // Keep `selectedIndex` pointing at the SAME ITEM after the
+        // insertion.
+        //
+        // Inserting at i shifts every item from i onwards down by one, so
+        // the selected item moves from `selectedIndex` to
+        // `selectedIndex + 1` when it sits at or after the insertion
+        // point. Leaving the index alone would silently re-point the
+        // model at a DIFFERENT item — and because OnSync pushes the model
+        // back into the native control, the visible selection would snap
+        // to that other item.
+        if (selectedIndex >= i) ++selectedIndex;
     }
     void RemoveItem(int i) {
         if (i < 0 || i >= (int)items.size()) return;
@@ -2285,9 +2316,27 @@ struct ListBox_ : Widget {
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
 
+    // Select an item by index.
+    //
+    // `-1` clears the selection, and any index outside the item list is
+    // treated as "no selection" as well — the model must never point at an
+    // item that does not exist, because OnSync pushes the model's index
+    // back into the control and would highlight an arbitrary row.
+    //
+    // LB_SETCURSEL does NOT send LBN_SELCHANGE, so this does not fire
+    // onSelect — a programmatic change is not a user action.
     void SetSelectedIndex(int i) {
-        selectedIndex = i;
-        if (hwnd) ::SendMessageW(hwnd, LB_SETCURSEL, i, 0);
+        const bool valid = (i >= 0 && i < (int)items.size());
+        selectedIndex = valid ? i : -1;
+        if (hwnd) ::SendMessageW(hwnd, LB_SETCURSEL, (WPARAM)selectedIndex, 0);
+    }
+    // The currently selected index, or -1 when nothing is selected.
+    //
+    // Reads the NATIVE control when there is one, so the answer is what
+    // the user actually sees. Before the control exists the model's value
+    // is returned.
+    int GetSelectedIndex() const {
+        return hwnd ? (int)::SendMessageW(hwnd, LB_GETCURSEL, 0, 0) : selectedIndex;
     }
       void AddItem(const std::wstring& s) {
         items.push_back(s);
@@ -2298,6 +2347,17 @@ struct ListBox_ : Widget {
         if (i > (int)items.size()) i = (int)items.size();
         items.insert(items.begin() + i, s);
         if (hwnd) ::SendMessageW(hwnd, LB_INSERTSTRING, (WPARAM)i, (LPARAM)s.c_str());
+        // Keep `selectedIndex` pointing at the SAME ITEM after the
+        // insertion.
+        //
+        // Inserting at i shifts every item from i onwards down by one, so
+        // the selected item moves from `selectedIndex` to
+        // `selectedIndex + 1` when it sits at or after the insertion
+        // point. Leaving the index alone would silently re-point the
+        // model at a DIFFERENT item — and because OnSync pushes the model
+        // back into the native control, the visible selection would snap
+        // to that other item.
+        if (selectedIndex >= i) ++selectedIndex;
     }
     void RemoveItem(int i) {
         if (i < 0 || i >= (int)items.size()) return;
@@ -2446,6 +2506,22 @@ struct ListView_ : Widget {
       bool editable = false;        // LVS_EDITLABELS — let user rename rows in-place
     int  selectedIndex = -1;
     Signal<SelectEvent> onItemSelect;
+    // True while the SDK itself is changing the native selection.
+    //
+    // Changing a row's state sends LVN_ITEMCHANGED, and the handler
+    // mirrors the native selection back into the model. When the change
+    // came from the SDK (a programmatic SetSelectedIndex, a row removal,
+    // a sort) that echo is not a user action: it must not fire
+    // onItemSelect, and it must not overwrite a model value the SDK has
+    // already computed.
+    //
+    // Without this flag a programmatic SetSelectedIndex fired
+    // onItemSelect TWICE (once from the notification, once from the SDK),
+    // and RemoveRow of the selected row ended with the model at -1 —
+    // because the removal's own notification arrived after the SDK had
+    // already fixed the index, and the handler blindly overwrote it with
+    // "nothing is selected".
+    bool suppressSelectionNotify = false;
     const wchar_t* kind() const override { return L"ListView"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
@@ -2519,6 +2595,17 @@ struct ListView_ : Widget {
         if (i > (int)items.size()) i = (int)items.size();
         items.insert(items.begin() + i, r);
         pushRowToHwnd(i, r);
+        // Keep `selectedIndex` pointing at the SAME ROW after the
+        // insertion.
+        //
+        // Inserting at i shifts every row from i onwards down by one, so
+        // the selected row moves from `selectedIndex` to
+        // `selectedIndex + 1` when it sits at or after the insertion
+        // point. Leaving the index alone would silently re-point the
+        // model at a DIFFERENT row — and because OnSync pushes the model
+        // back into the native control, the visible selection would snap
+        // to that other row.
+        if (selectedIndex >= i) ++selectedIndex;
     }
     void SetCell(int row, int col, const std::wstring& s) {
         if (row < 0 || row >= (int)items.size()) return;
@@ -2539,6 +2626,11 @@ struct ListView_ : Widget {
         // at i+1 becomes i. Leaving selectedIndex alone would silently
         // re-point the model at a DIFFERENT row — which is what made
         // "remove the selected row" report the wrong row afterwards.
+        //
+        // When the SELECTED row itself is removed, the index stays put and
+        // now refers to the row that slid up into its place, so the
+        // selection follows its neighbour. That mirrors ComboBox and
+        // ListBox, which behave the same way.
         if (selectedIndex >= (int)items.size()) {
             // The selected row was the last one and is now gone.
             selectedIndex = (int)items.size() - 1;
@@ -2547,6 +2639,16 @@ struct ListView_ : Widget {
             --selectedIndex;
         }
         if (hwnd) {
+            // LVM_DELETEITEM sends LVN_ITEMCHANGED, and the notification
+            // handler mirrors the native selection back into the model.
+            // That echo arrives DURING the delete call — before the SDK
+            // has re-applied the selection below — so without the
+            // suppression it overwrote the index the SDK had just
+            // computed with "nothing is selected" and the row ended up
+            // unselected in both the model and the control.
+            const bool wasSuppressed = suppressSelectionNotify;
+            suppressSelectionNotify = true;
+
             ListView_DeleteItem(hwnd, (WPARAM)i);
             // LVM_DELETEITEM does not move the selection, so the native
             // control can now be pointing at a different row than the
@@ -2554,21 +2656,84 @@ struct ListView_ : Widget {
             if (selectedIndex >= 0 && selectedIndex < (int)items.size()) {
                 ListView_SetItemState(hwnd, selectedIndex, LVIS_SELECTED, LVIS_SELECTED);
             }
+            suppressSelectionNotify = wasSuppressed;
         }
     }
     void ClearRows() {
         items.clear();
         selectedIndex = -1;
-        if (hwnd) ListView_DeleteAllItems(hwnd);
+        if (hwnd) {
+            // LVM_DELETEALLITEMS also sends LVN_ITEMCHANGED; suppress the
+            // echo for the same reason RemoveRow does.
+            const bool wasSuppressed = suppressSelectionNotify;
+            suppressSelectionNotify = true;
+            ListView_DeleteAllItems(hwnd);
+            suppressSelectionNotify = wasSuppressed;
+        }
     }
 
     // Selection API — programmatic select/check/state
+    //
+    // Setting the selection has to keep THREE things in step: the model's
+    // `selectedIndex`, the native control's selected row, and the
+    // notification the application sees.
+    //
+    // Two defects used to live here:
+    //
+    //  1. `ListView_SetItemState(hwnd, i, ..., 0x0F)` with the mask 0x0F
+    //     sets FOUR state bits — LVIS_FOCUSED, LVIS_SELECTED, LVIS_CUT and
+    //     LVIS_DROPHILITED — so selecting a row also wiped the "cut" and
+    //     "drophilited" marks. A row the application had marked as cut
+    //     silently lost that mark the moment it was selected. The mask
+    //     now names exactly the two bits this call owns.
+    //
+    //  2. A negative index was passed straight through to the native
+    //     control. `ListView_SetItemState(hwnd, -1, ...)` means "apply to
+    //     EVERY row" in the Win32 API — so `SetSelectedIndex(-1)` marked
+    //     the whole list as selected instead of clearing the selection.
+    //     Clearing is now spelled out: every row's LVIS_SELECTED bit is
+    //     cleared, then the requested row (if any) is selected.
     void SetSelectedIndex(int i) {
-        selectedIndex = i;
-        if (hwnd) ListView_SetItemState(hwnd, i, LVIS_FOCUSED | LVIS_SELECTED, 0x0F);
+        // An out-of-range index is a caller error, not a selection. It is
+        // clamped to "no selection" so the model can never point at a row
+        // that does not exist — otherwise the next OnSync would push that
+        // bogus index into the native control.
+        const bool valid = (i >= 0 && i < (int)items.size());
+        selectedIndex = valid ? i : -1;
+        if (!hwnd) return;
+
+        // Suppress the notification the control is about to send. Setting
+        // the state programmatically DOES send LVN_ITEMCHANGED, and the
+        // handler mirrors the native selection back into the model. That
+        // echo is harmless on its own, but it makes a programmatic change
+        // look like a user action (onItemSelect fires) and it fires the
+        // signal a SECOND time when the SDK also emits it explicitly.
+        const bool wasSuppressed = suppressSelectionNotify;
+        suppressSelectionNotify = true;
+
+        // Clear the previous selection first: the control is
+        // LVS_SINGLESEL, but the native API does not clear the old row when
+        // a new one is marked — and the old row would stay highlighted.
+        ListView_SetItemState(hwnd, -1, 0, LVIS_SELECTED);
+
+        if (valid) {
+            // Only LVIS_SELECTED and LVIS_FOCUSED are touched. LVIS_CUT
+            // and LVIS_DROPHILITED belong to the application (see
+            // SetItemEnabled), and 0x0F used to wipe them.
+            ListView_SetItemState(hwnd, i, LVIS_FOCUSED | LVIS_SELECTED,
+                                   LVIS_FOCUSED | LVIS_SELECTED);
+        }
+        suppressSelectionNotify = wasSuppressed;
     }
+    // The MODEL's selection index.
+    //
+    // `selectedIndex` is a public field, so a caller can assign it
+    // directly. That assignment neither reaches the native control nor
+    // re-applies the selection, so reading the field back is only
+    // meaningful through this accessor, which reports the native
+    // control's answer when there is one and the model's value otherwise.
     int GetSelectedIndex() const {
-        return hwnd ? ListView_GetNextItem(hwnd, -1, LVNI_SELECTED) : -1;
+        return hwnd ? ListView_GetNextItem(hwnd, -1, LVNI_SELECTED) : selectedIndex;
     }
     int GetSelectedCount() const {
         return hwnd ? (int)::SendMessageW(hwnd, LVM_GETSELECTEDCOUNT, 0, 0) : 0;
@@ -2707,17 +2872,30 @@ struct ListView_ : Widget {
         }
         // Rebuild the native rows from the sorted model.
         if (hwnd) {
+            // The rebuild deletes every row and re-inserts them, and both
+            // operations send LVN_ITEMCHANGED. The selection is restored
+            // explicitly below, so those echoes are not user actions and
+            // must not fire onItemSelect — nor may they overwrite the
+            // model index the SDK is about to compute.
+            const bool wasSuppressed = suppressSelectionNotify;
+            suppressSelectionNotify = true;
+
             ListView_DeleteAllItems(hwnd);
             for (int i = 0; i < (int)items.size(); ++i)
                 pushRowToHwnd(i, items[i]);
+
+            // Re-select the row that was selected before, wherever it moved
+            // to. The LVIS_SELECTED bit alone is set here — LVIS_FOCUSED is
+            // the control's business, and setting it here would fight the
+            // control's own focus tracking.
+            if (newSel >= 0 && newSel < (int)items.size()) {
+                ListView_SetItemState(hwnd, newSel, LVIS_SELECTED, LVIS_SELECTED);
+            }
+            suppressSelectionNotify = wasSuppressed;
         }
-        // Re-select the row that was selected before, wherever it moved to.
-        if (newSel >= 0) {
-            selectedIndex = newSel;
-            if (hwnd) ListView_SetItemState(hwnd, newSel, LVIS_SELECTED, LVIS_SELECTED);
-        } else {
-            selectedIndex = -1;
-        }
+        // The model's index is updated last, so it always reflects the
+        // final, sorted order.
+        selectedIndex = newSel;
     }
     // Hot tracking / activation
     void SetOneClickActivate(bool on) { if (hwnd) ListView_SetExtendedListViewStyleEx(hwnd, LVS_EX_ONECLICKACTIVATE, on ? LVS_EX_ONECLICKACTIVATE : 0); }
@@ -3065,14 +3243,47 @@ struct TabControl_ : Widget {
     // has to be handed to this method — otherwise the page stays blank.
     void SetTabBody(int i, std::unique_ptr<Widget> body);
     int  GetTabCount() const { return (int)tabs.size(); }
-    // Programmatic selection
+    // Programmatic selection.
+    //
+    // Setting the selection changes which BODY is on screen, so this
+    // cannot be just a field assignment plus TCM_SETCURSEL: the
+    // previously selected page's body has to be hidden and the newly
+    // selected page's body has to be shown. `ApplySelection()` does
+    // both, and it is the single place that keeps the native strip,
+    // the model index and the visible body in agreement.
     void SetSelectedIndex(int i) {
         if (i >= 0 && i < (int)tabs.size()) {
             selectedIndex = i;
-            if (hwnd) ::SendMessageW(hwnd, TCM_SETCURSEL, i, 0);
+            ApplySelection();
         }
     }
-    int GetSelectedIndex() const { return hwnd ? (int)::SendMessageW(hwnd, TCM_GETCURSEL, 0, 0) : -1; }
+    // Push the model's selection into the native control and re-apply
+    // the body visibility.
+    //
+    // TCM_SETCURSEL does NOT send TCN_SELCHANGE, so calling this never
+    // re-enters the notification handler and never fires onSelect.
+    void ApplySelection();
+    // Show the body of the selected tab, hide the bodies of all the
+    // others. This is the same pass OnAfterSync runs, factored out so
+    // that a runtime selection change can trigger it on its own.
+    void ApplyBodyVisibility();
+    // The MODEL's selection index.
+    //
+    // `selectedIndex` is the field the SDK keeps in step with the native
+    // strip, so the two agree whenever the control exists. This accessor
+    // exists because `selectedIndex` is a PUBLIC field that a caller can
+    // assign directly — and a direct assignment neither reaches the
+    // native control nor re-applies the body visibility. Reading the
+    // field is therefore only safe through this accessor.
+    int GetModelSelectedIndex() const { return selectedIndex; }
+    // The currently selected tab, or the model's value when there is no
+    // native control yet.
+    //
+    // Mirrors ComboBox / ListBox / ListView: the native control's answer
+    // wins, because that is what the user actually sees.
+    int GetSelectedIndex() const {
+        return hwnd ? (int)::SendMessageW(hwnd, TCM_GETCURSEL, 0, 0) : selectedIndex;
+    }
     // Image list (icons in tabs)
     void SetImageList(HIMAGELIST il) { if (hwnd) ::SendMessageW(hwnd, TCM_SETIMAGELIST, 0, (LPARAM)il); }
     // Item size / row count
@@ -9682,8 +9893,15 @@ inline void ListBox_::OnSync() {
     // changing it in code (e.g. after AddItem) moves the highlight and
     // scrolled-into-view state together. Skip when already in sync to
     // avoid re-entrant spurious LBN_SELCHANGE.
+    //
+    // The index is validated against the item list first: the model can
+    // hold a stale index for a moment (the field is public), and pushing
+    // such an index into the control would highlight an arbitrary row.
+    // An out-of-range index means "no selection".
+    const int want = (selectedIndex >= 0 && selectedIndex < (int)items.size())
+        ? selectedIndex : -1;
     LRESULT cur = ::SendMessageW(hwnd, LB_GETCURSEL, 0, 0);
-    if ((int)cur != selectedIndex) ::SendMessageW(hwnd, LB_SETCURSEL, (WPARAM)selectedIndex, 0);
+    if ((int)cur != want) ::SendMessageW(hwnd, LB_SETCURSEL, (WPARAM)want, 0);
 }
 inline LRESULT ListBox_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_COMMAND && HIWORD(w) == LBN_SELCHANGE && (HWND)l == hwnd) {
@@ -9912,9 +10130,22 @@ inline void ListView_::ApplyColumnLayout(double availableWidth) {
 inline void ListView_::OnSync() {
     SyncPosAndEnable();
     if (!hwnd) return;
-    if (selectedIndex >= 0) {
-        LRESULT cur = ListView_GetNextItem(hwnd, -1, LVNI_SELECTED);
-        if (cur != selectedIndex) ListView_SetItemState(hwnd, selectedIndex, LVIS_SELECTED, LVIS_SELECTED);
+    // Push the model's selection into the native control.
+    //
+    // An out-of-range index is treated as "no selection" — the same
+    // clamp ComboBox_::OnSync applies. The model can hold a stale index
+    // for a moment (a caller can assign the public field directly), and
+    // pushing such an index into the control would select an arbitrary
+    // row.
+    const bool valid = (selectedIndex >= 0 && selectedIndex < (int)items.size());
+    const LRESULT cur = ListView_GetNextItem(hwnd, -1, LVNI_SELECTED);
+    if (valid) {
+        if (cur != selectedIndex)
+            ListView_SetItemState(hwnd, selectedIndex, LVIS_SELECTED, LVIS_SELECTED);
+    } else if (cur != -1) {
+        // The model says "nothing is selected" but the control still has a
+        // row highlighted — clear it, so the two agree.
+        ListView_SetItemState(hwnd, -1, 0, LVIS_SELECTED);
     }
     // Re-resolve the column widths on every sync. The control may have
     // been resized since the last pass (a window resize, a DPI change),
@@ -9925,9 +10156,64 @@ inline void ListView_::OnSync() {
       if (m == WM_NOTIFY) {
           NMHDR* nm = (NMHDR*)l;
           if (nm->hwndFrom != hwnd) return 1;
-          if (nm->code == LVN_ITEMCHANGED || nm->code == NM_CLICK) {
-              selectedIndex = ListView_GetNextItem(hwnd, -1, LVNI_SELECTED);
-              { SelectEvent ev; ev.sender = this; ev.index = selectedIndex; onItemSelect.emit(ev); }
+          if (nm->code == LVN_ITEMCHANGED) {
+              // The SDK changed the selection itself (a programmatic
+              // SetSelectedIndex, a row removal, a sort). That echo is not
+              // a user action: it must not fire onItemSelect, and it must
+              // not overwrite the model value the SDK has already
+              // computed. The flag is set around every such change.
+              if (suppressSelectionNotify) return 0;
+
+              // A single user click makes the native control send a BURST
+              // of LVN_ITEMCHANGED notifications, not one:
+              //
+              //     iItem=0 old=0x0001 new=0x0000   (the old row loses focus)
+              //     iItem=0 old=0x0002 new=0x0000   (the old row is deselected)
+              //     iItem=2 old=0x0000 new=0x0003   (the new row is selected)
+              //
+              // The middle notification arrives while the control
+              // transiently has NOTHING selected, so reading
+              // ListView_GetNextItem(LVNI_SELECTED) on every notification
+              // reported "row -1 selected" before "row 2 selected" — the
+              // application saw the selection change twice per click, the
+              // first time with a meaningless index.
+              //
+              // Only the notification that says an item BECAME selected
+              // carries the actual change, so that is the only one that is
+              // reported. `uNewState` holds the item's state AFTER the
+              // change, so LVIS_SELECTED in it means "this item is now
+              // selected".
+              NMLISTVIEW* nml = (NMLISTVIEW*)l;
+              if (!(nml->uNewState & LVIS_SELECTED)) return 0;
+              const int cur = ListView_GetNextItem(hwnd, -1, LVNI_SELECTED);
+              // The selected item must be the one the notification is
+              // about; anything else is a transient state.
+              if (cur != nml->iItem) return 0;
+              // The selection did not actually change.
+              if (cur == selectedIndex) return 0;
+              selectedIndex = cur;
+              { SelectEvent ev; ev.sender = this; ev.index = cur; onItemSelect.emit(ev); }
+              return 0;
+          }
+          if (nm->code == NM_CLICK) {
+              // A click is not a selection change. When the click DID
+              // change the selection, the LVN_ITEMCHANGED above already
+              // reported it — and reported it once, with the right index.
+              //
+              // NM_CLICK is still handled because it is the only
+              // notification for a click on the ALREADY-selected row: the
+              // control sends no LVN_ITEMCHANGED in that case, because
+              // nothing changed. If the SDK's model already agrees with
+              // the clicked row there is nothing to report; if it does not
+              // (the caller assigned the public `selectedIndex` field
+              // directly, bypassing SetSelectedIndex), the click brings
+              // the model back in step and the application is told.
+              if (suppressSelectionNotify) return 0;
+              NMITEMACTIVATE* ia = (NMITEMACTIVATE*)l;
+              if (ia->iItem < 0) return 0;
+              if (ia->iItem == selectedIndex) return 0;
+              selectedIndex = ia->iItem;
+              { SelectEvent ev; ev.sender = this; ev.index = ia->iItem; onItemSelect.emit(ev); }
               return 0;
           }
           // NM_DBLCLK — a double click on a row. `subIndex` carries the
@@ -10489,6 +10775,18 @@ inline void TabControl_::OnCreate(HWND parent, HINSTANCE hi) {
     int si = tabs.size() > 0
         ? std::clamp(selectedIndex, 0, (int)tabs.size() - 1)
         : -1;
+    // Push the model's selection into the NATIVE control.
+    //
+    // Without this the tab strip always highlighted tab 0 (the native
+    // control starts on the first item) while the body pass below showed
+    // the body of `selectedIndex`. The two halves of the control then
+    // disagreed: the strip highlighted one tab and the panel displayed
+    // another. Setting `selectedIndex` before the window existed was
+    // therefore a no-op as far as the user could see.
+    //
+    // TCM_SETCURSEL does not send TCN_SELCHANGE, so this does not re-enter
+    // the notification handler.
+    if (si >= 0) ::SendMessageW(hwnd, TCM_SETCURSEL, (WPARAM)si, 0);
     for (size_t i = 0; i < tabs.size(); ++i) {
         if (tabs[i].body) detail::WalkDeep(tabs[i].body.get(), [&](Widget& cw) {
             if (cw.hwnd) ShowWindow(cw.hwnd, (int)i == si ? SW_SHOW : SW_HIDE);
@@ -10511,9 +10809,14 @@ inline void TabControl_::OnCreate(HWND parent, HINSTANCE hi) {
         // onSelect signal is not fired from here — the body of the new tab
         // still has to be created and shown, and the caller decides what
         // "selected" means for their app.
+        //
+        // The model is updated FIRST and the native control second: doing
+        // it the other way round left the two disagreeing for the duration
+        // of the call, and the body-visibility pass (which reads the model)
+        // ran against the stale index.
         if (!tabs.empty()) {
-            ::SendMessageW(hwnd, TCM_SETCURSEL, (WPARAM)i, 0);
             selectedIndex = i;
+            ApplySelection();
         }
     }
     return i;
@@ -10549,13 +10852,15 @@ inline void TabControl_::SetTabBody(int i, std::unique_ptr<Widget> body) {
     // instead of against the tab control's body region.
     if (app) app->relayout(this);
 
-    // Show the body if this tab is the selected one, hide it otherwise.
-    // The same rule OnAfterSync applies to every other tab.
-    const bool show = (i == selectedIndex);
-    detail::WalkDeep(tabs[i].body.get(), [show](Widget& cw) {
-        cw.ApplyVisible(show);
-        if (cw.hwnd) ShowWindow(cw.hwnd, show ? SW_SHOW : SW_HIDE);
-    });
+    // Re-apply the body visibility for ALL tabs. The new body was just
+    // created with no visibility applied, so it would stay hidden until
+    // the next full layout pass — and if this tab is the selected one, the
+    // panel would look blank in the meantime.
+    //
+    // Using the shared helper (instead of a local "is this tab selected?"
+    // test) also keeps the newly created body in step with the OTHER
+    // tabs, whose bodies were last toggled by an earlier pass.
+    ApplyBodyVisibility();
 }
 inline void TabControl_::RemoveTab(int i) {
     if (i < 0 || i >= (int)tabs.size()) return;
@@ -10565,10 +10870,52 @@ inline void TabControl_::RemoveTab(int i) {
             if (cw.hwnd) DestroyWindow(cw.hwnd);
         });
     }
+    // Remember what was selected BEFORE the removal, because the removal
+    // renumbers every later tab.
+    const int oldSel = selectedIndex;
     tabs.erase(tabs.begin() + i);
     if (hwnd) TabCtrl_DeleteItem(hwnd, i);
-    if (selectedIndex >= (int)tabs.size())
-        selectedIndex = tabs.empty() ? 0 : (int)tabs.size() - 1;
+
+    // Keep `selectedIndex` pointing at the SAME TAB after the removal.
+    //
+    // Removing tab i shifts every later tab down by one, so a selection
+    // at i+1 becomes i. Leaving selectedIndex alone would silently
+    // re-point the model at a DIFFERENT tab — the page under the user
+    // would change without any action on their part.
+    //
+    //   * i <  oldSel — the selected tab moved down one slot.
+    //   * i == oldSel — the selected tab is gone; the neighbour that
+    //     slides into its place (or the new last tab) takes over.
+    //   * i >  oldSel — the selection is unaffected.
+    if (tabs.empty()) {
+        selectedIndex = 0;
+    } else if (i < oldSel) {
+        --selectedIndex;
+    } else if (i == oldSel) {
+        selectedIndex = std::min(oldSel, (int)tabs.size() - 1);
+    }
+    // Clamp into range. `std::clamp` is NOT used here: its preconditions
+    // require lo <= hi, and with an empty tab list that is 0 <= -1 — an
+    // assertion failure under _GLIBCXX_ASSERTIONS (and undefined
+    // behaviour otherwise).
+    if (!tabs.empty()) {
+        if (selectedIndex < 0) selectedIndex = 0;
+        if (selectedIndex > (int)tabs.size() - 1) selectedIndex = (int)tabs.size() - 1;
+    } else {
+        selectedIndex = 0;
+    }
+
+    // Re-apply the selection to the NATIVE control and re-apply the body
+    // visibility.
+    //
+    // TCM_SETCURSEL does not fire TCN_SELCHANGE, so no notification
+    // handler runs and nothing re-enters here.
+    //
+    // The body visibility has to be re-applied because the previous
+    // OnAfterSync pass hid every body except the selected one. Removing
+    // the SELECTED tab left the newly selected tab's body still hidden,
+    // so the panel went blank.
+    ApplySelection();
 }
 inline void TabControl_::SetTabTitle(int i, const std::wstring& title) {
     if (i < 0 || i >= (int)tabs.size()) return;
@@ -10598,6 +10945,9 @@ inline void TabControl_::OnSync() {
 }
 
 inline void TabControl_::OnAfterSync() {
+    ApplyBodyVisibility();
+}
+inline void TabControl_::ApplyBodyVisibility() {
     if (!hwnd) return;
     // Enforce tab body visibility in a final pass. Doing this here
     // (after every child OnSync has run) means GroupBox::OnSync or any
@@ -10667,6 +11017,18 @@ inline void TabControl_::OnAfterSync() {
             EnumChildWindows(cw.hwnd, enumCb, (LPARAM)lpShow);
         });
     }
+}
+inline void TabControl_::ApplySelection() {
+    if (!hwnd) return;
+    // Push the model's selection into the native control. TCM_SETCURSEL
+    // does NOT send TCN_SELCHANGE, so this cannot re-enter the
+    // notification handler and cannot fire onSelect.
+    if (!tabs.empty()) {
+        ::SendMessageW(hwnd, TCM_SETCURSEL, (WPARAM)selectedIndex, 0);
+    }
+    // Re-apply the body visibility so the newly selected page's body
+    // becomes visible and the previously selected one is hidden.
+    ApplyBodyVisibility();
 }
 inline LRESULT TabControl_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[maybe_unused]] WPARAM w, LPARAM l) {
     if (m == WM_NOTIFY) {

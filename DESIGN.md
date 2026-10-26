@@ -229,6 +229,67 @@ template<class T> T*  dyn();   // 类型不确定：dynamic_cast，不匹配返�
 `as<T>()` 假定类型正确（SDK 保证虚调用走正确的派生指针）；`dyn<T>()` 用于
 "从 HWND 查回来的、类型不确定的 `Widget*`"。
 
+### 3.6 选择（selection）的契约
+
+`ComboBox`、`ListBox`、`ListView`、`TreeView`、`TabControl` 都同时持有两样东西：
+
+- **模型**：`selectedIndex` 字段 + 条目列表（`items` / `tabs` / …）
+- **原生控件**：自己也有一个当前选中项
+
+两者必须始终一致。SDK 的统一规则是：
+
+| 谁改的 | 模型 | 原生控件 | 是否发信号 |
+|---|---|---|---|
+| **用户**（点击 / 键盘） | 更新 | 更新 | **发** |
+| **程序**（`SetSelectedIndex`） | 更新 | 更新 | **不发** |
+| **SDK 自己**（增删行、排序） | 更新 | 更新 | **不发** |
+
+「程序改动不发信号」是一条硬约束：程序改一次选中项，处理器就被调用一次，
+那不是用户操作。
+
+#### 读回选中项
+
+用 `GetSelectedIndex()`，不要直接读 `selectedIndex` 字段。字段是 public 的，
+调用方可以直接赋值，而那次赋值既不会同步到原生控件、也不会触发任何通知，
+所以字段的值不一定等于屏幕上看到的。`GetSelectedIndex()` 优先读原生控件
+（没有控件时才退回字段）。
+
+`ComboBox`、`ListBox`、`ListView`、`TabControl` 都提供这个方法。
+
+#### 写入选中项
+
+用 `SetSelectedIndex(i)`：
+
+- `i == -1` 表示**清除**选中；
+- 越界的 `i` 一律视为「无选中」（模型不会指向不存在的行）；
+- 越界的 `i` **不会**进入原生控件。
+
+#### ListView 的通知突发
+
+原生 ListView 的选中变化是**一串**通知，不是一条。用户点一下另一行，控件会
+依次发：
+
+```
+LVN_ITEMCHANGED iItem=0 old=0x0001 new=0x0000   // 旧行失去焦点
+LVN_ITEMCHANGED iItem=0 old=0x0002 new=0x0000   // 旧行被取消选中
+LVN_ITEMCHANGED iItem=2 old=0x0000 new=0x0003   // 新行被选中
+NM_CLICK           iItem=2
+```
+
+中间那条到达时，控件正处于「暂时没有选中项」的中间态。所以**不能**对每条
+通知都读一次 `ListView_GetNextItem(LVNI_SELECTED)` 再发一次事件——那会让
+应用看到「选中了第 -1 行」，紧接着才是「第 2 行」，一次点击报两次。
+
+SDK 只认**真正发生变化的那一条**：新状态里带 `LVIS_SELECTED`、且它就是
+当前选中项、且和模型里的旧值不同。点中已经选中的行不产生任何通知，SDK
+也就什么都不发。
+
+#### 状态位归谁管
+
+`LVIS_CUT` / `LVIS_DROPHILITED` 是**应用自己的**标记。SDK 选中一行时只动
+`LVIS_SELECTED` 和 `LVIS_FOCUSED`，不会碰这两个位——否则应用标记为
+「剪切」的行一被选中，标记就消失了。
+
 ---
 
 ## 4. 布局
