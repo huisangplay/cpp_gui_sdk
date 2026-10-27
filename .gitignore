@@ -2,9 +2,14 @@
 *.exe
 *.o
 *.obj
+*.pdb
+
+# windres output from the resource probes (tools\probe_image_resource.rc)
+tools/*_res.o
 
 # Sample screenshots (regenerate with tools\snap.ps1)
 shots/*.png
 
-# Probe binaries (the sources are tracked)
-tools/probe_*.exe
+# Stray debug artifacts from ad-hoc probes
+tools/_*.exe
+tools/_*.txt

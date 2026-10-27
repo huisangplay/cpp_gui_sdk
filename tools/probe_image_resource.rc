@@ -1,0 +1,17 @@
+// Resource script for probe_image_resource.
+//
+// The binary is a bare BITMAPINFOHEADER + pixels — exactly what the resource
+// compiler emits for a BITMAP statement, and exactly what FindResourceW hands
+// back for RT_BITMAP. It is NOT a .bmp file: there is no 14-byte
+// BITMAPFILEHEADER in front of it.
+//
+// The paths are RELATIVE to this .rc file. They used to be absolute
+// ("C:\\Users\\Administrator\\..."), which made the probe fail to compile on
+// any other machine or checkout directory.
+PROBE_BMP BITMAP "probe_bmp.bin"
+
+// The same bitmap under a NUMERIC id. FindResourceW tells a name from an id
+// by POINTER TYPE, so the loader has to convert a digit string into
+// MAKEINTRESOURCEW itself — a plain string pointer would be looked up as the
+// literal name "1" and miss.
+1 BITMAP "probe_bmp.bin"

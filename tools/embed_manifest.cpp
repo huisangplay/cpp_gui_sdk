@@ -131,31 +131,73 @@ static bool writeFile(const char* path, const std::vector<uint8_t>& in) {
 
 // ── the resource tree ──────────────────────────────────────────────────────
 //
-// A leaf is one blob of bytes addressed by (type, name, language).
+// A resource is addressed by (type, name, language), where EACH of the three
+// levels is either an integer id or a Unicode string. String keys are real:
+// a bitmap declared as `PROBE_BMP BITMAP ...` in a .rc script is keyed by the
+// name "PROBE_BMP", and FindResourceW(.., L"PROBE_BMP", ..) only finds it if
+// the string survives the rebuild verbatim. So the key is carried as-is
+// instead of being hashed into a fake integer.
+struct ResName {
+    bool         named = false;
+    DWORD        id    = 0;
+    std::wstring str;
+
+    bool operator==(const ResName& o) const {
+        if (named != o.named) return false;
+        return named ? str == o.str : id == o.id;
+    }
+    // The PE spec requires a directory to list its NAMED entries first
+    // (sorted by string), followed by its ID entries in ascending order.
+    bool operator<(const ResName& o) const {
+        if (named != o.named) return named;         // named entries first
+        return named ? str < o.str : id < o.id;
+    }
+};
+
+// A leaf: one blob of bytes addressed by (type, name, language).
 struct Leaf {
-    DWORD type = 0, name = 0, lang = 0, codepage = 0;
+    ResName type, name, lang;
+    DWORD   codepage = 0;
     std::vector<uint8_t> data;
 };
-struct LangNode { DWORD lang; Leaf* leaf = nullptr; };
-struct NameNode { DWORD name; std::vector<LangNode> langs; };
-struct TypeNode { DWORD type; std::vector<NameNode> names; };
+struct NameNode { ResName name; std::vector<Leaf> leaves; };
+struct TypeNode { ResName type; std::vector<NameNode> names; };
 
 // Insert a leaf into the tree, creating the intermediate nodes as needed.
 static void insertLeaf(std::vector<TypeNode>& types, Leaf&& lf) {
     TypeNode* t = nullptr;
     for (auto& x : types) if (x.type == lf.type) { t = &x; break; }
-    if (!t) { types.push_back(TypeNode{}); t = &types.back(); t->type = lf.type; }
+    if (!t) { types.push_back(TypeNode{ lf.type, {} }); t = &types.back(); }
 
     NameNode* n = nullptr;
     for (auto& x : t->names) if (x.name == lf.name) { n = &x; break; }
-    if (!n) { t->names.push_back(NameNode{}); n = &t->names.back(); n->name = lf.name; }
+    if (!n) { t->names.push_back(NameNode{ lf.name, {} }); n = &t->names.back(); }
 
     // Replace a leaf with the same (type, name, lang) — this is how the
     // new manifest overwrites the old one.
-    for (auto& l : n->langs) {
-        if (l.lang == lf.lang) { l.leaf = new Leaf(std::move(lf)); return; }
+    for (auto& l : n->leaves) if (l.lang == lf.lang) { l = std::move(lf); return; }
+    n->leaves.push_back(std::move(lf));
+}
+
+// Decode a ResDirEntry Name field: a raw id, or 0x80000000|offset of a
+// length-prefixed UTF-16 string that lives inside the resource section.
+static bool readName(const std::vector<uint8_t>& img, size_t secFileOff,
+                     DWORD rawName, ResName& out) {
+    if (!(rawName & 0x80000000)) {
+        out.named = false;
+        out.id    = rawName;
+        return true;
     }
-    n->langs.push_back(LangNode{ lf.lang, new Leaf(std::move(lf)) });
+    const size_t np = secFileOff + (size_t)(rawName & 0x7FFFFFFF);
+    if (np + 2 > img.size()) return false;
+    const WORD len = rd16(img, np);
+    if (np + 2 + (size_t)len * 2 > img.size()) return false;
+    out.named = true;
+    out.str.clear();
+    out.str.reserve(len);
+    for (WORD c = 0; c < len; ++c)
+        out.str.push_back((wchar_t)rd16(img, np + 2 + (size_t)c * 2));
+    return true;
 }
 
 // Walk the resource directory of an existing image and collect every leaf.
@@ -165,7 +207,7 @@ static void insertLeaf(std::vector<TypeNode>& types, Leaf&& lf) {
 static void collectLeaves(const std::vector<uint8_t>& img,
                           size_t secFileOff, DWORD secRva,
                           DWORD dirOff, int depth,
-                          DWORD curType, DWORD curName,
+                          const ResName& curType, const ResName& curName,
                           std::vector<Leaf>& out) {
     const size_t dirPos = secFileOff + dirOff;
     if (dirPos + sizeof(ResDir) > img.size()) return;
@@ -173,6 +215,7 @@ static void collectLeaves(const std::vector<uint8_t>& img,
     const WORD nId    = rd16(img, dirPos + 14);
     const WORD nEnt   = (WORD)(nNamed + nId);
     const size_t entPos = dirPos + sizeof(ResDir);
+    if (nEnt == 0) return;
     if (entPos + (size_t)nEnt * sizeof(ResDirEntry) > img.size()) return;
 
     for (WORD i = 0; i < nEnt; ++i) {
@@ -180,41 +223,31 @@ static void collectLeaves(const std::vector<uint8_t>& img,
         const DWORD rawName = rd32(img, e);
         const DWORD offset  = rd32(img, e + 4);
 
-        // A NAMED entry stores a string, not an id. The SDK only produces
-        // id-keyed resources, but do not silently drop a named one: hash
-        // the name into a pseudo-id so the entry survives the rebuild.
-        DWORD id = rawName & 0x7FFFFFFF;
-        if (rawName & 0x80000000) {
-            const size_t np = secFileOff + id;
-            if (np + 2 <= img.size()) {
-                const WORD len = rd16(img, np);
-                if (np + 2 + (size_t)len * 2 <= img.size()) {
-                    DWORD h = 0x40000000u;
-                    for (WORD c = 0; c < len; ++c)
-                        h = h * 31u + rd16(img, np + 2 + (size_t)c * 2);
-                    id = h;
-                }
-            }
-        }
+        ResName key;
+        if (!readName(img, secFileOff, rawName, key)) continue;
 
         if (offset & 0x80000000) {
             collectLeaves(img, secFileOff, secRva, offset & 0x7FFFFFFF, depth + 1,
-                          depth == 0 ? id : curType,
-                          depth == 1 ? id : curName,
+                          depth == 0 ? key : curType,
+                          depth == 1 ? key : curName,
                           out);
         } else if (depth == 2) {
-            // Leaf — a data entry at the given RVA.
-            if (offset < secRva) continue;
-            const size_t de = secFileOff + (offset - secRva);
+            // Leaf — the ResDataEntry lives at this offset RELATIVE TO THE
+            // START OF THE RESOURCE SECTION, not at an image RVA. Only the
+            // ResDataEntry's own OffsetToData is an RVA. Treating this one as
+            // an RVA (and skipping anything below secRva) silently matched
+            // nothing, so every existing resource was dropped and the rebuilt
+            // section contained only the injected manifest.
+            const size_t de = secFileOff + offset;
             if (de + sizeof(ResDataEntry) > img.size()) continue;
             const DWORD dataRva = rd32(img, de);
             const DWORD size    = rd32(img, de + 4);
             const DWORD cp      = rd32(img, de + 8);
             if (dataRva < secRva) continue;
             const size_t dp = secFileOff + (dataRva - secRva);
-            if (dp + size > img.size()) continue;
+            if (dp > img.size() || (size_t)size > img.size() - dp) continue;
             Leaf lf;
-            lf.type = curType; lf.name = curName; lf.lang = id;
+            lf.type = curType; lf.name = curName; lf.lang = key;
             lf.codepage = cp;
             lf.data.assign(img.begin() + dp, img.begin() + dp + size);
             out.push_back(std::move(lf));
@@ -226,68 +259,122 @@ static void collectLeaves(const std::vector<uint8_t>& img,
 //
 // The new section is laid out as:
 //
-//   [type dir][name dirs][lang dirs][data entries][payload]
+//   [root dir][type dirs][name dirs][name strings][data entries][payload]
 //
-// Every directory's children are stored as a flat array of ResDirEntry.
-// Directory offsets are byte offsets from the start of the resource
-// section; the leaf data entries store an IMAGE RVA, computed against the
-// new section's virtual address.
+// The PE resource tree is EXACTLY three directory levels:
+//
+//   level 0 (the root)   : keys are resource TYPES   -> points at level 1
+//   level 1              : keys are resource NAMES   -> points at level 2
+//   level 2              : keys are LANGUAGES        -> points at a
+//                          ResDataEntry (offset RELATIVE TO THE START OF
+//                          THE RESOURCE SECTION, not an image RVA)
+//
+// Every directory's children are stored as a flat array of ResDirEntry, named
+// entries first (sorted by string) then id entries (sorted by id), per the PE
+// spec. Adding a fourth level produces something that parses as garbage and
+// the loader rejects the whole image as "not a valid Win32 application".
+//
+// The RESOURCE TREE ITSELF carries the payload (Leaf::data), so nothing here
+// holds a pointer into it — a std::vector relocation would dangle.
 struct LangSlot {
-    DWORD lang;
-    size_t langDirOff;   // offset of this language's directory
-    size_t dataEntryOff; // offset of this leaf's ResDataEntry
-    size_t payloadOff;   // offset of the raw bytes
-    Leaf*  leaf;
+    ResName lang;
+    size_t  dataEntryOff = 0;  // offset of this leaf's ResDataEntry
+    size_t  payloadOff   = 0;  // offset of the raw bytes
+    size_t  strOff       = 0;  // name string, if `lang` is named
 };
 struct NameSlot {
-    DWORD name;
-    size_t nameDirOff;
+    ResName name;
+    size_t  nameDirOff = 0;
+    size_t  strOff     = 0;    // name string, if `name` is named
     std::vector<LangSlot> langs;
+    const NameNode* node = nullptr;
 };
 struct TypeSlot {
-    DWORD type;
-    size_t typeDirOff;
+    ResName type;
+    size_t  typeDirOff = 0;
+    size_t  strOff     = 0;
     std::vector<NameSlot> names;
 };
 
+// Size in bytes of a directory holding n children.
+static size_t dirBytes(size_t n) {
+    return sizeof(ResDir) + sizeof(ResDirEntry) * n;
+}
+// Size in bytes of a length-prefixed UTF-16 string.
+static size_t nameStrBytes(const std::wstring& s) {
+    return 2 + s.size() * 2;
+}
+// The Name field a directory entry stores for `key`.
+static DWORD nameField(const ResName& key, size_t strOff) {
+    return key.named ? (0x80000000u | (DWORD)strOff) : key.id;
+}
+
 static std::vector<uint8_t> buildResourceSection(std::vector<TypeNode>& types,
                                                   DWORD secRva) {
+    // Canonical order, so the rebuilt section is byte-stable and a second
+    // injection pass over the same image is a no-op.
+    std::sort(types.begin(), types.end(),
+              [](const TypeNode& a, const TypeNode& b) { return a.type < b.type; });
+    for (auto& t : types) {
+        std::sort(t.names.begin(), t.names.end(),
+                  [](const NameNode& a, const NameNode& b) { return a.name < b.name; });
+        for (auto& n : t.names)
+            std::sort(n.leaves.begin(), n.leaves.end(),
+                      [](const Leaf& a, const Leaf& b) { return a.lang < b.lang; });
+    }
+
+    // Mirror the tree into slots that carry the computed offsets.
     std::vector<TypeSlot> tslots;
     tslots.reserve(types.size());
     for (auto& t : types) {
-        TypeSlot ts{};
+        TypeSlot ts;
         ts.type = t.type;
         for (auto& n : t.names) {
-            NameSlot ns{};
+            NameSlot ns;
             ns.name = n.name;
-            for (auto& l : n.langs) {
-                LangSlot ls{};
+            ns.node = &n;
+            ns.langs.reserve(n.leaves.size());
+            for (auto& l : n.leaves) {
+                LangSlot ls;
                 ls.lang = l.lang;
-                ls.leaf = l.leaf;
-                ns.langs.push_back(ls);
+                ns.langs.push_back(std::move(ls));
             }
             ts.names.push_back(std::move(ns));
         }
         tslots.push_back(std::move(ts));
     }
 
-    // Pass 1 — assign every offset. The sizes do not depend on the
-    // offsets, so one sizing pass is enough.
+    // Pass 1 — assign every offset. Sizes never depend on offsets, so a
+    // single sizing pass is enough.
     size_t cur = 0;
+    cur += dirBytes(tslots.size());                       // root (type level)
     for (auto& ts : tslots) {
         ts.typeDirOff = cur;
-        cur += sizeof(ResDir) + sizeof(ResDirEntry) * tslots.size();
+        cur += dirBytes(ts.names.size());                 // name level
     }
     for (auto& ts : tslots)
         for (auto& ns : ts.names) {
             ns.nameDirOff = cur;
-            cur += sizeof(ResDir) + sizeof(ResDirEntry) * ns.langs.size();
+            cur += dirBytes(ns.langs.size());             // language level
+        }
+    // Name strings, then the data entries, then the payloads.
+    for (auto& ts : tslots) {
+        if (!ts.type.named) continue;
+        ts.strOff = cur;
+        cur += nameStrBytes(ts.type.str);
+    }
+    for (auto& ts : tslots)
+        for (auto& ns : ts.names) {
+            if (!ns.name.named) continue;
+            ns.strOff = cur;
+            cur += nameStrBytes(ns.name.str);
         }
     for (auto& ts : tslots)
         for (auto& ns : ts.names)
             for (auto& ls : ns.langs) {
-                ls.langDirOff = cur;
-                cur += sizeof(ResDir) + sizeof(ResDirEntry);
+                if (!ls.lang.named) continue;
+                ls.strOff = cur;
+                cur += nameStrBytes(ls.lang.str);
             }
     for (auto& ts : tslots)
         for (auto& ns : ts.names)
@@ -297,74 +384,101 @@ static std::vector<uint8_t> buildResourceSection(std::vector<TypeNode>& types,
             }
     for (auto& ts : tslots)
         for (auto& ns : ts.names)
-            for (auto& ls : ns.langs) {
+            for (size_t i = 0; i < ns.langs.size(); ++i) {
                 cur = alignUp(cur, 8);
-                ls.payloadOff = cur;
-                cur += ls.leaf->data.size();
+                ns.langs[i].payloadOff = cur;
+                cur += ns.node->leaves[i].data.size();
             }
 
     std::vector<uint8_t> buf(cur, 0);
 
-    // Pass 2 — write the directories.
+    auto writeDir = [&](size_t dirOff, size_t nNamed, size_t nId) {
+        ResDir d{};
+        d.NumberOfNamedEntries = (WORD)nNamed;
+        d.NumberOfIdEntries    = (WORD)nId;
+        memcpy(buf.data() + dirOff, &d, sizeof(d));
+    };
+    auto writeEntry = [&](size_t dirOff, size_t idx, DWORD name, DWORD off) {
+        ResDirEntry e{};
+        e.Name = name;
+        e.OffsetToData = off;
+        memcpy(buf.data() + dirOff + sizeof(ResDir) + idx * sizeof(ResDirEntry),
+               &e, sizeof(e));
+    };
+    auto writeNameStr = [&](size_t off, const std::wstring& s) {
+        if (!off) return;
+        const WORD len = (WORD)s.size();
+        buf[off]     = (uint8_t)(len & 0xFF);
+        buf[off + 1] = (uint8_t)((len >> 8) & 0xFF);
+        for (size_t i = 0; i < s.size(); ++i) {
+            const WORD c = (WORD)s[i];
+            buf[off + 2 + i * 2]     = (uint8_t)(c & 0xFF);
+            buf[off + 2 + i * 2 + 1] = (uint8_t)((c >> 8) & 0xFF);
+        }
+    };
+    auto countNamed = [](size_t n, auto&& isNamed) {
+        size_t c = 0;
+        for (size_t i = 0; i < n; ++i) if (isNamed(i)) ++c;
+        return c;
+    };
+
+    // Pass 2 — write the three directory levels.
     //
-    // Each level points at the NEXT level down:
-    //   type entry  -> the NAME directory of that type
-    //   name entry  -> the LANGUAGE directory of that name
-    //   lang entry  -> the ResDataEntry (an RVA, not a section offset)
-    {
-        ResDir d{};
-        d.NumberOfIdEntries = (WORD)tslots.size();
-        memcpy(buf.data() + tslots[0].typeDirOff, &d, sizeof(d));
-        for (size_t i = 0; i < tslots.size(); ++i) {
-            ResDirEntry e{};
-            e.Name = tslots[i].type;
-            e.OffsetToData = 0x80000000u | (DWORD)tslots[i].names[0].nameDirOff;
-            memcpy(buf.data() + tslots[0].typeDirOff + sizeof(ResDir) +
-                   i * sizeof(ResDirEntry), &e, sizeof(e));
-        }
+    // Each level points at the NEXT level down. A type/name entry's
+    // OffsetToData is 0x80000000 | <offset of the child directory>; a
+    // LANGUAGE entry points DIRECTLY at its ResDataEntry, whose offset is
+    // RELATIVE TO THE START OF THE RESOURCE SECTION, not an image RVA.
+    // (Only the ResDataEntry's own OffsetToData is an RVA.) Getting either
+    // wrong makes the loader drop every resource in the image.
+    const size_t nNamedType = countNamed(tslots.size(),
+        [&](size_t i) { return tslots[i].type.named; });
+    writeDir(0, nNamedType, tslots.size() - nNamedType);
+    for (size_t i = 0; i < tslots.size(); ++i) {
+        auto& ts = tslots[i];
+        writeEntry(0, i, nameField(ts.type, ts.strOff),
+                   0x80000000u | (DWORD)ts.typeDirOff);
+        writeNameStr(ts.strOff, ts.type.str);
     }
+
     for (auto& ts : tslots) {
-        ResDir d{};
-        d.NumberOfIdEntries = (WORD)ts.names.size();
-        memcpy(buf.data() + ts.names[0].nameDirOff, &d, sizeof(d));
+        const size_t nNamedName = countNamed(ts.names.size(),
+            [&](size_t i) { return ts.names[i].name.named; });
+        writeDir(ts.typeDirOff, nNamedName, ts.names.size() - nNamedName);
         for (size_t i = 0; i < ts.names.size(); ++i) {
-            ResDirEntry e{};
-            e.Name = ts.names[i].name;
-            e.OffsetToData = 0x80000000u | (DWORD)ts.names[i].langs[0].langDirOff;
-            memcpy(buf.data() + ts.names[0].nameDirOff + sizeof(ResDir) +
-                   i * sizeof(ResDirEntry), &e, sizeof(e));
+            auto& ns = ts.names[i];
+            writeEntry(ts.typeDirOff, i, nameField(ns.name, ns.strOff),
+                       0x80000000u | (DWORD)ns.nameDirOff);
+            writeNameStr(ns.strOff, ns.name.str);
         }
     }
+
     for (auto& ts : tslots)
         for (auto& ns : ts.names) {
-            ResDir d{};
-            d.NumberOfIdEntries = (WORD)ns.langs.size();
-            memcpy(buf.data() + ns.langs[0].langDirOff, &d, sizeof(d));
+            const size_t nNamedLang = countNamed(ns.langs.size(),
+                [&](size_t i) { return ns.langs[i].lang.named; });
+            writeDir(ns.nameDirOff, nNamedLang, ns.langs.size() - nNamedLang);
             for (size_t i = 0; i < ns.langs.size(); ++i) {
-                ResDirEntry e{};
-                e.Name = ns.langs[i].lang;
-                // A leaf's OffsetToData is the offset of the ResDataEntry
-                // RELATIVE TO THE START OF THE RESOURCE SECTION — not an
-                // image RVA. (Only the ResDataEntry's own OffsetToData is
-                // an RVA.) Verified against a windres-built section.
-                e.OffsetToData = (DWORD)ns.langs[i].dataEntryOff;
-                memcpy(buf.data() + ns.langs[0].langDirOff + sizeof(ResDir) +
-                       i * sizeof(ResDirEntry), &e, sizeof(e));
+                auto& ls = ns.langs[i];
+                writeEntry(ns.nameDirOff, i, nameField(ls.lang, ls.strOff),
+                           (DWORD)ls.dataEntryOff);
+                writeNameStr(ls.strOff, ls.lang.str);
             }
         }
 
     // Pass 3 — write the data entries and copy the payloads.
     for (auto& ts : tslots)
         for (auto& ns : ts.names)
-            for (auto& ls : ns.langs) {
+            for (size_t i = 0; i < ns.langs.size(); ++i) {
+                auto& ls = ns.langs[i];
+                const Leaf& lf = ns.node->leaves[i];
                 ResDataEntry de{};
                 de.OffsetToData = secRva + (DWORD)ls.payloadOff;
-                de.Size = (DWORD)ls.leaf->data.size();
-                de.CodePage = ls.leaf->codepage;
+                de.Size         = (DWORD)lf.data.size();
+                de.CodePage     = lf.codepage;
                 memcpy(buf.data() + ls.dataEntryOff, &de, sizeof(de));
-                if (!ls.leaf->data.empty())
-                    memcpy(buf.data() + ls.payloadOff, ls.leaf->data.data(),
-                           ls.leaf->data.size());
+                if (!lf.data.empty())
+                    memcpy(buf.data() + ls.payloadOff, lf.data.data(),
+                           lf.data.size());
             }
     return buf;
 }
@@ -436,8 +550,10 @@ int main(int argc, char** argv) {
         const DWORD rsrcRva    = rd32(img, rsrcDDOff);
         const DWORD rsrcSize   = rd32(img, rsrcDDOff + 4);
         if (rsrcRva && rsrcSize && rsrcRva >= secRva &&
-            rsrcRva - secRva + rsrcSize <= secRawSize) {
-            collectLeaves(img, secRawPtr, secRva, rsrcRva - secRva, 0, 0, 0, leaves);
+            (size_t)(rsrcRva - secRva) + rsrcSize <= (size_t)secRawSize) {
+            ResName none;
+            collectLeaves(img, secRawPtr, secRva, rsrcRva - secRva, 0,
+                          none, none, leaves);
         }
     }
 
@@ -453,103 +569,123 @@ int main(int argc, char** argv) {
         mft.erase(mft.begin(), mft.begin() + 3);
 
     // ── merge: drop the old manifest, add the new one ──────────────────────
+    // Only the RT_MANIFEST type is replaced. Everything else — bitmaps under
+    // NAMED keys, icons, version info, string tables — is carried over
+    // verbatim, which is the whole point of collecting the tree first.
+    ResName rtManifest;
+    rtManifest.id = kRtManifest;
+
     std::vector<TypeNode> types;
     for (auto& lf : leaves) {
-        if (lf.type == kRtManifest) continue;   // replaced below
+        if (lf.type == rtManifest) continue;   // replaced below
         insertLeaf(types, std::move(lf));
     }
     {
         Leaf m;
-        m.type = kRtManifest;
-        m.name = resId;
-        m.lang = 0x0409;      // en-US
+        m.type = rtManifest;
+        m.name.id = resId;
+        m.lang.id = 0x0409;      // en-US
         m.codepage = 1252;
         m.data = std::move(mft);
         insertLeaf(types, std::move(m));
     }
 
     // ── place the new section ──────────────────────────────────────────────
-    // It is appended at the end of the file, so nothing else moves and no
-    // other section's raw offsets have to be fixed up.
+    // The rebuilt bytes are appended to the end of the file, so no other
+    // section's raw offsets have to be fixed up.
     const size_t fileAlign = 0x200;
-    const size_t sectAlign = 0x1000;
 
-    // Virtual address: after the last section, aligned up.
-    DWORD lastRva = 0, lastVsize = 0;
-    for (size_t i = 0; i < numSecs; ++i) {
-        const size_t sh = secOff + i * sizeof(SectionHeader);
-        if (sh + sizeof(SectionHeader) > img.size()) break;
-        const DWORD va = rd32(img, sh + 12);
-        const DWORD vs = rd32(img, sh + 8);
-        if (va + vs > lastRva + lastVsize) { lastRva = va; lastVsize = vs; }
-    }
-    DWORD newRva = (lastRva + lastVsize + sectAlign - 1) & ~(sectAlign - 1);
-    if (newRva == 0) newRva = sectAlign;
-
-    // Build the section twice: the payload contains RVAs, and the RVAs
-    // depend on the section's virtual address, which is already known —
-    // so a single build is enough.
-    std::vector<uint8_t> sec = buildResourceSection(types, newRva);
-
-    // Pad the section to the file alignment.
-    const size_t rawSize = alignUp(sec.size(), fileAlign);
-    sec.resize(rawSize, 0);
-
-    // ── splice it into the file ────────────────────────────────────────────
-    const size_t newFilePtr = alignUp(img.size(), fileAlign);
-    std::vector<uint8_t> out = img;
-    out.resize(newFilePtr, 0);
-    out.insert(out.end(), sec.begin(), sec.end());
-
-    // ── update the headers ─────────────────────────────────────────────────
-    // The old .rsrc section is neutralised (its directory is now stale) and
-    // a new one is appended; the section header slot for the new one is
-    // taken by growing the section table.
-    //
-    // A PE image cannot have more sections than the section table has room
-    // for without moving the table, which would shift the whole header
-    // block. Instead of growing the table, REUSE the existing .rsrc
-    // section header slot: point it at the new raw data and give it the
-    // new virtual address. The old raw data is simply left behind as
-    // slack (harmless, and it keeps every other section's offsets intact).
     if (rsrcIdx < 0) {
-        // No .rsrc section at all — we would have to grow the section
-        // table, which shifts the headers. Report it rather than corrupt
-        // the image.
+        // No .rsrc section at all — we would have to grow the section table,
+        // which shifts the headers. Report it rather than corrupt the image.
         fprintf(stderr, "error: '%s' has no .rsrc section; "
                         "rebuild it with the manifest linked in instead\n", exePath);
         return 1;
     }
     const size_t sh = secOff + (size_t)rsrcIdx * sizeof(SectionHeader);
     const DWORD oldRva = rd32(img, sh + 12);
-    // The section's virtual address may not move (other sections follow
-    // it), so the new RVAs must be computed against the OLD address.
-    // The section is only growing in raw size, which is fine — the loader
-    // maps VirtualSize bytes and reads the rest from disk.
-    if (newRva != oldRva) {
-        // The old .rsrc was not the last section, so we cannot relocate
-        // it. Recompute the payload RVAs against the original address.
-        sec = buildResourceSection(types, oldRva);
-        const size_t raw2 = alignUp(sec.size(), fileAlign);
-        sec.resize(raw2, 0);
-        out = img;
-        out.resize(newFilePtr, 0);
-        out.insert(out.end(), sec.begin(), sec.end());
+
+    // The rebuilt tree must live at the section's EXISTING virtual address:
+    // the section header slot is reused, and moving the RVA would collide
+    // with whichever section follows. So the payload RVAs are computed
+    // against oldRva.
+    std::vector<uint8_t> sec = buildResourceSection(types, oldRva);
+
+    // The new tree must fit in the virtual space the section already owns,
+    // which is bounded by the next section in address order (or the end of
+    // the image). Growing past it would make two sections alias the same
+    // pages — the loader would map whichever it processed last, and the
+    // process would fault at startup.
+    DWORD nextRva = 0;
+    for (size_t i = 0; i < numSecs; ++i) {
+        const size_t o = secOff + i * sizeof(SectionHeader);
+        if (o + sizeof(SectionHeader) > img.size()) break;
+        const DWORD va = rd32(img, o + 12);
+        if (va > oldRva && (nextRva == 0 || va < nextRva)) nextRva = va;
     }
+    const size_t availVirt = nextRva ? (size_t)(nextRva - oldRva) : (size_t)-1;
+
+    if (sec.size() > availVirt) {
+        fprintf(stderr,
+                "error: rebuilt .rsrc needs %zu bytes but only %zu are "
+                "available before the next section at 0x%lx\n",
+                sec.size(), availVirt, (unsigned long)nextRva);
+        return 1;
+    }
+
+    // Pad to the file alignment. VirtualSize stays the UNPADDED size so the
+    // loader does not think the file padding is real data.
+    const size_t virtSizeUnpadded = sec.size();
+    const size_t rawSize = alignUp(sec.size(), fileAlign);
+    sec.resize(rawSize, 0);
+
+    // ── splice it into the file ────────────────────────────────────────────
+    //
+    // Where the appended bytes go matters more than it looks:
+    //
+    //   * They CANNOT simply go at the end of the file on every run, because
+    //     re-injecting over an already-injected binary would append another
+    //     full copy of the section each time and the file would grow without
+    //     bound.
+    //   * They also must not be placed by truncating to "the end of the last
+    //     section" — a MinGW link puts the COFF SYMBOL TABLE *after* the last
+    //     section's raw data, and the COFF header keeps an absolute
+    //     PointerToSymbolTable to it. Cutting there leaves that pointer
+    //     dangling past EOF and every PE tool (objdump included) rejects the
+    //     file as "file format not recognized".
+    //
+    // So: reclaim space ONLY when the current .rsrc is the tail of the file,
+    // which is exactly the shape this tool leaves behind. Anything else in
+    // between — symbol tables, string tables, debug blobs — is preserved.
+    const size_t rsrcRawPtr  = rd32(img, sh + 20);
+    const size_t rsrcRawSize = rd32(img, sh + 16);
+    const size_t rsrcRawEnd  = alignUp(rsrcRawPtr + rsrcRawSize, fileAlign);
+
+    size_t spliceAt;
+    std::vector<uint8_t> out;
+    if (rsrcRawEnd >= img.size()) {
+        // The old section is a file suffix (our own previous output): drop it
+        // and write the rebuilt one in its place.
+        spliceAt = rsrcRawPtr;
+        out.assign(img.begin(), img.begin() + spliceAt);
+    } else {
+        // Real trailing data follows the section; keep all of it.
+        spliceAt = alignUp(img.size(), fileAlign);
+        out = img;
+    }
+    out.resize(spliceAt, 0);
+    out.insert(out.end(), sec.begin(), sec.end());
+
     // VirtualSize is the size of the section's data in memory; SizeOfRawData
-    // is the padded size on disk. They differ by the file-alignment padding.
-    const DWORD virtSize = (DWORD)sec.size();
-    wr32(out, sh + 8,  virtSize);   // VirtualSize
-    wr32(out, sh + 16, virtSize);   // SizeOfRawData (the section is padded)
-    wr32(out, sh + 20, (DWORD)newFilePtr);   // PointerToRawData
+    // is the padded size on disk.
+    wr32(out, sh + 8,  (DWORD)virtSizeUnpadded);  // VirtualSize
+    wr32(out, sh + 16, (DWORD)rawSize);           // SizeOfRawData
+    wr32(out, sh + 20, (DWORD)spliceAt);          // PointerToRawData
 
     // The resource data directory must point at the section's resource
     // tree, which is at the START of the section.
     wr32(out, rsrcDDOff,     oldRva);
-    wr32(out, rsrcDDOff + 4, virtSize);
-
-    // SizeOfImage covers the virtual image; the section did not move
-    // virtually, so it is unchanged.
+    wr32(out, rsrcDDOff + 4, (DWORD)virtSizeUnpadded);
 
     if (!writeFile(exePath, out)) {
         fprintf(stderr, "error: cannot write '%s'\n", exePath);
@@ -557,8 +693,8 @@ int main(int argc, char** argv) {
     }
 
     printf("embedded manifest into %s\n", exePath);
-    printf("  manifest bytes : %u\n", (unsigned)sec.size());
+    printf("  resource bytes : %zu (raw %zu)\n", virtSizeUnpadded, rawSize);
     printf("  resource id    : %u\n", (unsigned)resId);
-    printf("  raw offset     : 0x%zx\n", newFilePtr);
+    printf("  raw offset     : 0x%zx\n", spliceAt);
     return 0;
 }

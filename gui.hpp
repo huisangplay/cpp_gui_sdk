@@ -379,7 +379,14 @@ namespace detail {
     // thread_local so per-thread window creation does not race when the user
     // uses worker threads. Window procedures run on their creating thread in
     // Win32, which is the natural granularity.
-    inline thread_local double g_dpiScale = 1.0;  // updated by Window::show
+    //
+    // This value is the scale of the window CURRENTLY being laid out, synced
+    // or messaged — not a process-wide constant. Two windows on monitors of
+    // different DPI coexist happily because every entry point that touches a
+    // window's tree installs that window's own scale for the duration (see
+    // DpiScaleScope below); between such scopes the value is only the last
+    // window's scale, so nothing may cache it across a call.
+    inline thread_local double g_dpiScale = 1.0;
 
     // The two conversions the SDK needs. Every DIP -> pixel and
     // pixel -> DIP boundary in the code goes through these, so the
@@ -389,6 +396,38 @@ namespace detail {
     // would make every conversion divide by zero or collapse every
     // control to zero size.
     inline double Scale() { return g_dpiScale > 0.25 ? g_dpiScale : 1.0; }
+
+    // Install `scale` as the thread's DPI scale for the enclosing block and
+    // restore the previous value on the way out.
+    //
+    // Why this exists: `g_dpiScale` used to be set ONLY by Window::show and by
+    // WM_DPICHANGED, i.e. it described "the last window that happened to
+    // change DPI". Every subsequent layout/sync/message pass on ANY window
+    // then used that one scale. With two windows on monitors of different DPI
+    // — the normal case on a laptop plus an external screen — the window on
+    // the sparser monitor was laid out with the denser monitor's multiplier,
+    // so its controls came out the wrong physical size and its DIP<->px
+    // round-trips disagreed with each other.
+    //
+    // A scoped install is the minimal correct fix: the layout engine and all
+    // the widget OnSync/OnArrange/OnWin32Message code keep reading
+    // detail::Scale() exactly as before (no signature churn through hundreds
+    // of call sites), but the value they read is always the one belonging to
+    // the window being processed.
+    //
+    // Re-entrancy: nesting is fine because each scope restores the value it
+    // found. That matters for WM_DPICHANGED, which changes the scale and then
+    // re-enters layout+sync from inside its own handler.
+    struct DpiScaleScope {
+        double prev;
+        explicit DpiScaleScope(double scale)
+            : prev(g_dpiScale) {
+            g_dpiScale = (scale > 0.25) ? scale : 1.0;
+        }
+        ~DpiScaleScope() { g_dpiScale = prev; }
+        DpiScaleScope(const DpiScaleScope&) = delete;
+        DpiScaleScope& operator=(const DpiScaleScope&) = delete;
+    };
 
     // DIP -> physical pixels (for Win32 APIs that take pixels).
     inline int DipToPx(double dip) {
@@ -429,6 +468,66 @@ namespace detail {
     inline RectPx ToPx(const Rect& r) {
         return { DipToPx(r.x), DipToPx(r.y),
                  DipToPx(std::max(1.0, r.w)), DipToPx(std::max(1.0, r.h)) };
+    }
+
+    // The window's current caption, or an empty string.
+    //
+    // GetWindowTextW TRUNCATES: it copies at most `n` characters INCLUDING
+    // the terminator. A fixed-size buffer therefore compares only the
+    // first n-1 characters of the real caption, so for a longer caption
+    // the comparison never matches and the caller rewrites the text on
+    // every single sync pass — defeating the whole point of the
+    // "did it change?" check (the redundant SetWindowTextW invalidates
+    // the old caption's ink rectangle, and the SDK goes to a lot of
+    // trouble to avoid that).
+    //
+    // The length is asked for first, so the buffer is always big enough.
+    inline std::wstring WindowCaption(HWND h) {
+        if (!h) return {};
+        const int len = ::GetWindowTextLengthW(h);
+        if (len <= 0) return {};
+        std::wstring s((size_t)len + 1, L'\0');
+        const int got = ::GetWindowTextW(h, &s[0], (int)s.size());
+        if (got <= 0) return {};
+        s.resize((size_t)got);
+        return s;
+    }
+
+    // True when the window's caption differs from `want` — i.e. when the
+    // caller should write it. Uses the length-accurate read above.
+    inline bool CaptionNeedsUpdate(HWND h, const std::wstring& want) {
+        return WindowCaption(h) != want;
+    }
+
+    // The file paths carried by a DROPFILES payload.
+    //
+    // DragQueryFileW's length query (a null buffer, size 0) returns the
+    // path length EXCLUDING the terminator, while the copy call copies at
+    // most `cchFile` characters INCLUDING it. A buffer of exactly `len`
+    // characters therefore holds only `len - 1` real characters, and the
+    // LAST character of every path is silently truncated:
+    //
+    //     "C:\foo.txt"  ->  "C:\foo.tx"
+    //
+    // The dropped file then does not exist, so a handler that opens it
+    // fails with "file not found" — for a path the user really did drop.
+    // The terminator has to fit, so the buffer is len + 1 and the string
+    // is trimmed back to the number of characters actually copied.
+    inline std::vector<std::wstring> DropFilePaths(HDROP hdrop) {
+        std::vector<std::wstring> paths;
+        if (!hdrop) return paths;
+        const UINT n = ::DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
+        paths.reserve(n);
+        for (UINT i = 0; i < n; ++i) {
+            const UINT len = ::DragQueryFileW(hdrop, i, nullptr, 0);
+            if (len == 0) continue;
+            std::wstring path((size_t)len + 1, L'\0');
+            const UINT got = ::DragQueryFileW(hdrop, i, &path[0], (UINT)path.size());
+            if (got == 0) continue;
+            path.resize((size_t)got);
+            paths.emplace_back(std::move(path));
+        }
+        return paths;
     }
 
     // Notifies the owning Application that `child` was added to `parent`.
@@ -878,9 +977,26 @@ struct Widget {
     int cursor = 0;  // OCR_* res index, e.g. IDC_HAND=32649; 0=default
     // Per-widget drop target via Shell file drop (WM_DROPFILES).
     // Common use: ListBox / ListView / Edit drag a file from Explorer in.
-    // Only file-system objects are supported — for OLE drag-drop of arbitrary
-    // payloads see the `oleDropTargets` extension point.
+    // Only file-system objects are supported — this is the legacy Shell
+    // drag-drop, not OLE drag-drop, so it cannot carry arbitrary
+    // payloads (a dragged text selection, a custom COM data object, or
+    // anything that is not a file on disk).
     bool acceptFiles = false;
+    // Tracks the drop-target state that was last pushed down to the native
+    // HWND with DragAcceptFiles.
+    //
+    // `acceptFiles` is a public, mutable field, so it can be turned on AND
+    // off after the widget exists. The old code only ever called
+    // DragAcceptFiles(hwnd, TRUE) — at creation time and in the runtime-add
+    // path — and never with FALSE, so switching the flag off at runtime left
+    // the control registered as a drop target: the cursor still changed to
+    // the "drop here" arrow and Explorer still accepted drops, but the SDK
+    // discarded them because the handler check re-read the (now false)
+    // flag. The widget looked like a dead drop target.
+    //
+    // The cache makes the sync cheap and idempotent, the same way
+    // `visibleApplied_` does for visibility.
+    bool acceptFilesApplied_ = false;
     Signal<std::vector<std::wstring>> onDropFiles;
     // Enable per-widget context menu (right-click). The system fires
     // WM_CONTEXTMENU whenever the user right-clicks on the widget; if a
@@ -985,6 +1101,34 @@ struct Widget {
     // authoritative one, so the second does not overwrite the parent with
     // a less accurate one.
     bool  hostSet_ = false;
+
+    // The top-level window (HWND) this widget's tree belongs to, or nullptr
+    // before the widget has been created.
+    //
+    // This exists so per-window work can be reached from a widget without
+    // searching for it. `Application::relayout(Widget*)` used to answer
+    // "which window owns this widget?" by walking EVERY window's tree with
+    // WalkDeep until it found a matching address — O(windows x widgets) per
+    // call, and it runs on every content change (a Label's text, a
+    // checkbox's state). Recording the top-level HWND at creation time turns
+    // the search into an O(windows) comparison of handles.
+    //
+    // A Win* would be tighter, but `Application::Win` is a nested type that
+    // cannot be named here; HWND is the stable identity across the two, and
+    // the Win objects are found by that handle.
+    HWND  topHwnd_ = nullptr;
+
+    // The HWND this widget was registered under, or nullptr if it was never
+    // registered.
+    //
+    // This is NOT always `hwnd`. A widget with no native window of its own can
+    // register a child window instead — ScrollView owns no HWND and registers
+    // its scrollbar `bar` so WM_VSCROLL can be routed back to it. The
+    // destructor has to unregister THAT handle, because `hwnd` is null for
+    // such a widget and `if (owner_ && hwnd)` would skip it, leaving a
+    // dangling Widget* in the Application's maps. That dangling entry then
+    // gets walked by ~Application, which writes through it — heap corruption.
+    HWND  registeredHwnd_ = nullptr;
 
     // The Application this widget's HWND was registered with, or nullptr
     // for a widget that was never shown.
@@ -1173,11 +1317,29 @@ struct Widget {
         return watch(obs, std::forward<Apply>(apply));
     }
 
-    // Shared OnSync body: position the HWND at `bounds_` and flip the
-    // enabled state. Subclasses call this from their own OnSync after
-    // handling any extra Win32 messages their control needs
-    // (TBM_SETPOS, PBM_SETPOS, etc.).
+    // Shared OnSync body: position the HWND at `bounds_`, flip the
+    // enabled state, and apply `visible`. Subclasses call this from their
+    // own OnSync after handling any extra Win32 messages their control
+    // needs (TBM_SETPOS, PBM_SETPOS, etc.).
+    //
+    // A widget that cannot call this — because it positions a window other
+    // than itself — MUST call SyncOwnVisibility() instead. Skipping both
+    // silently drops the `visible` flag.
     void SyncPosAndEnable();
+
+    // Pushes this widget's own `visible` flag onto its native window,
+    // through the `visibleApplied_` cache. Split out of SyncPosAndEnable so
+    // composites that place their OWN host window still honour `visible`.
+    void SyncOwnVisibility();
+
+    // Pushes this widget's own `acceptFiles` flag onto its native window,
+    // through the `acceptFilesApplied_` cache.
+    //
+    // Called from SyncPosAndEnable, so every widget that syncs gets the
+    // drop-target state right — including the flip from true to false,
+    // which the creation-time DragAcceptFiles(hwnd, TRUE) call could
+    // never express.
+    void SyncAcceptFiles();
     void SyncInvalidate();
 
     // Re-run measure + arrange + sync for the window this widget lives in.
@@ -1232,7 +1394,6 @@ struct Widget {
 
 // ───────────────────── helpers ─────────────────────
 
-  inline double DpiScale(int dpi) { return dpi / 96.0; }
 // Note: there is deliberately no DpiPx() helper.
 //
 // Every layout value in this SDK is expressed in DIPs already. The
@@ -1355,6 +1516,11 @@ struct GridLength {
     double value = 0;     // Fixed: pixel count; Percent: 0-100; Fill/Star: multiplier (default 1)
 };
 
+// Where a grid child sits. Declared at namespace scope (rather than
+// nested in Grid) so the shared cell-resolution helper in `detail` can
+// name it.
+struct GridCellHint { int col = 0, row = 0, colSpan = 1, rowSpan = 1; };
+
 struct Grid : Widget {
     struct Options {
         using WidgetType = Grid;
@@ -1392,8 +1558,28 @@ struct Grid : Widget {
     // Grid attaches a per-child layout hint to each widget via an intrusive
     // map. Call grid.attach(child, col, row, colSpan=1, rowSpan=1) after
     // constructing children.
-    struct CellHint { int col = 0, row = 0, colSpan = 1, rowSpan = 1; };
-    std::unordered_map<Widget*, CellHint> cellHints;
+    std::unordered_map<Widget*, GridCellHint> cellHints;
+
+    // The resolved placement of every child.
+    //
+    // The measure pass and the arrange pass must describe the SAME grid
+    // (see detail::ResolveGridCells). They used to resolve the cells
+    // separately, and when a span overlapped a neighbour they disagreed:
+    // the measure pass sized the row for the requested cell while the
+    // arrange pass put the widget in a different one — so the widget
+    // landed in a row that had been given no height at all and came out
+    // 0 pixels tall.
+    //
+    // Both passes now read this one member, so they cannot drift apart.
+    // It is refreshed at the start of every measure pass — the arrange
+    // pass calls OnMeasure first, so the values it reads are the ones the
+    // track sizes were computed from.
+    struct Placement {
+        Widget* widget = nullptr;
+        int col = 0, row = 0;         // origin cell
+        int colSpan = 1, rowSpan = 1; // how many cells it was given
+    };
+    std::vector<Placement> placements;
 
     // Attach a child to a grid cell. Call after Add(child).
     // col, row: 0-based index. colSpan/rowSpan: how many cells to span.
@@ -1580,6 +1766,21 @@ struct ScrollView_ : Widget {
     // the `bar` — and no HWND of its own. The default ApplyVisible would
     // therefore do nothing at all for it, so both windows are toggled here.
     void ApplyVisible(bool show) override;
+
+    // The CONTAINER's opinion of whether this ScrollView should be shown —
+    // i.e. "is my tab page the selected one". Defaults to true (no
+    // container has an opinion yet).
+    //
+    // It has to be remembered because OnSync re-applies visibility to its two
+    // windows (nothing else can — they are not `hwnd`), and it must re-apply
+    // the CONTAINER's answer rather than a blanket `true`. Without the
+    // memo, every self-sync of an off-screen ScrollView — scrollTo(), a
+    // scrollbar message, an OnArrange-driven sync — re-showed a hidden tab
+    // page's viewport and scrollbar over the selected page.
+    //
+    // ApplyVisible is the authority: it is the only writer, and OnSync feeds
+    // the value straight back to it.
+    bool containerVisible_ = true;
 };
 using ScrollView = ScrollView_;
 
@@ -1747,18 +1948,32 @@ struct TextEditBase : Widget {
     int LineLength(int line) const { int idx = LineIndex(line); return (int)(hwnd ? ::SendMessageW(hwnd, EM_LINELENGTH, idx, 0) : 0); }
     std::wstring GetLine(int line) {
         std::wstring s; if (!hwnd) return s;
-        wchar_t buf[1024]{};
         // EM_GETLINE reads its max-length from the first `int` slot of the
-        // buffer. The buffer is a wchar_t array, so write those 4 bytes
-        // through memcpy rather than a `*((int*)buf)` cast — the cast
-        // breaks both alignment and strict aliasing (and, at only 2-byte
-        // wchar_t, would also clobber the neighbouring element on
-        // big-endian or misaligned access).
-        int lineLimit = 1023;
-        std::memcpy(buf, &lineLimit, sizeof(lineLimit));
-        int n = (int)::SendMessageW(hwnd, EM_GETLINE, line, (LPARAM)buf);
-        if (n < 0) n = 0; else if (n > 1023) n = 1023;
-        return std::wstring(buf, (size_t)n);
+        // buffer, and copies at most that many characters. The line's real
+        // length is known — EM_LINELENGTH reports it — so the buffer is
+        // sized from that instead of a fixed 1024 with a limit of 1023.
+        //
+        // That off-by-one was real: a multiline EDIT caps a single line at
+        // 1024 characters (the control's own model, verified against a RAW
+        // Win32 edit with no SDK involved), and the old code asked for 1023
+        // — so the last character of every full-length line was silently
+        // dropped. No buffer size can raise the control's cap, but the SDK
+        // must at least return everything the control HAS.
+        //
+        // The buffer is a wchar_t array, so the limit is written through
+        // memcpy rather than a `*((int*)buf)` cast — the cast breaks both
+        // alignment and strict aliasing (and, at only 2-byte wchar_t, would
+        // also clobber the neighbouring element on big-endian or misaligned
+        // access).
+        const int lineLen = LineLength(line);
+        size_t cap = (size_t)std::max(1, lineLen) + 2;
+        std::vector<wchar_t> buf(cap, L'\0');
+        int limit = (int)cap - 1;
+        std::memcpy(buf.data(), &limit, sizeof(limit));
+        int n = (int)::SendMessageW(hwnd, EM_GETLINE, line, (LPARAM)buf.data());
+        if (n < 0) n = 0;
+        if ((size_t)n > cap - 1) n = (int)(cap - 1);
+        return std::wstring(buf.data(), (size_t)n);
     }
 
     // ── scroll / zoom / redraw ──
@@ -1997,12 +2212,9 @@ struct Image : Widget {
         // for a new WM_DRAWITEM.
         if (hwnd) ::InvalidateRect(hwnd, nullptr, FALSE);
     }
-    void SetImageResource(const std::wstring& name) {
-        resourceName = name;
-        filePath.clear();
-        gdiImage.reset();
-        if (hwnd) ::InvalidateRect(hwnd, nullptr, FALSE);
-    }
+    // Loads a bitmap compiled into the executable as `name` (an RT_BITMAP
+    // resource). Defined out of line, after the loader it calls.
+    void SetImageResource(const std::wstring& name);
 };
 
 struct Checkbox : Widget {
@@ -2262,7 +2474,20 @@ struct ComboBox_ : Widget {
     bool IsDroppedDown() const { return hwnd ? (::SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) != 0) : false; }
     void ShowDropDown(bool show) { if (hwnd) ::SendMessageW(hwnd, CB_SHOWDROPDOWN, show ? TRUE : FALSE, 0); }
     int  GetItemCount() const { return hwnd ? (int)::SendMessageW(hwnd, CB_GETCOUNT, 0, 0) : 0; }
-    std::wstring GetItemText(int i) const { wchar_t buf[256]{}; if (hwnd) ::SendMessageW(hwnd, CB_GETLBTEXT, (WPARAM)i, (LPARAM)buf); return buf; }
+    // NOTE: CB_GETLBTEXT takes NO buffer size — the control copies the whole
+    // string. A fixed local array therefore overflows on an item longer than
+    // the array. CB_GETLBTEXTLEN sizes the destination first, so any length
+    // is safe.
+    std::wstring GetItemText(int i) const {
+        if (!hwnd) return {};
+        LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)i, 0);
+        if (n < 0) return {};
+        std::wstring s((size_t)n + 1, L'\0');
+        LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT, (WPARAM)i, (LPARAM)&s[0]);
+        if (got < 0) return {};
+        s.resize((size_t)got);
+        return s;
+    }
     void SetLimitText(int n) { if (hwnd) ::SendMessageW(hwnd, CB_LIMITTEXT, (WPARAM)n, 0); }
     // Directory browser
     void Dir(int attrs, const std::wstring& pattern) { if (hwnd) ::SendMessageW(hwnd, CB_DIR, (WPARAM)attrs, (LPARAM)pattern.c_str()); }
@@ -2426,7 +2651,19 @@ struct ListBox_ : Widget {
     int  GetTopIndex() const { return hwnd ? (int)::SendMessageW(hwnd, LB_GETTOPINDEX, 0, 0) : 0; }
     void SetTopIndex(int i) { if (hwnd) ::SendMessageW(hwnd, LB_SETTOPINDEX, (WPARAM)i, 0); }
     int  ItemFromPoint(int x, int y) const { return hwnd ? (int)::SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, MAKELPARAM(x, y)) : -1; }
-    std::wstring GetItemText(int i) const { wchar_t buf[512]{}; if (hwnd) ::SendMessageW(hwnd, LB_GETTEXT, (WPARAM)i, (LPARAM)buf); return buf; }
+    // NOTE: LB_GETTEXT takes NO buffer size — the control copies the whole
+    // string. Sizing the destination from LB_GETTEXTLEN first keeps a long
+    // item from overrunning a fixed local array.
+    std::wstring GetItemText(int i) const {
+        if (!hwnd) return {};
+        LRESULT n = ::SendMessageW(hwnd, LB_GETTEXTLEN, (WPARAM)i, 0);
+        if (n < 0) return {};
+        std::wstring s((size_t)n + 1, L'\0');
+        LRESULT got = ::SendMessageW(hwnd, LB_GETTEXT, (WPARAM)i, (LPARAM)&s[0]);
+        if (got < 0) return {};
+        s.resize((size_t)got);
+        return s;
+    }
     int  GetItemTextLength(int i) const { return hwnd ? (int)::SendMessageW(hwnd, LB_GETTEXTLEN, (WPARAM)i, 0) : 0; }
     // Tab stops (multi-column / tabbed data)
     void SetTabStops(const std::vector<int>& stops) {
@@ -2786,17 +3023,61 @@ struct ListView_ : Widget {
         }
         int count = GetItemCount();
         int first = (start < 0) ? 0 : start;
-        wchar_t buf[512];
         for (int i = first; i < count; ++i) {
-            LVITEMW it{};
-            it.iSubItem = col;
-            it.cchTextMax = 512;
-            it.pszText = buf;
-            if (!::SendMessageW(hwnd, LVM_GETITEMTEXTW, i, (LPARAM)&it)) continue;
-            if (std::wstring(buf, (size_t)it.cchTextMax).find(text) != std::wstring::npos)
+            // Read the cell's text into a buffer that is grown until the
+            // text fits.
+            //
+            // A fixed 512-wchar buffer silently truncated every longer cell:
+            // the search then reported "not found" for a string that was
+            // plainly visible in the list, because the text past the cut
+            // never reached the comparison.
+            //
+            // LVM_GETITEMTEXTW returns the number of characters copied, so
+            // a full buffer means the text may have been cut. The buffer is
+            // then doubled and the read repeated.
+            std::wstring buf;
+            size_t cap = (size_t)std::max(1, SubItemTextLength(i, col)) + 1;
+            for (int attempt = 0; attempt < 8; ++attempt) {
+                buf.assign(cap, L'\0');
+                LVITEMW it{};
+                it.iSubItem = col;
+                it.cchTextMax = (int)cap;
+                it.pszText = &buf[0];
+                // LVM_GETITEMTEXT returns the number of characters copied. Using
+                // the FULL cchTextMax instead would build a std::wstring that
+                // includes uninitialised stack bytes after the real text, which
+                // can both hide a match (a stray NUL ends the search area) and
+                // produce a false positive.
+                const LRESULT copied = ::SendMessageW(hwnd, LVM_GETITEMTEXTW, i, (LPARAM)&it);
+                if (copied < 0) { buf.clear(); break; }
+                if ((size_t)copied < cap - 1) {
+                    // The text fit, with room to spare: it is complete.
+                    buf.resize((size_t)copied);
+                    break;
+                }
+                // The buffer was filled to the brim — the text may have been
+                // truncated. Grow it and read again.
+                buf.resize((size_t)copied);
+                cap = cap * 2 + 16;
+            }
+            if (buf.empty()) continue;
+            if (buf.find(text) != std::wstring::npos)
                 return i;
         }
         return -1;
+    }
+    // The length of a cell's text, in characters — a HINT for the read
+    // buffer, not a limit.
+    //
+    // The model knows the length of every cell it created, so it is the
+    // cheapest source. The control's own answer is not available for
+    // subitems (there is no LVM_GETITEMTEXTLENGTH), and the fallback keeps
+    // the buffer reasonable for a cell the model has not seen.
+    int SubItemTextLength(int row, int col) const {
+        if (row >= 0 && row < (int)items.size() &&
+            col >= 0 && col < (int)items[row].cells.size())
+            return (int)items[row].cells[col].size();
+        return 256;
     }
     // Sort — pass a callback: cmp(lhs_index, rhs_index, client_data) returns <0/>0/=0
     // where the two indices are lParam values from the items themselves
@@ -3015,6 +3296,10 @@ struct TreeView_ : Widget {
     // re-walk after removal.
     std::vector<HTREEITEM>              nodeHandles;  // parallel to roots DFS walk
     std::unordered_map<HTREEITEM, size_t> handleIndex; // 1:1 with nodeHandles
+    // Set while the SDK itself changes the native selection (Select(),
+    // RemoveNode()), so the resulting TVN_SELCHANGED does not get
+    // reported as a user action. Same mechanism as ListView_.
+    bool suppressSelectNotify = false;
     const wchar_t* kind() const override { return L"TreeView"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
@@ -3099,7 +3384,26 @@ struct TreeView_ : Widget {
         }
     }
     // Programmatic selection
-    void Select(HTREEITEM h) { if (hwnd) ::SendMessageW(hwnd, TVM_SELECTITEM, TVGN_CARET, (LPARAM)h); }
+    //
+    // TVM_SELECTITEM makes the native control fire TVN_SELCHANGED, which
+    // the notification handler turns into an `onSelect` emission. That
+    // would report a programmatic change as a user action — a direct
+    // violation of the SDK's selection contract (see DESIGN.md §3.6:
+    // programmatic changes must NOT emit). The flag suppresses exactly
+    // that echo.
+    //
+    // The flag is SAVED and RESTORED rather than cleared, the same way
+    // ListView_ does it. Clearing it unconditionally breaks nesting: an
+    // `onSelect` handler that calls Select() (to normalise the selection,
+    // say) would leave the OUTER suppression off, and the echo from the
+    // outer call would then be reported as a user action.
+    void Select(HTREEITEM h) {
+        if (!hwnd) return;
+        const bool wasSuppressed = suppressSelectNotify;
+        suppressSelectNotify = true;
+        ::SendMessageW(hwnd, TVM_SELECTITEM, TVGN_CARET, (LPARAM)h);
+        suppressSelectNotify = wasSuppressed;
+    }
     HTREEITEM GetSelection() const { return hwnd ? (HTREEITEM)::SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_CARET, 0) : nullptr; }
     HTREEITEM GetRoot() const { return hwnd ? (HTREEITEM)::SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_ROOT, 0) : nullptr; }
     HTREEITEM GetChild(HTREEITEM h) const { return hwnd ? (HTREEITEM)::SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_CHILD, (LPARAM)h) : nullptr; }
@@ -3682,6 +3986,14 @@ struct DateTimePicker : Widget {
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
     // Programmatic setter.
+    //
+    // A zeroed SYSTEMTIME (wYear == 0) means "no date" and is pushed as
+    // GDT_NONE. That state only exists on a control built with
+    // DTS_SHOWNONE (`showNone`); without it the control has no "empty"
+    // representation and the GDT_NONE write is silently ignored, leaving
+    // the old date on screen. IsNull() will then report false and the
+    // model and the control still agree, so the failure is visible rather
+    // than a stale control.
     void  SetValue(const SYSTEMTIME& v) {
         value = v;
         if (hwnd) DateTime_SetSystemtime(hwnd, value.wYear ? GDT_VALID : GDT_NONE, &value);
@@ -3712,7 +4024,31 @@ struct DateTimePicker : Widget {
         if (maxD) { st[1] = *maxD; flags |= GDTR_MAX; }
         ::SendMessageW(hwnd, DTM_SETRANGE, flags, (LPARAM)(flags ? st : nullptr));
     }
-    void Clear() { if (hwnd) DateTime_SetSystemtime(hwnd, GDT_NONE, nullptr); }
+    void Clear() {
+        // The model has to be cleared too, not just the control.
+        //
+        // OnSync mirrors `value` into the control, so sending only GDT_NONE
+        // left the model holding the OLD date and the very next sync pass
+        // wrote it straight back — a cleared picker re-populated itself.
+        //
+        // DTS_SHOWNONE is what makes an empty state representable at all.
+        // Without it the control cannot hold GDT_NONE, so the request is
+        // unsatisfiable: rather than leaving the model claiming "empty"
+        // while the control shows a date (which would be permanent drift and
+        // a write on every sync pass), the model is kept in step with what
+        // the control actually holds.
+        value = SYSTEMTIME{};
+        if (!hwnd) return;
+        if (!showNone) {
+            // No empty state on this control — read the date back so the
+            // model keeps agreeing with the screen.
+            SYSTEMTIME cur{};
+            if (::SendMessageW(hwnd, DTM_GETSYSTEMTIME, 0, (LPARAM)&cur) == GDT_VALID)
+                value = cur;
+            return;
+        }
+        DateTime_SetSystemtime(hwnd, GDT_NONE, nullptr);
+    }
 };
 using DateTime = DateTimePicker;
 
@@ -3855,8 +4191,13 @@ struct ToolbarButton {
     // "add a button".
     //
     // Keeping the state in the model means the rebuild restores it.
-    bool enabled = true;                // false = TBSTATE_DISABLED
+    bool enabled = true;                // false = TBSTATE_ENABLED cleared
     bool hidden = false;                // true  = TBSTATE_HIDDEN
+    // Checked / pressed are also model state, for the same reason: a rebuild
+    // re-creates every native button, so a bit that lived only in the control
+    // was lost the next time a button was inserted or removed.
+    bool checked = false;               // true = TBSTATE_CHECKED
+    bool pressed = false;               // true = TBSTATE_PRESSED
 };
 struct Toolbar_ : Widget {
     struct Options {
@@ -3927,24 +4268,52 @@ struct Toolbar_ : Widget {
     // whenever the button list changes, and a rebuild restores the state
     // from the model. Without the model copy, "disable the Print button"
     // would be undone by the next "add a button".
+    //
+    // EVERY state message takes a button's COMMAND ID, not its index. The
+    // command ids are derived from the position (see CmdId) so that the
+    // WM_COMMAND handler can map an id back to the model, which means the
+    // two numbers are never equal — 3000 vs 0 for the first button.
+    static constexpr int CmdIdBase = 3000;
+    static constexpr int CmdId(int index) { return CmdIdBase + index; }
     void EnableButton(int index, bool on) {
         if (index < 0 || index >= (int)buttons.size()) return;
         buttons[index].enabled = on;
-        if (hwnd) ::SendMessageW(hwnd, TB_ENABLEBUTTON, (WPARAM)index, on ? TRUE : FALSE);
+        // TB_ENABLEBUTTON addresses a button by COMMAND ID (see CmdId), not
+        // by its position in the list. Passing the position made this a no-op
+        // for every button, because the ids live in the 3000 range.
+        if (hwnd) ::SendMessageW(hwnd, TB_ENABLEBUTTON, (WPARAM)CmdId(index), on ? TRUE : FALSE);
     }
     void HideButton(int index, bool on) {
         if (index < 0 || index >= (int)buttons.size()) return;
         buttons[index].hidden = on;
-        if (hwnd) ::SendMessageW(hwnd, TB_HIDEBUTTON, (WPARAM)index, on ? TRUE : FALSE);
+        if (hwnd) ::SendMessageW(hwnd, TB_HIDEBUTTON, (WPARAM)CmdId(index), on ? TRUE : FALSE);
     }
-    void CheckButton(int index, bool on) { if (hwnd) ::SendMessageW(hwnd, TB_CHECKBUTTON, (WPARAM)index, on ? TRUE : FALSE); }
-    void PressButton(int index, bool on) { if (hwnd) ::SendMessageW(hwnd, TB_PRESSBUTTON, (WPARAM)index, on ? TRUE : FALSE); }
+    void CheckButton(int index, bool on) {
+        if (index < 0 || index >= (int)buttons.size()) return;
+        // Record it in the model as well, or the next rebuild (a button
+        // inserted or removed) silently un-checks the button.
+        buttons[index].checked = on;
+        if (hwnd) ::SendMessageW(hwnd, TB_CHECKBUTTON, (WPARAM)CmdId(index), on ? TRUE : FALSE);
+    }
+    void PressButton(int index, bool on) {
+        if (index < 0 || index >= (int)buttons.size()) return;
+        buttons[index].pressed = on;
+        if (hwnd) ::SendMessageW(hwnd, TB_PRESSBUTTON, (WPARAM)CmdId(index), on ? TRUE : FALSE);
+    }
     // Row count / button size
     //
     // TB_SETBUTTONSIZE takes PHYSICAL pixels, so the size is converted
     // on the way in. TB_SETROWS takes a row COUNT, not a size, so it is
     // passed through unchanged.
-    void SetRows(int rows) { if (hwnd) ::SendMessageW(hwnd, TB_SETROWS, MAKEWPARAM(rows, TRUE), (LPARAM)&rows); }
+    // TB_SETROWS takes a row COUNT in wParam, but its lParam must be a
+    // pointer to a RECT (the toolbar's new bounding rectangle) or NULL.
+    // Passing the address of an `int` made the control read a 16-byte RECT
+    // out of a 4-byte local — a stack overread that also handed it a
+    // garbage rectangle. The toolbar's actual size comes from the layout
+    // pass and TB_AUTOSIZE (see OnSync), so NULL is the right answer here.
+    void SetRows(int rows) {
+        if (hwnd) ::SendMessageW(hwnd, TB_SETROWS, MAKEWPARAM(rows, TRUE), 0);
+    }
     int  GetRows() const { return hwnd ? (int)::SendMessageW(hwnd, TB_GETROWS, 0, 0) : 0; }
     void SetButtonSize(int w, int h) {
         if (hwnd) ::SendMessageW(hwnd, TB_SETBUTTONSIZE, 0, MAKELPARAM(detail::DipToPx(w), detail::DipToPx(h)));
@@ -4027,9 +4396,19 @@ struct Statusbar_ : Widget {
         parts[i].text = s;
         if (hwnd) ::SendMessageW(hwnd, SB_SETTEXT, (WPARAM)i, (LPARAM)s.c_str());
     }
+    // NOTE: SB_GETTEXT takes NO buffer size — the control copies the whole
+    // string. Sizing the destination from SB_GETTEXTLENGTH first (its LOWORD
+    // is the character count) keeps a long part from overrunning a fixed
+    // local array.
     std::wstring GetPartText(int i) const {
-        wchar_t buf[256]{}; if (hwnd) ::SendMessageW(hwnd, SB_GETTEXT, (WPARAM)i, (LPARAM)buf);
-        return buf;
+        if (!hwnd) return {};
+        LRESULT len = ::SendMessageW(hwnd, SB_GETTEXTLENGTH, (WPARAM)i, 0);
+        const size_t n = (size_t)(len & 0xFFFF);
+        std::wstring s(n + 1, L'\0');
+        LRESULT got = ::SendMessageW(hwnd, SB_GETTEXT, (WPARAM)i, (LPARAM)&s[0]);
+        if (got < 0) return {};
+        s.resize(std::min(n, (size_t)(got & 0xFFFF)));
+        return s;
     }
     int GetPartTextLength(int i) const { return hwnd ? (int)::SendMessageW(hwnd, SB_GETTEXTLENGTH, (WPARAM)i, 0) : 0; }
     void SetPartIcon(int i, StockIcon icon) {
@@ -4089,6 +4468,9 @@ struct Rebar_ : Widget {
     // Inserts the native bands that do not have one yet. Called from
     // OnSync, and from AddBand when the rebar is already on screen.
     void InsertPendingBands();
+    // Copies each band child's NATIVE rectangle back into its `bounds_`, so
+    // the sync pass cannot collapse it to (0,0,1x1). See the definition.
+    void SyncBandChildBounds();
     const wchar_t* kind() const override { return L"Rebar"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
@@ -4325,6 +4707,10 @@ using MenuBar = MenuBar_;
 
 // ───────────────────── Application & Window ─────────────────────
 
+// The runtime state of a shown top-level window. Defined below, but
+// referenced by Application::Win, so it is forward-declared here.
+struct WindowState;
+
 struct Application {
     int dpi = 96;
     HINSTANCE hInst = nullptr;
@@ -4395,9 +4781,20 @@ struct Application {
         HWND tooltip = nullptr;   // shared tooltip control for this window
         bool created = false;     // createAll may be re-entered via
                                   // child paint messages; guard with this flag.
+        // The Window object's shared runtime state.
+        //
+        // The WndProc has to be able to tell the Window object that the
+        // window is closing (so a nested modal loop can stop), but it has
+        // no way back to the Window object — the Application only knows
+        // its own Win entries. Sharing one state object between the two
+        // gives each side a handle without a back-pointer that could
+        // dangle.
+        //
+        // The state is owned by the Window (a shared_ptr) and merely
+        // referenced here, so it outlives the Application.
+        std::shared_ptr<WindowState> state;
     };
     std::vector<std::unique_ptr<Win>> windows;
-
     Application();
     explicit Application(const ApplicationOptions& opts);
     ~Application();
@@ -4410,6 +4807,30 @@ struct Application {
     void layoutRoot(Win& w);
     void createAll(Win& w);
     void syncAll(Win& w);
+    // `w`'s own DPI scale (physical px per DIP).
+    //
+    // `Win::dpi` is set when the window is created and refreshed on every
+    // WM_DPICHANGED, so it is the authoritative per-window value. Everything
+    // that lays out, syncs or dispatches a message for `w` installs this via
+    // detail::DpiScaleScope, which is what stops two windows on monitors of
+    // different DPI from laying out at each other's scale.
+    //
+    // This is a static member because the DPI scale guard is needed from
+    // free functions (AppWndProc) that have a Win but no Application*.
+    static double ScaleOf(const Win& w) {
+        const int dpi = w.dpi > 0 ? w.dpi : 96;
+        return (double)dpi / 96.0;
+    }
+    // Push `w`'s font onto every native control in `w`'s tree — and only
+    // that tree.
+    //
+    // `Application::hwnds` is Application-wide (it holds every widget HWND of
+    // every window), so iterating it to apply a PER-WINDOW font is wrong: a
+    // window whose DPI just changed would re-font the controls of unrelated
+    // windows, and those controls could be left holding an HFONT that the
+    // caller had already deleted. Everything that applies `Win::windowFont`
+    // must go through here so the tree scope is stated once.
+    void applyFontToWindow(Win& w);
     // Runtime widget creation.
     //
     // A widget added to a container AFTER that container was shown never
@@ -4447,6 +4868,33 @@ struct Application {
     // be worse than doing nothing.
     ScrollView* soleScrollView();
     HFONT   font() { return defaultFont; }
+    // True once ~Application has started tearing the windows down.
+    //
+    // While this is set, WM_DESTROY does NOT post WM_QUIT. The quit
+    // message belongs to the THREAD's message queue, not to this
+    // Application, so a WM_QUIT posted during teardown would outlive the
+    // Application and immediately end the message loop of the NEXT one
+    // built on this thread.
+    bool shuttingDown = false;
+};
+
+// The mutable runtime state of ONE shown top-level window.
+//
+// It is shared between the Window object (which the caller owns) and the
+// WndProc (which reaches it through the Application's window list). Both
+// need to read and write it, and neither can own it: the Window may
+// outlive the Application, and the WndProc has no way back to the Window.
+//
+// See Window::state for the full rationale.
+struct WindowState {
+    // The native window. Nulled when the window is destroyed, so a stale
+    // handle can never be used on a recycled HWND value.
+    HWND hwnd = nullptr;
+    // True once the window has been asked to close. A nested modal loop
+    // watches it.
+    bool closing = false;
+    // The value close() supplied; showModal() returns this.
+    int  closeResult = 0;
 };
 
 struct Window {
@@ -4495,6 +4943,27 @@ struct Window {
         // No HWND yet — title is set into the field for the next show() call.
     }
     int  show(Application& app);
+    int  show(Application& app, HWND owner);
+    // Runs a nested message loop until this window closes, and returns
+    // whatever close() was given. See WindowState for the lifetime rules
+    // that make the closing flag safe to read from here.
+    int  showModal(Application& app, HWND owner = nullptr);
+    // Asks the window to close. Safe to call after the window is gone:
+    // it then only records the result.
+    void close(int result = 0);
+    // The native window handle, or nullptr when there is no live window.
+    HWND hwnd() const;
+    // The value passed to the last close() call.
+    int  closeResult() const;
+
+  private:
+    // Shared body of show()/showModal(). `owner` may be nullptr; `modal`
+    // selects the dialog style.
+    int  showImpl(Application& app, HWND owner, bool modal);
+
+    // The mutable runtime state of the shown window, shared with the
+    // WndProc. See WindowState for why it is behind a shared_ptr.
+    std::shared_ptr<WindowState> state_ = std::make_shared<WindowState>();
 };
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -4618,10 +5087,43 @@ namespace detail {
 // Resolve a function pointer by name. Goes via a void* intermediate so
 // the (legal-but-noisy under -Wcast-function-type) reinterpret cast
 // happens inside this one helper rather than at every caller site.
+//
+// GetModuleHandleW only finds a module that is ALREADY loaded. A DLL that
+// no symbol of is referenced is NOT loaded just because it appears on the
+// link line — the linker's --as-needed drops such an import dependency.
+// That is exactly the case for the two DLLs the SDK reaches for:
+//
+//   * uxtheme.dll — SetWindowTheme. Nothing references a uxtheme symbol,
+//     so it was never loaded, so GetModuleHandleW returned NULL and
+//     SetWindowTheme was NEVER called. The SDK's "modern visual style"
+//     code was dead: every control kept whatever theme comctl32 picked
+//     by default, and ApplicationOptions::visualStyles had no effect
+//     whatsoever.
+//
+//   * shcore.dll — GetDpiForMonitor. Same story: the pointer was NULL,
+//     so the DPI fell back to GetDeviceCaps(LOGPIXELSX), which reports
+//     the SYSTEM dpi, not the MONITOR's. On a machine whose display is
+//     not at 96 dpi that is precisely the mismatch that makes every
+//     text label clipped — the failure the surrounding comments warn
+//     about at length.
+//
+// So the module is loaded on demand. LOAD_LIBRARY_SEARCH_SYSTEM32 keeps
+// the lookup out of the application directory, so a rogue uxtheme.dll
+// sitting next to the executable cannot be picked up. The reference is
+// deliberately kept: the returned function pointer may outlive this
+// call, and unloading the DLL underneath it would be a crash.
 template<class Fn>
 inline Fn GetProcFn(const wchar_t* moduleName, const char* procName) {
     HMODULE h = GetModuleHandleW(moduleName);
-    if (!h) return nullptr;
+    if (!h) {
+        h = ::LoadLibraryExW(moduleName, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!h) {
+            // LOAD_LIBRARY_SEARCH_SYSTEM32 needs Win7+ with KB2533623.
+            // On anything older, fall back to the default search order.
+            h = ::LoadLibraryW(moduleName);
+        }
+        if (!h) return nullptr;
+    }
     return reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(h, procName)));
 }
 
@@ -4677,36 +5179,6 @@ inline HICON StockIconHandle(StockIcon s) {
     static const int sizes[] = { 16, 24, 32, 48, 64, 128, 256 };
     for (int sz : sizes) { if (sz >= cx) { cx = sz; break; } }
     return (HICON)LoadImageW(nullptr, id, IMAGE_ICON, cx, cx, LR_SHARED);
-}
-
-inline int StdToolbarIconId(StockIcon s) {
-    // Map the SDK's high-level StockIcon values onto the system standard
-    // toolbar bitmaps (STD_*).  These bitmaps are part of comctl32 and
-    // available to every app.
-    //
-    // NOTE: this mapping is retained only for callers that attach their own
-    // image list and want the classic STD_* indices. The Toolbar control
-    // itself no longer uses it — see ToolbarImageList() below. On modern
-    // Windows the comctl32 standard bitmaps are no longer loadable as
-    // RT_BITMAP resources, and a TBBUTTON::iBitmap is only meaningful as an
-    // index into an ATTACHED image list, so these raw indices never
-    // rendered anything on their own.
-    switch (s) {
-    case StockIcon::Info:     return STD_FILEOPEN;
-    case StockIcon::Warning:  return STD_FILESAVE;
-    case StockIcon::App:      return STD_FIND;
-    case StockIcon::Search:   return STD_FIND;
-    case StockIcon::Print:    return STD_PRINT;
-    case StockIcon::Question: return STD_HELP;
-    case StockIcon::Undo:     return STD_UNDO;
-    case StockIcon::Redo:     return STD_REDOW;
-    case StockIcon::Cut:      return STD_CUT;
-    case StockIcon::Copy:     return STD_COPY;
-    case StockIcon::Paste:    return STD_PASTE;
-    case StockIcon::Delete:   return STD_DELETE;
-    case StockIcon::Error:    return STD_PRINT;  // no STD_ERROR; use PRINT as fallback
-    default: return -1;
-    }
 }
 
 // ───────────────────── Shell stock icons for toolbars ─────────────────────
@@ -4925,6 +5397,45 @@ template<class F> void WalkDeep(Widget* w, F&& f) {
     }
 }
 
+// Deep walk for the SYNC pass: like WalkDeep, but does NOT descend into a
+// ScrollView's body.
+//
+// Every other container lets the generic walk position its body widgets, so
+// syncing the body from the container's own OnSync as well would sync each
+// body widget TWICE per pass. For a ScrollView that is not just wasteful:
+// its OnSync runs the whole body's OnSync inside one
+// BeginDeferWindowPos/EndDeferWindowPos batch precisely so the children move
+// atomically, and a second independent pass afterwards would undo that
+// guarantee and repaint the subtree again.
+//
+// So the ScrollView owns its body (below), and this walk stops at it. The
+// walk still DESCENDS into a ScrollView to reach the container itself and any
+// plain `children`, which is what keeps nested containers working.
+//
+// The OnAfterSync pass deliberately uses the plain WalkDeep: visibility must
+// reach every widget exactly once, including the ScrollView's body.
+template<class F> void WalkDeepSync(Widget* w, F&& f) {
+    if (!w) return;
+    f(*w);
+    for (auto& c : w->children) WalkDeepSync(c.get(), std::forward<F>(f));
+    if (wcscmp(w->kind(), L"TabControl") == 0) {
+        auto* tc = static_cast<TabControl_*>(w);
+        for (auto& tp : tc->tabs) if (tp.body) WalkDeepSync(tp.body.get(), std::forward<F>(f));
+    } else if (wcscmp(w->kind(), L"GroupBox") == 0) {
+        auto* gb = static_cast<GroupBox_*>(w);
+        if (gb->body) WalkDeepSync(gb->body.get(), std::forward<F>(f));
+    } else if (wcscmp(w->kind(), L"ScrollView") == 0) {
+        // Deliberately NOT descending into body — see above. The ScrollView's
+        // own OnSync syncs it.
+    } else if (wcscmp(w->kind(), L"Rebar") == 0) {
+        auto* rb = static_cast<Rebar_*>(w);
+        for (auto& band : rb->bands) if (band.child) WalkDeepSync(band.child.get(), std::forward<F>(f));
+    } else if (wcscmp(w->kind(), L"Pager") == 0) {
+        auto* pg = static_cast<Pager_*>(w);
+        if (pg->content) WalkDeepSync(pg->content.get(), std::forward<F>(f));
+    }
+}
+
 // ── Container chrome metrics (user-DIPs) ──
 // Centralised so the measure pass and the arrange pass in layoutRoot agree.
 
@@ -5042,16 +5553,50 @@ inline void Widget::SyncPosAndEnable() {
     if (!hwnd) return;
     SetWindowPosDip(hwnd, bounds_);
     EnableWindow(hwnd, enabled);
-    // Apply the `visible` flag to the native window.
-    //
-    // The cache is what makes this cheap: ShowWindow is only issued when
-    // the state actually CHANGED. Re-issuing SW_SHOW on every sync would
-    // fight the TabControl's own show/hide pass and make hidden tab
-    // bodies flicker on each layout.
-    if (visibleApplied_ != visible) {
-        ShowWindow(hwnd, visible ? SW_SHOW : SW_HIDE);
-        visibleApplied_ = visible;
-    }
+    SyncOwnVisibility();
+    SyncAcceptFiles();
+}
+
+// The single authority for "push this widget's OWN `visible` flag onto its
+// native window".
+//
+// Every OnSync must go through this — either by calling SyncPosAndEnable()
+// (which calls it for you) or by calling it directly when the widget
+// positions itself for some reason (a composite with a host window, a
+// control whose box is not `bounds_`).
+//
+// Witness: ComboBox_ and IpAddress_ hand-rolled their SetWindowPos +
+// EnableWindow pair and therefore never applied `visible` at all. The
+// layout engine would give the hidden widget no space, while its native
+// window stayed on screen and kept painting over its neighbours.
+//
+// The `visibleApplied_` cache is what makes this cheap: ShowWindow is only
+// issued when the state actually CHANGED. Re-issuing SW_SHOW on every sync
+// would fight the TabControl's own show/hide pass and make hidden tab
+// bodies flicker on each layout.
+inline void Widget::SyncOwnVisibility() {
+    if (!hwnd) return;
+    if (visibleApplied_ == visible) return;
+    ShowWindow(hwnd, visible ? SW_SHOW : SW_HIDE);
+    visibleApplied_ = visible;
+}
+
+// Push the drop-target state onto the native window.
+//
+// DragAcceptFiles is a two-sided switch: DragAcceptFiles(hwnd, FALSE)
+// unregisters the window as a drop target. The SDK used to call it with
+// TRUE only, at creation time, so a widget whose `acceptFiles` flag was
+// switched off after the fact stayed registered with the shell — the
+// cursor still showed the "drop here" arrow over it and Explorer still
+// delivered WM_DROPFILES to it, which the SDK then discarded.
+//
+// The cache keeps the call off the hot path: DragAcceptFiles is only
+// issued when the state actually CHANGED.
+inline void Widget::SyncAcceptFiles() {
+    if (!hwnd) return;
+    if (acceptFilesApplied_ == acceptFiles) return;
+    ::DragAcceptFiles(hwnd, acceptFiles ? TRUE : FALSE);
+    acceptFilesApplied_ = acceptFiles;
 }
 inline void Widget::SyncInvalidate() {
     if (!hwnd) return;
@@ -5099,7 +5644,12 @@ inline void Widget::requestRelayout() {
 // windows and destroys them in its own destructor, which is the only
 // place that knows the correct order (tooltip first, then the window).
 inline Widget::~Widget() {
-    if (owner_ && hwnd) owner_->unregisterHWND(hwnd);
+    // Unregister the handle we registered under, which is not always `hwnd`:
+    // a widget with no native window of its own (ScrollView) registers a
+    // child window instead, and `hwnd` stays null. Testing `hwnd` alone left
+    // those entries in the Application's maps forever; the next
+    // ~Application sweep then wrote through the freed Widget*.
+    if (owner_ && registeredHwnd_) owner_->unregisterHWND(registeredHwnd_);
     // The children are destroyed by the container's own destructor, but a
     // widget that owns its body through a unique_ptr (GroupBox, ScrollView,
     // Pager, Rebar) has to let the body unregister itself first — and the
@@ -5117,6 +5667,21 @@ inline Widget::~Widget() {
 // (e.g. a worker that opens a popup) each get their own routing without
 // touching the other's state.
 namespace detail { inline thread_local Application* g_currentApp = nullptr; }
+
+// The Win that is CURRENTLY being created.
+//
+// CreateWindowExW fires WM_CREATE synchronously, and at that moment the
+// new window's Win entry is in app.windows but its `hwnd` field is still
+// null. The WndProc used to find it by taking the FIRST entry with a
+// null hwnd — which is wrong as soon as a window is created twice: a
+// previously closed window has had its hwnd cleared (see WM_DESTROY), so
+// it would be picked instead of the one being created, and the new
+// window would be attached to the dead one's widget tree.
+//
+// This pointer makes the lookup exact. It is set around the
+// CreateWindowExW call and cleared immediately after, so it is only
+// non-null while a window is being born.
+namespace detail { inline thread_local Application::Win* g_creatingWin = nullptr; }
 
 // The density metrics of the running Application.
 //
@@ -5617,6 +6182,125 @@ namespace detail {
             /*subclassId*/ 0x9F0B7A11, /*refData*/ 0);
     }
 
+    // Forward a per-widget message to the top-level window.
+    //
+    // Two messages are delivered to the CHILD control and are swallowed
+    // by its stock window procedure, so the SDK's dispatcher (which lives
+    // on the top-level window) never saw them:
+    //
+    //   * WM_DROPFILES   — delivered to the window that called
+    //     DragAcceptFiles. The stock EDIT / BUTTON / LISTBOX classes have
+    //     no handler at all, so `acceptFiles` + `onDropFiles` were wired
+    //     up, the control was registered as a drop target, and the drop
+    //     did nothing whatsoever.
+    //
+    //   * WM_CONTEXTMENU — the stock classes behave DIFFERENTLY here:
+    //     LISTBOX and STATIC forward it to their parent on their own, but
+    //     EDIT (and RichEdit) handle it themselves and show the built-in
+    //     spelling / cut-and-paste menu. So `onContextMenu` worked on
+    //     some widgets and was silently dead on the text fields — the
+    //     worst kind of failure, because the sample that demonstrated it
+    //     used a ListBox, which happened to be the one that works.
+    //
+    // The subclass forwards the message to the top-level window, where
+    // AppWndProc emits the signal. The child's HWND travels in lParam
+    // (neither message otherwise uses lParam — the drop point comes from
+    // DragQueryPoint and the context-menu point from wParam), so the
+    // dispatcher knows WHICH widget the event landed on.
+    //
+    // The forward is a SendMessage, not a PostMessage: the DROPFILES
+    // handle must be finished exactly once, and a posted message can be
+    // dropped by the window being destroyed first — leaking the handle
+    // and silently losing the drop.
+    // A private message the forwarding subclass uses to hand a
+    // swallowed per-widget event to the top-level window.
+    //
+    // A dedicated message id (rather than reusing WM_DROPFILES /
+    // WM_CONTEXTMENU) keeps the encoding unambiguous: the dispatcher
+    // then always knows that lParam is the child HWND and wParam holds
+    // the event's own payload, with no guessing about which convention
+    // produced the message.
+    inline constexpr UINT kWidgetEventMsg = WM_APP + 0x51;
+
+    // The original message id of the event currently being forwarded.
+    //
+    // It travels out of band because the message itself has only two
+    // parameters, and both are already spoken for: wParam carries the
+    // event's payload and lParam the receiving child's HWND (a full
+    // 64-bit value on Win64 — packing the message id into the same word
+    // would truncate it).
+    //
+    // The forward is a SendMessage, so it is dispatched synchronously
+    // and the value cannot be overwritten by another event in between.
+    inline thread_local UINT g_forwardedMsg = 0;
+
+    inline LRESULT CALLBACK WidgetEventForwarderSubclassProc(
+        HWND h, UINT m, WPARAM w, LPARAM l,
+        UINT_PTR /*subclassId*/, DWORD_PTR /*refData*/)
+    {
+        if (m == WM_DROPFILES || m == WM_CONTEXTMENU) {
+            // Only forward when the widget actually wants the event.
+            //
+            // The check happens HERE, at message time, not at
+            // installation time: a handler can be connected after the
+            // window was created, and it can also be disconnected
+            // again. Deciding at message time is the only way to be
+            // right in both directions.
+            //
+            // The widget is resolved from GWLP_USERDATA, which
+            // Application::registerHWND writes for every widget window.
+            Widget* self = reinterpret_cast<Widget*>(
+                ::GetWindowLongPtrW(h, GWLP_USERDATA));
+            if (self) {
+                const bool wantsDrop = self->acceptFiles && !self->onDropFiles.empty();
+                const bool wantsMenu = !self->onContextMenu.empty();
+                if ((m == WM_DROPFILES && wantsDrop) ||
+                    (m == WM_CONTEXTMENU && wantsMenu))
+                {
+                    // GetAncestor(GA_ROOT) climbs past every intermediate
+                    // container (GroupBox body, ScrollView viewport, ...)
+                    // in one step.
+                    HWND top = ::GetAncestor(h, GA_ROOT);
+                    if (top && top != h) {
+                        // The payload is packed into wParam:
+                        //   WM_DROPFILES   — the DROPFILES handle.
+                        //   WM_CONTEXTMENU — the screen point, two signed
+                        //     16-bit values (LOWORD = x, HIWORD = y).
+                        //
+                        // WM_CONTEXTMENU's own lParam carries the point,
+                        // so it has to be preserved before lParam is
+                        // reused for the child HWND. wParam's own meaning
+                        // — the source HWND — is recovered from the child
+                        // HWND instead.
+                        WPARAM fw = w;
+                        if (m == WM_CONTEXTMENU) {
+                            const int x = (short)LOWORD(l);
+                            const int y = (short)HIWORD(l);
+                            fw = (WPARAM)(MAKELONG((WORD)x, (WORD)y));
+                        }
+                        g_forwardedMsg = m;
+                        const LRESULT r =
+                            ::SendMessageW(top, kWidgetEventMsg, fw, (LPARAM)h);
+                        g_forwardedMsg = 0;
+                        return r;
+                    }
+                }
+            }
+        }
+        return DefSubclassProc(h, m, w, l);
+    }
+
+    // Install the forwarding subclass on a widget that accepts files or
+    // wants context-menu notifications.
+    //
+    // Idempotent for the same reason InstallNotifyForwarder is: a given
+    // (window, subclassId) pair replaces its previous entry.
+    inline void InstallWidgetEventForwarder(HWND h) {
+        if (!h) return;
+        SetWindowSubclass(h, WidgetEventForwarderSubclassProc,
+            /*subclassId*/ 0x9F0B7A12, /*refData*/ 0);
+    }
+
     // Create a subtree rooted at `body` under `parent`, registering each
     // created HWND with the Application so WndProc dispatch can find it.
     //
@@ -5739,6 +6423,59 @@ inline Application::~Application() {
     // Destroy the windows before tearing down GDI+ and freeing the
     // RichEdit module, so any queued WM_DRAWITEM still finishes against
     // a live HFONT.
+    //
+    // `shuttingDown` suppresses the WM_QUIT that WM_DESTROY would
+    // otherwise post. That WM_QUIT belongs to the THREAD's message
+    // queue, not to this Application, so it would outlive us and poison
+    // whatever runs next on this thread: the next Application's message
+    // loop would return immediately, and a nested modal loop would exit
+    // before it ever became visible. That is exactly what happens in a
+    // test harness that builds several Applications in a row, and in a
+    // plugin host that reloads the UI.
+    shuttingDown = true;
+
+    // Detach every widget from this Application BEFORE destroying any native
+    // window. The order matters, and getting it wrong is a heap corruption,
+    // not a crash you can shrug off.
+    //
+    // A widget's destructor calls back into its Application to unregister its
+    // HWND. The widget tree is owned by the `Window` object, which the CALLER
+    // owns — and the caller is allowed to outlive us (the SDK only requires
+    // Application be declared before Window, not the other way around, and the
+    // reverse order is legal C++ that is easy to write by accident). Without
+    // this detach, the tree's destruction after ours would call
+    // unregisterHWND on a FREED Application: a use-after-free in the hash map.
+    //
+    // WHY BEFORE, NOT AFTER DestroyWindow:
+    //
+    // `hwnds` is NOT guaranteed to be a subset of "widgets still alive". It is
+    // keyed by widget, and a widget that was never given a native window of
+    // its own is still a valid entry (containers register themselves too). If
+    // we destroy the native windows first, DestroyWindow runs WM_DESTROY on
+    // the controls it owns and some widgets unregister themselves, but the
+    // rest of `hwnds` — the widgets whose windows were children of a window
+    // already torn down, or that never had one — stays. Then the caller's
+    // `wins.clear()` frees that whole tree, and a later sweep of `hwnds` here
+    // would write through pointers that are already freed.
+    //
+    // Measured: doing this sweep AFTER the DestroyWindow loop corrupts the
+    // heap ("Free Heap block ... modified after it was freed", caught by the
+    // NT heap checker) as soon as a few windows are involved. Doing it first
+    // touches only live widgets.
+    //
+    // Clearing owner_ also makes each widget forget its HWND, which is right:
+    // the native windows below are about to go away, and unregisterHWND would
+    // find an already-cleared map anyway.
+    for (auto& kv : hwnds) {
+        if (kv.first) {
+            kv.first->owner_ = nullptr;
+            kv.first->registeredHwnd_ = nullptr;
+            kv.first->topHwnd_ = nullptr;
+        }
+    }
+    hwnds.clear();
+    widgetOf.clear();
+
     for (auto& w : windows) {
         if (w->tooltip) { DestroyWindow(w->tooltip); w->tooltip = nullptr; }
         if (w->hwnd && IsWindow(w->hwnd)) DestroyWindow(w->hwnd);
@@ -5770,9 +6507,22 @@ inline void Application::registerHWND(Widget* w, HWND h) {
     // pointer and the next message for that window is dispatched to freed
     // memory.
     if (w) w->owner_ = this;
+    // Remember the handle used for this registration. For almost every widget
+    // that is its own `hwnd`, but a widget with no window of its own (see
+    // ScrollView) registers a child instead, and ~Widget must unregister that
+    // exact handle or the entry is never removed.
+    if (w) w->registeredHwnd_ = h;
+    // Record which top-level window this widget belongs to, so
+    // Application::relayout can find it without walking every tree.
+    // GetAncestor answers it directly from the HWND we were just handed,
+    // which is correct even for a widget registered during CreateWindowExW
+    // (WM_CREATE) — the parent chain already exists at that point.
+    if (w) {
+        HWND top = ::GetAncestor(h, GA_ROOT);
+        w->topHwnd_ = top ? top : h;
+    }
     SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(w));
-}
-inline void Application::unregisterHWND(HWND h) {
+}inline void Application::unregisterHWND(HWND h) {
     auto it = widgetOf.find(h);
     if (it != widgetOf.end()) {
         Widget* w = it->second;
@@ -5781,6 +6531,11 @@ inline void Application::unregisterHWND(HWND h) {
         // The widget is no longer routable, so it must not try to
         // unregister itself again when it is destroyed.
         if (w) w->owner_ = nullptr;
+        if (w) w->registeredHwnd_ = nullptr;
+        // The HWND may be recycled by Windows for an unrelated window, so
+        // the recorded top-level handle must not outlive this registration:
+        // relayout would otherwise match some other Application::Win.
+        if (w) w->topHwnd_ = nullptr;
         // Clear GWLP_USERDATA so a late WM_DRAWITEM or
         // WM_COMMAND that arrives during/after widget destruction
         // (e.g. queued messages on the message pump) won't find a
@@ -5806,9 +6561,12 @@ inline ScrollView* Application::scrollViewAtPoint(int screenX, int screenY,
     ScrollView* best = nullptr;
     int bestDepth = -1;
 
-    for (auto& win : windows) {
-        if (!win->root) continue;
-        detail::WalkDeep(win->root, [&](Widget& w) {
+    // Scan ONE window's tree. Everything below is the original per-window
+    // body, unchanged; it is a lambda only so the winner can be decided
+    // across windows after each scan.
+    auto scanWin = [&](Win& win) {
+        if (!win.root) return;
+        detail::WalkDeep(win.root, [&](Widget& w) {
             if (!w.visible) return;
             if (!w.kind() || wcscmp(w.kind(), L"ScrollView") != 0) return;
             auto& sv = static_cast<ScrollView&>(w);
@@ -5861,6 +6619,63 @@ inline ScrollView* Application::scrollViewAtPoint(int screenX, int screenY,
                 ++d;
             if (d >= bestDepth) { bestDepth = d; best = &sv; }
         });
+    };
+
+    // Narrow to the window(s) that can actually contain the answer.
+    //
+    // The scan above is O(widgets) per window, so walking every window for an
+    // answer that can only live in one of them was wasted work on every wheel
+    // notch.
+    //
+    // The filter is deliberately a SUPERSET test, never an exact one:
+    //
+    //   * focus: a widget's ancestor chain ends at the top-level window that
+    //     owns it, so GetAncestor(GA_ROOT) names exactly one window. Exact.
+    //   * point: a ScrollView's viewport is always INSIDE its window, so any
+    //     viewport containing the point must be inside a window whose rect
+    //     contains the point. Testing that is cheap (GetWindowRect is ~6 ns)
+    //     and cannot discard a valid answer — including when two top-level
+    //     windows overlap, where both are scanned and "deepest wins" still
+    //     decides, exactly as the old full scan did.
+    //
+    // WindowFromPoint was tried first and rejected: it costs ~6.4 us (it is a
+    // real hit-test walking the z-order), which is MORE than the whole-tree
+    // walk it was meant to avoid on small windows. It made the common case
+    // slower. GetWindowRect on every window is ~24 ns total.
+    std::vector<Win*> candidates;
+    if (focus) {
+        HWND top = ::GetAncestor(focus, GA_ROOT);
+        if (top) {
+            for (auto& win : windows) {
+                if (win->hwnd == top) { candidates.push_back(win.get()); break; }
+            }
+        }
+    } else {
+        POINT pt{ screenX, screenY };
+        for (auto& win : windows) {
+            if (!win->hwnd) continue;
+            RECT wr{};
+            if (!::GetWindowRect(win->hwnd, &wr)) continue;
+            if (pt.x >= wr.left && pt.x < wr.right &&
+                pt.y >= wr.top  && pt.y < wr.bottom) {
+                candidates.push_back(win.get());
+            }
+        }
+    }
+
+    if (!candidates.empty()) {
+        for (Win* win : candidates) scanWin(*win);
+        // Found it among the windows that can contain it.
+        if (best) return best;
+    }
+
+    // Fallback: the filtering found no window (a point outside all of them, or
+    // a focus hwnd that is not ours). Preserve the original full scan so the
+    // result is identical to the pre-narrowing code in every case.
+    for (auto& win : windows) {
+        bool already = false;
+        for (Win* c : candidates) if (c == win.get()) { already = true; break; }
+        if (!already) scanWin(*win);
     }
     return best;
 }
@@ -6074,7 +6889,31 @@ inline void Application::createAll(Win& w) {
             detail::RecordHost(&cw, w.hwnd, w.hwnd);
             if (!cw.hwnd) return;
             registerHWND(&cw, cw.hwnd);
-            if (cw.acceptFiles) ::DragAcceptFiles(cw.hwnd, TRUE);
+            // The drop-target state is applied by the widget's own
+            // SyncAcceptFiles() during the first sync pass, which also
+            // handles the FALSE direction. Calling DragAcceptFiles here
+            // with TRUE only would have made the flag un-undoable at
+            // runtime.
+            cw.SyncAcceptFiles();
+            // The forwarding subclass is installed on EVERY widget, not
+            // only on the ones that currently have a handler: a handler
+            // can be connected after the window was created (and the
+            // subclass decides at message time whether to forward), and
+            // installing conditionally would silently miss that case.
+            //
+            // Without it, two messages never reached the dispatcher:
+            //
+            //   * WM_DROPFILES — delivered to the child control, and the
+            //     stock EDIT / BUTTON / LISTBOX classes have no handler
+            //     for it at all, so the drop died on the child.
+            //
+            //   * WM_CONTEXTMENU — the stock controls are INCONSISTENT:
+            //     LISTBOX and STATIC forward it to their parent on their
+            //     own, but EDIT and RichEdit handle it themselves and
+            //     show the built-in spelling / clipboard menu. So the
+            //     signal worked on some widgets and was silently dead on
+            //     the text fields.
+            detail::InstallWidgetEventForwarder(cw.hwnd);
             if (!cw.tooltip.empty()) {
                 TOOLINFOW ti{}; ti.cbSize = sizeof(ti); ti.hwnd = w.hwnd;
                 ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
@@ -6092,11 +6931,22 @@ inline void Application::createAll(Win& w) {
     // hwnds map. Prefer the per-window font (sized to the monitor's DPI)
     // over the app-level defaultFont (which was sized for the process DPI
     // when the Application was constructed — wrong on a 4K monitor).
+    applyFontToWindow(w);
+}
+
+// Push `w`'s font onto the native controls of `w`'s tree, and nothing else.
+//
+// Scope is the whole point here. `Application::hwnds` is Application-wide, so
+// walking it applied the per-window font to controls that belong to OTHER
+// windows — see the WM_DPICHANGED call site for the dangling-HFONT symptom.
+inline void Application::applyFontToWindow(Win& w) {
     HFONT fontToUse = w.windowFont ? w.windowFont : defaultFont;
-    for (auto& kv : hwnds) {
-        if (kv.first == nullptr) continue;
-        if (kv.second && fontToUse) ::SendMessageW(kv.second, WM_SETFONT, (WPARAM)fontToUse, TRUE);
-    }
+    if (!fontToUse) return;
+    auto apply = [&](Widget& cw) {
+        if (cw.hwnd) ::SendMessageW(cw.hwnd, WM_SETFONT, (WPARAM)fontToUse, TRUE);
+    };
+    if (w.root) detail::WalkDeep(w.root, apply);
+    for (auto& c : w.children) detail::WalkDeep(c.get(), apply);
 }
 
 // Create the native window for a widget that was added to an
@@ -6123,15 +6973,12 @@ inline void Application::createRuntimeWidget(Widget* w, HWND host) {
 
     // The per-widget setup that createAll does after the window exists:
     // drag-and-drop acceptance, the tooltip registration and the font.
-    // All three need the owning window's tooltip control, so that window
-    // has to be found first.
     //
     // The setup applies to the whole subtree, not just to `w` itself: a
     // widget added at runtime may carry children (or be a container with a
     // body), and those descendants need the same treatment they would have
     // received had they been present when the window was first shown.
     for (auto& win : windows) {
-        if (!win->tooltip) continue;
         // Only touch widgets that live under THIS window.
         bool inThisWindow = false;
         detail::WalkDeep(win->root, [&](Widget& cw) {
@@ -6145,8 +6992,15 @@ inline void Application::createRuntimeWidget(Widget* w, HWND host) {
         // reached too — same reason createAll uses WalkDeep here.
         detail::WalkDeep(w, [&](Widget& cw) {
             if (!cw.hwnd) return;
-            if (cw.acceptFiles) ::DragAcceptFiles(cw.hwnd, TRUE);
-            if (!cw.tooltip.empty()) {
+            // Same drop-target handling as createAll — the widget's own
+            // sync applies the current `acceptFiles` state.
+            cw.SyncAcceptFiles();
+            // Same forwarding subclass as createAll installs — a
+            // runtime-added widget has to receive drops and context-menu
+            // clicks exactly like one that was present when the window was
+            // first shown.
+            detail::InstallWidgetEventForwarder(cw.hwnd);
+            if (!cw.tooltip.empty() && win->tooltip) {
                 TOOLINFOW ti{}; ti.cbSize = sizeof(ti); ti.hwnd = win->hwnd;
                 ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
                 ti.uId = (UINT_PTR)cw.hwnd;
@@ -6168,32 +7022,71 @@ inline void Application::createRuntimeWidget(Widget* w, HWND host) {
 // (0,0) with the size it was constructed with.
 inline void Application::relayout(Widget* w) {
     if (!w) return;
-    for (auto& win : windows) {
-        bool found = false;
-        if (win->root == w) {
-            found = true;
-        } else if (win->root) {
-            detail::WalkDeep(win->root, [&](Widget& cw) {
-                if (&cw == w) found = true;
-            });
+    // Find the owning window in O(windows) by comparing the top-level HWND
+    // recorded at registration time.
+    //
+    // This used to walk EVERY window's tree with WalkDeep looking for a
+    // matching address: O(windows x widgets) per call. relayout runs on
+    // every content change (setText, a checkbox toggle, an items edit), so
+    // the cost was paid constantly for a result that never changed.
+    //
+    // Two fallbacks keep this safe if topHwnd_ is somehow unset (a widget
+    // registered outside an Application, or one whose HWND was created
+    // before this field existed): fall back to the linear tree search, which
+    // is exactly the old behaviour. Correctness is never traded for speed.
+    Win* target = nullptr;
+
+    if (w->topHwnd_) {
+        for (auto& win : windows) {
+            if (win->hwnd == w->topHwnd_) { target = win.get(); break; }
         }
-        if (!found) continue;
-        layoutRoot(*win);
-        syncAll(*win);
-        return;
     }
+    if (!target) {
+        // Fallback: the slow but unconditional search, exactly as before.
+        for (auto& win : windows) {
+            bool found = false;
+            if (win->root == w) {
+                found = true;
+            } else if (win->root) {
+                detail::WalkDeep(win->root, [&](Widget& cw) {
+                    if (&cw == w) { found = true; }
+                });
+            }
+            if (!found) continue;
+            target = win.get();
+            // Fill in the field so the next call takes the fast path.
+            if (!w->topHwnd_ && win->hwnd) w->topHwnd_ = win->hwnd;
+            break;
+        }
+    }
+
+    if (!target) return;
+    layoutRoot(*target);
+    syncAll(*target);
 }
 
 
 inline void Application::syncAll(Win& w) {
-    // Two passes per tree: OnSync (SetWindowPos + state messages) then
-    // OnAfterSync (tab-body visibility, anything that must win over any
-    // descendant SetWindowPos). OnAfterSync running last is what stops a
-    // GroupBox::OnSync from re-showing widgets that belong to an unselected
-    // tab — the visibility flip is the very last operation.
+    // Every DIP -> pixel conversion performed by a widget's OnSync must use
+    // THIS window's scale, not whichever window last changed DPI.
+    detail::DpiScaleScope dpiScope(Application::ScaleOf(w));
+    // Two passes per tree:
+    //
+    //   1. OnSync — SetWindowPos + state messages. Uses WalkDeepSync, which
+    //      stops at a ScrollView: that container syncs its own body inside a
+    //      single deferred-position batch (so its children move atomically),
+    //      and a second independent pass would both duplicate the work and
+    //      break that guarantee. Syncing a body from BOTH the walk and the
+    //      container is what made every GroupBox/ScrollView/Pager body widget
+    //      run OnSync twice per frame.
+    //
+    //   2. OnAfterSync — tab-body visibility, anything that must win over a
+    //      descendant's SetWindowPos. Uses the full WalkDeep so visibility
+    //      reaches everything exactly once, and running it LAST is what stops
+    //      a container's OnSync from re-showing a widget on an unselected tab.
     auto syncWalk = [&](Widget* root) {
         if (!root) return;
-        detail::WalkDeep(root, [&](Widget& cw) { cw.OnSync(); });
+        detail::WalkDeepSync(root, [&](Widget& cw) { cw.OnSync(); });
         detail::WalkDeep(root, [&](Widget& cw) { cw.OnAfterSync(); });
     };
     syncWalk(w.root);
@@ -6203,6 +7096,10 @@ inline void Application::syncAll(Win& w) {
 inline void Application::layoutRoot(Win& w) {
     if (!w.root) return;
 
+    // The whole measure/arrange pass runs at this window's scale, so text
+    // extents, `PxToDip(GetClientRect)` and any DIP maths inside OnMeasure /
+    // OnArrange all agree with each other and with the later OnSync.
+    detail::DpiScaleScope dpiScope(Application::ScaleOf(w));
     // Measure with the font this window's controls will actually render
     // with.
     //
@@ -6243,8 +7140,22 @@ inline void Application::layoutRoot(Win& w) {
         if (!k) continue;
         if (wcscmp(k, L"Statusbar") == 0) {
             // Measure prefers statusbar at its default 20 DIPs.
-            Size cs = c->OnMeasure({ (double)cw, (double)(ch - menuH - topH) });
-            bottomH += (int)std::lround(cs.h);
+            Size cs = c->OnMeasure({ (double)cw, (double)(ch - menuH - topH - bottomH) });
+            // The bar MUST be arranged, not merely measured.
+            //
+            // The native control bottom-anchors itself on WM_SIZE, so the
+            // bar's window looked correct even while `bounds_` stayed at
+            // (0,0,0,0) — which hid the bug. But `bounds_` is the only
+            // source of the bar's WIDTH, and SyncParts() builds the
+            // SB_SETPARTS edge array from it. With a zero width every
+            // auto-sized part got `rest = 0 - edge` →
+            // clamped to 1 px, so a three-part bar with one declared
+            // width collapsed its middle part to nothing.
+            //
+            // Stack multiple bars upward from the bottom edge.
+            const double barH = std::lround(cs.h);
+            c->OnArrange({ 0.0, (double)ch - bottomH - barH, (double)cw, barH });
+            bottomH += (int)barH;
         } else if (wcscmp(k, L"Toolbar") == 0) {
             // CCS_TOP-style toolbars take from the top edge.
             Size cs = c->OnMeasure({ (double)cw, (double)(ch - menuH - topH - bottomH) });
@@ -6443,12 +7354,39 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
     for (auto& w : app->windows) if (w->hwnd == hWnd) { owningWin = w.get(); break; }
     if (!owningWin && msg == WM_CREATE) {
         // When CreateWindowExW fires WM_CREATE, our window is
-        // already in app.windows but its hwnd field is still null. Find
-        // the placeholder entry, populate its hwnd, and use it.
-        for (auto& w : app->windows) {
-            if (!w->hwnd) { w->hwnd = hWnd; owningWin = w.get(); break; }
+        // already in app.windows but its hwnd field is still null.
+        //
+        // g_creatingWin points at exactly that entry — it is set around
+        // the CreateWindowExW call. The old fallback ("take the first
+        // entry with a null hwnd") was ambiguous: once a window had been
+        // closed its hwnd was cleared, and the NEXT window created would
+        // latch onto the dead entry and lay its widgets out in the wrong
+        // window.
+        Application::Win* cw = detail::g_creatingWin;
+        if (cw && cw->hwnd == nullptr) {
+            cw->hwnd = hWnd;
+            owningWin = cw;
+        } else {
+            for (auto& w : app->windows) {
+                if (!w->hwnd) { w->hwnd = hWnd; owningWin = w.get(); break; }
+            }
         }
     }
+
+    // Everything below runs at THIS window's DPI scale.
+    //
+    // Message handlers do DIP <-> pixel maths (WM_SETCURSOR hit-tests,
+    // WM_DPICHANGED's own conversion, scrollbar stepping, owner-draw
+    // rectangles). Without this, a message arriving for a window on a 96-DPI
+    // monitor would use whatever scale the last DPI change on ANY window
+    // happened to leave behind. `owningWin` may be null for a message that
+    // arrives before the window is registered; in that case the previous
+    // scale stands, which is the old behaviour.
+    //
+    // The guard is constructed AFTER `owningWin` is resolved and is scoped to
+    // the whole switch, so every case and every early return is covered.
+    std::optional<detail::DpiScaleScope> dpiScope;
+    if (owningWin) dpiScope.emplace(Application::ScaleOf(*owningWin));
 
     switch (msg) {
     case WM_CREATE: {
@@ -6530,11 +7468,20 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
             // monitor (192 DPI), the window's font needs to be recreated
             // at the new DPI for text to stay at the same physical size.
             owningWin->dpi = newDpi;
-            // Update the global g_dpiScale so every subsequent
-            // OnSync's SetWindowPos uses the right multiplier. Without this,
-            // dragging a 4K-launched window to a 1080p monitor would have
-            // every widget still multiplied by 2.25x, ballooning them.
-            detail::g_dpiScale = newScale;
+            // Do NOT write detail::g_dpiScale here.
+            //
+            // `owningWin->dpi` is the authoritative per-window value, and
+            // AppWndProc already installed a DpiScaleScope for this window at
+            // the top of the message. Poking the global here would be both
+            // redundant (layoutRoot/syncAll install this same scale
+            // themselves, from the freshly updated `owningWin->dpi`) and
+            // harmful: the scope's destructor restores the value it found, so
+            // a write here would be undone and the next message on this
+            // window would run at the pre-change scale.
+            //
+            // `oldScale` above is still correct: the scope installed the
+            // window's PRE-change scale, which is exactly what the suggested
+            // rectangle has to be converted from.
             // Both fonts below are about to be replaced, so every memoized
             // text extent measured in the OLD font is now wrong. This has to
             // be explicit: the replacement font is created immediately after
@@ -6563,11 +7510,22 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
                 if (app->defaultFont) DeleteObject(app->defaultFont);
                 app->defaultFont = MakeFont(app->options.font, app->dpi);
             }
-            for (auto& kv : app->hwnds) {
-                if (kv.second) ::SendMessageW(kv.second, WM_SETFONT,
-                    (WPARAM)(owningWin->windowFont ? owningWin->windowFont
-                                                   : app->defaultFont), TRUE);
-            }
+            // Apply the new font to THIS window's widgets only.
+            //
+            // This loop used to run over `app->hwnds`, which holds every
+            // widget HWND of EVERY window in the Application. Combined with
+            // `owningWin->windowFont` — a font that belongs to the window
+            // that just changed DPI — a DPI change on one window re-fonted
+            // the controls of every other window too. With two windows on
+            // monitors of different DPI, dragging ONE of them across made the
+            // other window's text jump to the wrong physical size, and the
+            // HFONT it had been using was already freed by the
+            // `DeleteObject(owningWin->windowFont)` above, so those controls
+            // were left pointing at a dangling font handle.
+            //
+            // The per-window font is the authoritative one, and it only
+            // applies to the tree it was created for.
+            app->applyFontToWindow(*owningWin);
             app->layoutRoot(*owningWin);
             // The layout pass only recomputes the widget bounds; the
             // native windows are moved and resized by the SYNC pass. Without
@@ -6833,8 +7791,24 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
         // scrollbar, so honour its value rather than hijacking the gesture.
         int notches = delta / WHEEL_DELTA;
         if (notches == 0 && delta != 0) notches = delta > 0 ? 1 : -1;  // hi-res wheels
-        sv->scrollBy(horizontal ? notches * ScrollView::kWheelStep : 0,
-                     horizontal ? 0 : notches * ScrollView::kWheelStep);
+        //
+        // Direction — match a browser (natural scroll), and note that the
+        // two axes do NOT get the same sign, because the Win32 gesture
+        // descriptions are not mirror images of each other:
+        //
+        //   * VERTICAL (WM_MOUSEWHEEL): a POSITIVE delta is a roll AWAY
+        //     from the user (wheel up), which in a browser scrolls towards
+        //     the TOP of the document — the offset DECREASES. Rolling the
+        //     wheel towards the user (wheel down, to reveal content BELOW)
+        //     arrives as a NEGATIVE delta and must INCREASE the offset.
+        //     Net effect: NEGATE. Adding `notches` directly made the wheel
+        //     behave inverted — roll down and the content jumped up.
+        //   * HORIZONTAL (WM_MOUSEHWHEEL): a POSITIVE delta is a tilt to
+        //     the RIGHT, which naturally scrolls towards the RIGHT — the
+        //     offset INCREASES. Keep the sign.
+        const int vstep = -notches * ScrollView::kWheelStep;
+        const int hstep =  notches * ScrollView::kWheelStep;
+        sv->scrollBy(horizontal ? hstep : 0, horizontal ? 0 : vstep);
         return 0;
     }
     case WM_KEYDOWN: {
@@ -6892,40 +7866,91 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
         }
         break;
     }
-    case WM_DROPFILES: {
-        // Per-widget file drop target (Shell drag-and-drop).
-        // Routing: WM_DROPFILES is sent to the hwnd that accepted the drop.
-        // We forward to a registered handler if the widget has onDropFiles
-        // wired; otherwise pass through to the default handler.
-        POINT pt; DragQueryPoint((HDROP)wParam, &pt);
-        UINT n = DragQueryFileW((HDROP)wParam, 0xFFFFFFFF, nullptr, 0);
-        Widget* sender = app->findByHwnd(hWnd);
-        if (sender && sender->acceptFiles && !sender->onDropFiles.empty()) {
-            std::vector<std::wstring> paths;
-            paths.reserve(n);
-            wchar_t buf[MAX_PATH];
-            for (UINT i = 0; i < n; ++i) {
-                if (DragQueryFileW((HDROP)wParam, i, buf, MAX_PATH))
-                    paths.emplace_back(buf);
+    case detail::kWidgetEventMsg: {
+        // A per-widget event that the stock control would have
+        // swallowed, forwarded here by the widget's subclass.
+        //
+        // lParam is the receiving child's HWND and wParam the event's
+        // payload (the DROPFILES handle, or the context-menu screen
+        // point). The ORIGINAL message id travels out of band, in
+        // detail::g_forwardedMsg.
+        const UINT origMsg = detail::g_forwardedMsg;
+        const HWND child = (HWND)lParam;
+        Widget* sender = app->findByHwnd(child);
+
+        if (origMsg == WM_DROPFILES) {
+            // The HDROP is a HANDLE that the RECEIVER owns: the shell
+            // hands it over with the message and expects exactly one
+            // DragFinish. Every path out of this branch has to call it,
+            // including the early returns — a branch that returns without
+            // it leaks the handle (and the shell's temporary file, when
+            // the drop came from a drag-and-drop of a file).
+            //
+            // So the handle is finished FIRST, before any of the checks
+            // that can bail out.
+            const HDROP hdrop = (HDROP)wParam;
+            if (!hdrop) return 0;
+            if (sender && sender->acceptFiles && !sender->onDropFiles.empty()) {
+                // The paths are parsed by detail::DropFilePaths, which
+                // sizes each buffer from DragQueryFileW's own answer so
+                // long paths are not truncated and no path loses its last
+                // character.
+                const std::vector<std::wstring> paths = detail::DropFilePaths(hdrop);
+                sender->onDropFiles.emit(paths);
             }
-            sender->onDropFiles.emit(paths);
-            DragFinish((HDROP)wParam);
+            ::DragFinish(hdrop);
             return 0;
         }
-        DragFinish((HDROP)wParam);
+
+        if (!sender) return 0;
+
+        if (origMsg == WM_CONTEXTMENU) {
+            if (sender->onContextMenu.empty()) return 0;
+            ClickEvent ev;
+            ev.sender = sender;
+            const int x = (short)(wParam & 0xFFFF);
+            const int y = (short)((wParam >> 16) & 0xFFFF);
+            ev.screenPos = {(double)x, (double)y};
+            ev.modifiers = detail::CurrentModifiers();
+            sender->onContextMenu.emit(ev);
+            return 0;
+        }
+        return 0;
+    }
+    case WM_DROPFILES: {
+        // A drop delivered straight to the top-level window (no widget
+        // subclass involved) — e.g. when the top-level window itself was
+        // registered as a drop target.
+        const HDROP hdrop = (HDROP)wParam;
+        Widget* sender = app->findByHwnd(hWnd);
+        if (sender && sender->acceptFiles && !sender->onDropFiles.empty()) {
+            const std::vector<std::wstring> paths = detail::DropFilePaths(hdrop);
+            sender->onDropFiles.emit(paths);
+            ::DragFinish(hdrop);
+            return 0;
+        }
+        ::DragFinish(hdrop);
         return 0;
     }
     case WM_CONTEXTMENU: {
         // Right-click context menu notification. If the widget has a
         // onContextMenu handler wired, emit it; otherwise let Win32 show
         // the control's built-in context menu (Edit/SysLink/etc).
-        // wParam is the widget's hwnd; lParam is the click coords in screen space.
+        //
+        // This is the DIRECT form of the message: wParam is the source
+        // HWND and lParam the click coords. The stock controls behave
+        // inconsistently here — LISTBOX and STATIC forward
+        // WM_CONTEXTMENU to their parent on their own (so it arrives
+        // here in this form), while EDIT and RichEdit handle it
+        // themselves and show the built-in spelling / clipboard menu, so
+        // the SDK's subclass forwards those as kWidgetEventMsg above.
         HWND wh = (HWND)wParam;
         Widget* sender = app->findByHwnd(wh);
         if (sender && !sender->onContextMenu.empty()) {
             ClickEvent ev;
             ev.sender = sender;
-            int x = (short)LOWORD(lParam), y = (short)HIWORD(lParam);
+            const int x = (short)LOWORD(lParam);
+            const int y = (short)HIWORD(lParam);
             ev.screenPos = {(double)x, (double)y};
             ev.modifiers = detail::CurrentModifiers();
             sender->onContextMenu.emit(ev);
@@ -6933,26 +7958,98 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
         }
         return DefWindowProcW(hWnd, msg, wParam, lParam);
     }
+    case WM_CLOSE: {
+        // The window is on its way out. A nested modal loop watches the
+        // shared state's `closing` flag, so it must be set for EVERY way
+        // the window can be closed — the X button, Esc, Alt+F4 — not
+        // just for close().
+        if (owningWin && owningWin->state) owningWin->state->closing = true;
+        break;   // fall through to DefWindowProc, which does the destroy
+    }
     case WM_DESTROY: {
         app->unregisterHWND(hWnd);
-        // Post quit only when the *top-level* window is destroyed
-        if (owningWin && hWnd == owningWin->hwnd) {
-            PostQuitMessage(0);
+        // ── When does the whole application exit? ───────────────────────
+        //
+        // Only when the LAST top-level window is gone.
+        //
+        // The original rule was "any top-level window destroyed => quit",
+        // which silently broke multiple windows: with a main window and a
+        // dialog open, clicking the dialog's X killed the app while the
+        // main window was still alive and on screen. Verified: the main
+        // HWND survived (IsWindow==TRUE) but PostQuitMessage had already
+        // been called, so Application::Run() returned immediately.
+        //
+        // "Last" is counted over windows that still have a live HWND, and
+        // hWnd ITSELF must be excluded: it is being destroyed right now,
+        // so IsWindow(hWnd) is already FALSE while its Win entry is still
+        // in the vector. Counting it would make a lone window believe
+        // another was alive and the app would never quit.
+        //
+        // Owned windows ARE counted. That is deliberate: when the owner is
+        // destroyed the OS tears its owned windows down too, and each of
+        // those fires its own WM_DESTROY — the last of them (the owner or
+        // the final dialog, whichever finishes last) posts the quit. So a
+        // main window with an open dialog still exits once, cleanly.
+        bool anotherAlive = false;
+        for (auto& other : app->windows) {
+            if (other->hwnd && other->hwnd != hWnd && IsWindow(other->hwnd)) {
+                anotherAlive = true;
+                break;
+            }
         }
+        // Clear the dead handle so nothing keeps routing messages to it.
+        if (owningWin && hWnd == owningWin->hwnd) owningWin->hwnd = nullptr;
+        // Same for the shared state: a stale HWND value can be RECYCLED
+        // by Windows and handed to an unrelated window, and IsWindow()
+        // would then report it as alive. Clearing it here means close()
+        // can never post a message to somebody else's window.
+        if (owningWin && owningWin->state && owningWin->state->hwnd == hWnd) {
+            owningWin->state->hwnd = nullptr;
+            owningWin->state->closing = true;
+        }
+        if (!anotherAlive && !app->shuttingDown) PostQuitMessage(0);
         return 0;
     }
     case WM_SETCURSOR: {
         if (LOWORD(lParam) == HTCLIENT) {
+            // Resolve the DEEPEST window under the pointer, then walk UP the
+            // parent chain looking for the nearest widget that asks for a
+            // cursor.
+            //
+            // This used to use ChildWindowFromPointEx(hWnd, ...), which is a
+            // SHALLOW hit-test: it returns a direct child of `hWnd` and does
+            // not descend. So from the top-level window it only ever found
+            // the first container (a GroupBox / ScrollView / Pager HWND), and
+            // the `cursor` of anything nested inside one was unreachable —
+            // measured: hit-test from the top returned the GroupBox, whose
+            // cursor is 0, while the Label actually under the pointer sat two
+            // levels down with cursor = IDC_ARROW.
+            //
+            // WindowFromPoint descends to the real leaf, and the upward walk
+            // makes an unset `cursor` on the leaf inherit from its nearest
+            // ancestor that sets one — which is what a widget toolkit is
+            // expected to do, and means a container's cursor covers its body.
+            //
+            // The walk STARTS at the receiver itself. WM_SETCURSOR is
+            // delivered to the window containing the cursor, so `hWnd` is
+            // often the very control whose `cursor` was set (a BUTTON or an
+            // EDIT handles HTCLIENT itself and never lets the message reach
+            // the top-level window). Starting strictly below `hWnd` would skip
+            // that control and silently fall back to the class cursor.
             POINT pt; GetCursorPos(&pt);
-            ScreenToClient(hWnd, &pt);
-            HWND child = ChildWindowFromPointEx(hWnd, pt, CWP_SKIPINVISIBLE);
-            if (child && child != hWnd) {
-                Widget* sender = app->findByHwnd(child);
+            HWND deep = ::WindowFromPoint(pt);
+            if (!deep || (deep != hWnd && !::IsChild(hWnd, deep))) {
+                deep = hWnd;   // not over us (or a stale hit): start at `hWnd`
+            }
+            for (HWND cur = deep; cur; cur = ::GetParent(cur)) {
+                Widget* sender = app->findByHwnd(cur);
                 if (sender && sender->cursor != 0) {
                     HCURSOR hc = (HCURSOR)LoadImageW(nullptr, MAKEINTRESOURCEW(sender->cursor),
                         IMAGE_CURSOR, 0, 0, LR_SHARED);
                     if (hc) { SetCursor(hc); return TRUE; }
+                    break;   // the widget asked for a cursor we can't load
                 }
+                if (cur == hWnd) break;   // done with our subtree
             }
         }
         break;
@@ -6992,8 +8089,39 @@ namespace detail {
     typedef HRESULT (WINAPI *SWT)(HWND, LPCWSTR, LPCWSTR);
     static SWT pSetWindowTheme = GetProcFn<SWT>(
         L"uxtheme.dll", "SetWindowTheme");
+
+    // Whether visual styles are wanted at all.
+    //
+    // The Application is the single authority: ApplicationOptions::
+    // visualStyles is a documented public option, and every control asks
+    // here rather than deciding on its own. Reading the option straight
+    // from the Application was the fix for an option that was accepted
+    // and then silently ignored — the caller set `visualStyles = false`
+    // and every control was themed anyway.
+    inline bool VisualStylesEnabled() {
+        Application* app = g_currentApp;
+        return app ? app->options.visualStyles : true;
+    }
+
     inline void UseModernVisualStyle(HWND h) {
-        if (h && pSetWindowTheme) pSetWindowTheme(h, L"Explorer", nullptr);
+        if (!h || !pSetWindowTheme) return;
+        if (!VisualStylesEnabled()) {
+            // Opt the window OUT of theming.
+            //
+            // Just skipping the call is not enough: a process that links
+            // comctl32 v6 (through the manifest) has its common controls
+            // themed by the OS whether or not the SDK asks for it. The
+            // documented way to take a window back out of the theme is
+            // SetWindowTheme with an EMPTY subapp name — that is what
+            // removes the visual style, not merely the "Explorer"
+            // variation of it.
+            //
+            // An empty string is not a null pointer here: a null second
+            // argument would leave the current theme in place.
+            pSetWindowTheme(h, L"", nullptr);
+            return;
+        }
+        pSetWindowTheme(h, L"Explorer", nullptr);
     }
 
     // Per-IpAddress composite bookkeeping. Each IpAddress
@@ -7040,7 +8168,7 @@ namespace detail {
     }
 }
 
-inline int Window::show(Application& app) {
+inline int Window::showImpl(Application& app, HWND owner, bool modal) {
     // ── DPI awareness must be established BEFORE any DPI query ──────────
     //
     // The monitor's real DPI is what every size in this SDK is scaled
@@ -7112,10 +8240,23 @@ inline int Window::show(Application& app) {
 
     DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     if (!resizable) style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    // A modal window is a DIALOG, not an application window: WS_POPUP +
+    // caption + system menu. An owned WS_OVERLAPPEDWINDOW would still
+    // offer a minimise box and (on some shells) a taskbar button, both of
+    // which are wrong for a dialog the user has to answer.
+    //
+    // WS_EX_DLGMODALFRAME gives the double-thickness frame dialogs use;
+    // it is cosmetic only, so the WndProc still treats this as an ordinary
+    // GuiSdkWindow (no IsDialogMessage, no dialog template).
+    DWORD exStyle = rightToLeft ? WS_EX_LAYOUTRTL : 0;
+    if (modal) {
+        style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+        exStyle |= WS_EX_DLGMODALFRAME;
+    }
     // When maximized, add WS_MAXIMIZE to the create style so the
     // window is born maximized (Windows positions+sizes it on the
     // monitor before first paint).
-    if (maximized) style |= WS_MAXIMIZE;
+    if (maximized && !modal) style |= WS_MAXIMIZE;
 
     int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
     int w = (int)std::lround(size.w);
@@ -7250,10 +8391,22 @@ inline int Window::show(Application& app) {
     // Creating the font first means the very first layout pass measures
     // with exactly the font the controls will render with.
     app.windows.back()->windowFont = MakeFont(app.options.font, app.windows.back()->dpi);
-    // WS_EX_LAYOUTRTL for Arabic/Hebrew reading order.
-    DWORD exStyle = rightToLeft ? WS_EX_LAYOUTRTL : 0;
+    // Pass `owner` as CreateWindowExW's hWndParent. For a non-WS_CHILD
+    // window Win32 interprets that as OWNERSHIP, which is what we want:
+    // the dialog floats above the owner, minimises with it, and stays out
+    // of the taskbar. Passing nullptr (the default) gives a plain
+    // independent top-level window.
+    //
+    // g_creatingWin tells the WndProc which entry in app.windows belongs
+    // to the window being born (its hwnd is still null at WM_CREATE
+    // time). The guard restores the previous value on every exit path.
+    struct CreatingGuard {
+        Application::Win* prev;
+        ~CreatingGuard() { detail::g_creatingWin = prev; }
+    } cguard{ detail::g_creatingWin };
+    detail::g_creatingWin = app.windows.back().get();
     HWND h = CreateWindowExW(exStyle, L"GuiSdkWindow", title.c_str(), style,
-        x, y, w, hgt, nullptr, nullptr, app.hInst, nullptr);
+        x, y, w, hgt, owner, nullptr, app.hInst, nullptr);
     if (!h) {
         if (app.windows.back()->windowFont) {
             DeleteObject(app.windows.back()->windowFont);
@@ -7262,7 +8415,13 @@ inline int Window::show(Application& app) {
         app.windows.pop_back();
         return -1;
     }
+    // Publish the window to the shared state and to the Application's
+    // window list. The state is what the WndProc uses to report a close
+    // back to this Window object.
+    state_->hwnd = h;
     app.windows.back()->hwnd = h;
+    app.windows.back()->state = state_;
+
     // Hand the window the font it will lay its children out with.
     if (app.windows.back()->windowFont) {
         ::SendMessageW(h, WM_SETFONT, (WPARAM)app.windows.back()->windowFont, TRUE);
@@ -7310,9 +8469,122 @@ inline int Window::show(Application& app) {
     // WS_MAXIMIZE in the create style makes Windows size the
     // window to the monitor work area at create time, but the window is
     // NOT visible until we call ShowWindow.
-    ShowWindow(h, maximized ? SW_SHOWMAXIMIZED : SW_SHOW);
+    ShowWindow(h, (maximized && !modal) ? SW_SHOWMAXIMIZED : SW_SHOW);
     UpdateWindow(h);
     return 0;
+}
+
+inline int Window::show(Application& app) {
+    return showImpl(app, /*owner*/ nullptr, /*modal*/ false);
+}
+
+inline int Window::show(Application& app, HWND owner) {
+    return showImpl(app, owner, /*modal*/ false);
+}
+
+inline int Window::showModal(Application& app, HWND owner) {
+    // A previous showModal() on this object may have left state behind.
+    // Resetting it here means a Window can be reused for a second dialog.
+    state_->closing = false;
+    state_->closeResult = 0;
+
+    if (showImpl(app, owner, /*modal*/ true) != 0) return -1;
+
+    HWND self = state_->hwnd;
+    if (!self) return -1;
+
+    // Disable the owner: this is what makes the dialog modal. Win32 greys
+    // the owner out and swallows mouse/keyboard input aimed at it, so the
+    // user cannot interact with the parent until the dialog closes.
+    //
+    // The previous state is read with IsWindowEnabled BEFORE disabling,
+    // NOT from EnableWindow's return value. MSDN documents EnableWindow
+    // as returning "nonzero if the window was previously enabled", but
+    // the observed behaviour is the opposite: measured on this machine,
+    // a window that was ENABLED returned 0 from EnableWindow(h, FALSE),
+    // and one that was DISABLED returned 1 from EnableWindow(h, TRUE).
+    // Relying on the documented wording would therefore invert the
+    // check and leave the owner permanently greyed out.
+    //
+    // Reading the state first also handles nesting: if the owner was
+    // ALREADY disabled (an outer dialog is up), we must not re-enable it
+    // when this dialog closes.
+    bool ownerWasEnabled = false;
+    if (owner && IsWindow(owner)) {
+        ownerWasEnabled = (IsWindowEnabled(owner) != FALSE);
+        EnableWindow(owner, FALSE);
+    }
+
+    // Nested message loop.
+    //
+    // The loop ends when THIS window is closed.
+    //
+    // Two conditions, because either can fire first:
+    //   * state_->closing — set by close(), so the loop stops as soon as
+    //     the request is made rather than waiting for the window to die.
+    //   * IsWindow(self) — the ground truth. It covers the paths that
+    //     never go through close(): the X button, Esc, Alt+F4, and the
+    //     owner being torn down (which takes its owned windows with it).
+    //
+    // Both are needed. The flag alone would loop forever when the dialog
+    // is dismissed by the user; IsWindow alone would keep the dialog on
+    // screen for an extra frame after close() was called.
+    MSG msg;
+    bool sawQuit = false;
+    while (!state_->closing && IsWindow(self)) {
+        // WM_QUIT can only mean the whole application is shutting down
+        // (the main window was closed behind the dialog). Stop pumping and
+        // re-post below so Application::Run() sees it too.
+        BOOL got = GetMessageW(&msg, nullptr, 0, 0);
+        if (got == 0) { sawQuit = true; break; }   // WM_QUIT
+        if (got == -1) break;                      // error
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    // The window may still be alive: WM_CLOSE has been posted but not yet
+    // dispatched when the loop noticed the flag. Destroying it here is
+    // what actually frees the native window. The IsWindow guard makes
+    // this idempotent.
+    if (IsWindow(self)) DestroyWindow(self);
+
+    // Restore the owner's previous enabled state. Only re-enable when we
+    // were the ones who disabled it.
+    if (owner && ownerWasEnabled && IsWindow(owner)) {
+        EnableWindow(owner, TRUE);
+        SetActiveWindow(owner);
+    }
+
+    // A WM_QUIT consumed inside the nested loop would otherwise be lost —
+    // the outer loop would keep running against a dead application.
+    if (sawQuit) PostQuitMessage((int)msg.wParam);
+
+    int result = state_->closeResult;
+    // The native window is gone. Clear the handle so a later close() or
+    // hwnd() cannot touch a recycled HWND value.
+    state_->hwnd = nullptr;
+    return result;
+}
+
+inline void Window::close(int result) {
+    state_->closeResult = result;
+    // `closing` is set here as well as by the WndProc's WM_CLOSE handler:
+    // setting it up front means a nested modal loop notices the request
+    // even before the posted WM_CLOSE has been dispatched, so the dialog
+    // does not stay on screen for an extra frame.
+    state_->closing = true;
+    if (state_->hwnd && IsWindow(state_->hwnd)) {
+        ::PostMessageW(state_->hwnd, WM_CLOSE, 0, 0);
+    }
+}
+
+inline HWND Window::hwnd() const {
+    HWND h = state_->hwnd;
+    return (h && IsWindow(h)) ? h : nullptr;
+}
+
+inline int Window::closeResult() const {
+    return state_->closeResult;
 }
 
 // ───────────────────── layout helpers ─────────────────────
@@ -7542,6 +8814,100 @@ struct GridSizer {
     }
 };
 
+    // Resolve which cells each grid child actually occupies.
+    //
+    // The measure pass and the arrange pass MUST agree on this, or the
+    // track sizes and the widget placements describe different grids.
+    // They used to disagree: the measure pass used the caller's requested
+    // cell, while the arrange pass used the first cell that happened to be
+    // free. When a span overlapped a neighbour, the measure pass sized
+    // the row for the requested cell and the arrange pass put the widget
+    // in a different one — so the widget landed in a row that had been
+    // given no height at all and came out 0 pixels tall.
+    //
+    // `hints` maps a child to its requested (col, row, colSpan, rowSpan).
+    // The result is one placement per placed child.
+    //
+    // Rules (all of them caller-error tolerant, none of them lossy):
+    //   * a child whose requested cell is out of range is skipped — it has
+    //     no place in this grid;
+    //   * a child whose requested cell is already taken moves to the
+    //     first free cell, searching row-major from the top-left;
+    //   * a span that runs into an already-taken cell is truncated to the
+    //     free cells it can take;
+    //   * a child that finds no free cell at all (the grid is full)
+    //     still gets its REQUESTED cell, overlapping whoever is there.
+    //     It is not dropped: an un-arranged widget keeps its default 2x2
+    //     rect, so it is invisible and unclickable while the widget it
+    //     overlaps grows over it. Overlapping is visibly wrong; being
+    //     invisible is silently wrong, and the caller has to be able to
+    //     SEE the mistake.
+    template<class Placement>
+    inline void ResolveGridCells(
+            const std::vector<std::unique_ptr<Widget>>& children,
+            const std::unordered_map<Widget*, GridCellHint>& hints,
+            int nc, int nr,
+            std::vector<Placement>& out) {
+        out.clear();
+        std::vector<std::vector<Widget*>> owner(nr, std::vector<Widget*>(nc, nullptr));
+        for (auto& ch : children) {
+            if (!ch) continue;
+            if (!ch->visible) continue;
+            auto h = hints.find(ch.get());
+            if (h == hints.end()) continue;
+            int col = h->second.col, row = h->second.row;
+            if (row < 0 || col < 0 || row >= nr || col >= nc) continue;
+            const int csp = std::max(1, h->second.colSpan);
+            const int rsp = std::max(1, h->second.rowSpan);
+
+            // The origin: the requested cell if it is free, otherwise the
+            // first free cell in row-major order.
+            int orgCol = col, orgRow = row;
+            bool gridFull = false;
+            if (owner[orgRow][orgCol]) {
+                orgCol = -1;
+                for (int r = 0; r < nr && orgCol < 0; ++r)
+                    for (int c = 0; c < nc; ++c)
+                        if (!owner[r][c]) { orgRow = r; orgCol = c; break; }
+                if (orgCol < 0) {
+                    // The grid is full. Keep the requested cell and
+                    // overlap — see the note above.
+                    orgCol = col; orgRow = row;
+                    gridFull = true;
+                }
+            }
+
+            // Truncate the span at the first already-taken cell, unless
+            // the grid was full (then there is nothing to truncate to and
+            // the widget simply overlaps).
+            int colEnd = orgCol, rowEnd = orgRow;
+            if (gridFull) {
+                colEnd = std::min(orgCol + csp, nc);
+                rowEnd = std::min(orgRow + rsp, nr);
+            } else {
+                for (int c = orgCol; c < std::min(orgCol + csp, nc); ++c) {
+                    bool free = true;
+                    for (int r = orgRow; r < std::min(orgRow + rsp, nr); ++r)
+                        if (owner[r][c]) { free = false; break; }
+                    if (!free) break;
+                    colEnd = c + 1;
+                }
+                for (int r = orgRow; r < std::min(orgRow + rsp, nr); ++r) {
+                    bool free = true;
+                    for (int c = orgCol; c < colEnd; ++c) if (owner[r][c]) { free = false; break; }
+                    if (!free) break;
+                    rowEnd = r + 1;
+                }
+            }
+            out.push_back(Placement{ ch.get(), orgCol, orgRow,
+                                     colEnd - orgCol, rowEnd - orgRow });
+            owner[orgRow][orgCol] = ch.get();
+            for (int r = orgRow; r < rowEnd; ++r)
+                for (int c = orgCol; c < colEnd; ++c)
+                    if (!owner[r][c]) owner[r][c] = ch.get();
+        }
+    }
+
 } // namespace detail
 
 inline Size Grid::OnMeasure(Size available) {
@@ -7567,35 +8933,21 @@ inline Size Grid::OnMeasure(Size available) {
     std::vector<std::vector<double>> colMin(nc, std::vector<double>(nr, 0.0));
     std::vector<std::vector<double>> rowMin(nr, std::vector<double>(nc, 0.0));
 
-    for (auto& child : children) {
-        if (!child->visible) continue;
-        auto it = cellHints.find(child.get());
-        int col = 0, row = 0, csp = 1, rsp = 1;
-        if (it != cellHints.end()) { col = it->second.col; row = it->second.row; csp = it->second.colSpan; rsp = it->second.rowSpan; }
-        // Clamp the cell to the grid.
-        //
-        // The cell indices come from the CALLER (Grid::attach / AddCell),
-        // so they can be out of range — a typo like attach(w, 0, 9) on a
-        // 2-row grid, or a negative index.
-        //
-        // The old code clamped only the END of the range (`colEnd` /
-        // `rowEnd`), so a START index past the end of the grid produced
-        // colEnd < col, the loop body never ran (fine), but a NEGATIVE
-        // index produced `colEnd` below zero as well and the loop DID
-        // run with a negative index — writing colMin[negative][row], which
-        // is an out-of-bounds write on the vector.
-        //
-        // A cell that does not exist is simply skipped: the widget still
-        // gets measured, it just does not contribute to any track's
-        // minimum.
-        if (col < 0 || row < 0 || col >= nc || row >= nr) continue;
-        if (csp < 1) csp = 1;
-        if (rsp < 1) rsp = 1;
+    // The cells each child ACTUALLY occupies. This is resolved by the
+    // shared helper so that this pass and OnArrange describe the same
+    // grid — see the helper for why that matters.
+    detail::ResolveGridCells(children, cellHints, nc, nr, placements);
+
+    for (const auto& pl : placements) {
+        Widget* child = pl.widget;
+        const int col = pl.col, row = pl.row;
+        const int colEnd = col + pl.colSpan - 1;
+        const int rowEnd = row + pl.rowSpan - 1;
+        const int csp = pl.colSpan;
+        const int rsp = pl.rowSpan;
         Size cs = child->OnMeasure(available);
-        int colEnd = std::min(col + csp, nc);
-        int rowEnd = std::min(row + rsp, nr);
-        for (int r = row; r < rowEnd; ++r)
-            for (int c = col; c < colEnd; ++c) {
+        for (int r = row; r <= rowEnd; ++r)
+            for (int c = col; c <= colEnd; ++c) {
                 colMin[c][r] = std::max(colMin[c][r], cs.w / (double)csp);
                 rowMin[r][c] = std::max(rowMin[r][c], cs.h / (double)rsp);
             }
@@ -7643,17 +8995,19 @@ inline void Grid::OnArrange(Rect final) {
 
     std::vector<std::vector<double>> colMin(nc, std::vector<double>(nr, 0.0));
     std::vector<std::vector<double>> rowMin(nr, std::vector<double>(nc, 0.0));
-    for (auto& ch : children) {
-        if (!ch->visible) continue;
-        auto h = cellHints.find(ch.get());
-        if (h == cellHints.end()) continue;
-        const int col = h->second.col, row = h->second.row;
-        const int csp = std::max(1, h->second.colSpan), rsp = std::max(1, h->second.rowSpan);
-        const int colEnd = std::min(col + csp, nc);
-        const int rowEnd = std::min(row + rsp, nr);
-        if (row < 0 || col < 0 || row >= nr || col >= nc) continue;
-        for (int r = row; r < rowEnd; ++r)
-            for (int c = col; c < colEnd; ++c) {
+    // The same cell resolution the measure pass used — see
+    // detail::ResolveGridCells for why the two passes must agree.
+    //
+    // OnMeasure above already refreshed `placements`, and the track sizes
+    // below were computed from exactly these cells.
+    for (const auto& pl : placements) {
+        Widget* ch = pl.widget;
+        const int col = pl.col, row = pl.row;
+        const int colEnd = col + pl.colSpan - 1;
+        const int rowEnd = row + pl.rowSpan - 1;
+        const int csp = pl.colSpan, rsp = pl.rowSpan;
+        for (int r = row; r <= rowEnd; ++r)
+            for (int c = col; c <= colEnd; ++c) {
                 colMin[c][r] = std::max(colMin[c][r], ch->minW_ / (double)csp);
                 rowMin[r][c] = std::max(rowMin[r][c], ch->minH_ / (double)rsp);
             }
@@ -7678,49 +9032,22 @@ inline void Grid::OnArrange(Rect final) {
         for (int r = 0; r < nr; ++r) { rowY[r] = y; y += rowH[r] + (r < nr - 1 ? spacingY : 0); }
     }
 
-    // Map each cell to the widget that OWNS it (starts there), plus the set
-    // of cells a span covers. A widget that starts at (c,r) but spans right
-    // is placed once at its origin and the cursor jumps to colEnd, so it can
-    // never be drawn twice or collide with its neighbour.
-    std::vector<std::vector<Widget*>> owner(nr, std::vector<Widget*>(nc, nullptr));
-    for (auto& ch : children) {
-        if (!ch->visible) continue;
-        auto h = cellHints.find(ch.get());
-        if (h == cellHints.end()) continue;
-        const int col = h->second.col, row = h->second.row;
-        if (row < 0 || col < 0 || row >= nr || col >= nc) continue;
-        owner[row][col] = ch.get();     // first claimant wins; later duplicates are skipped
-    }
+    // Place every widget at the cell it was given. The placements come
+    // straight from ResolveGridCells, so the widget's box is derived from
+    // the SAME cells the measure pass sized the tracks with.
+    for (const auto& pl : placements) {
+        const int c = pl.col, r = pl.row;
+        const int colEnd = c + pl.colSpan - 1;
+        const int rowEnd = r + pl.rowSpan - 1;
 
-    for (int r = 0; r < nr; ++r) {
-        int c = 0;
-        while (c < nc) {
-            Widget* child = owner[r][c];
-            if (!child) { ++c; continue; }
+        // Span box = from this cell's origin to the far edge of the last
+        // spanned cell (exclusive of any trailing gap).
+        const double x = colX[c];
+        const double y = rowY[r];
+        const double spanW = std::max(0.0, colX[colEnd] + colW[colEnd] - x);
+        const double spanH = std::max(0.0, rowY[rowEnd] + rowH[rowEnd] - y);
 
-            auto hit = cellHints.find(child);
-            const int csp = std::max(1, hit != cellHints.end() ? hit->second.colSpan : 1);
-            const int rsp = std::max(1, hit != cellHints.end() ? hit->second.rowSpan : 1);
-            const int colEnd = std::min(c + csp, nc);
-            const int rowEnd = std::min(r + rsp, nr);
-
-            // Span box = from this cell's origin to the far edge of the last
-            // spanned cell (exclusive of any trailing gap).
-            const double x = colX[c];
-            const double y = rowY[r];
-            const double spanW = std::max(0.0, colX[colEnd - 1] + colW[colEnd - 1] - x);
-            const double spanH = std::max(0.0, rowY[rowEnd - 1] + rowH[rowEnd - 1] - y);
-
-            child->OnArrange({ x, y, spanW, spanH });
-
-            // Blank out the cells this widget consumed so a later row/column
-            // pass cannot place it again.
-            for (int rr = r; rr < rowEnd; ++rr)
-                for (int cc = c; cc < colEnd; ++cc)
-                    if (owner[rr][cc] == child) owner[rr][cc] = nullptr;
-
-            c = colEnd;
-        }
+        pl.widget->OnArrange({ x, y, spanW, spanH });
     }
 }
 
@@ -8001,7 +9328,21 @@ inline Size HStack::OnMeasure(Size available) {
         // could never actually be told to absorb leftover width.)
         if (totalGrow == 0) growX_ = 0;
         growY_ = 0;
-        return { minW_, prefH_ };
+        // Report the PREFERRED width, not `minW_`.
+        //
+        // `minW_` is 0 on purpose: a row that overflows its box is allowed
+        // to be squeezed (OnArrange's shrink pass relies on that). But the
+        // value MEASURE returns is what the parent (and any ScrollView
+        // above it) records as this widget's natural size, and returning 0
+        // there meant every HStack claimed to be zero DIPs wide.
+        //
+        // The visible symptom was a HORIZONTAL ScrollView that could never
+        // scroll: the body was an HStack, it measured to width 0, so the
+        // ScrollView recorded contentW_ = 0 — less than the viewport — and
+        // concluded there was nothing to scroll. The row of buttons then
+        // had to be squeezed into the viewport by the arrange pass, which
+        // is exactly the "buttons crushed together" the sample showed.
+        return { prefW_, prefH_ };
     }
 
     // Wrap mode — greedy line-breaking
@@ -8349,7 +9690,12 @@ inline void GroupBox_::OnSync() {
         SetWindowTextW(hwnd, title.c_str());
         SyncPosAndEnable();
     }
-    if (body) detail::Walk(body.get(), [&](Widget& cw) { cw.OnSync(); });
+    // The body is NOT synced from here.
+    //
+    // Application::syncAll's OnSync walk is a WalkDeepSync, which descends
+    // into a GroupBox body. Doing it here as well ran every body widget's
+    // OnSync twice per frame. The body still gets synced exactly once, by
+    // the walk.
 }
 
 // MinGW's <commctrl.h> is missing several standard scrollbar messages and
@@ -8422,17 +9768,36 @@ typedef struct tagPAGERPOS {
 #define PGM_SETPOS (PGM_FIRST + 8)
 #endif
 
-// The toolbar's per-button STATE flags. MinGW's <commctrl.h> defines
-// TBSTATE_ENABLED (0x01) but not the other two, and they are needed to
-// carry a button's enabled/hidden state through a toolbar rebuild.
+// The toolbar's per-button STATE flags.
 //
-// The values are part of the stable Win32 ABI: TBSTATE_PRESSED 0x02,
-// TBSTATE_DISABLED 0x04, TBSTATE_HIDDEN 0x08, TBSTATE_INDETERMINATE 0x10.
+// The REAL Win32 values (TBBUTTON::fsState, and the same bits TB_GETSTATE
+// reports) are
+//
+//     TBSTATE_CHECKED   0x01
+//     TBSTATE_PRESSED   0x02
+//     TBSTATE_ENABLED   0x04
+//     TBSTATE_HIDDEN    0x08
+//     TBSTATE_INDETERMINATE 0x10
+//
+// and there is NO "disabled" flag at all: a disabled button is one whose
+// TBSTATE_ENABLED bit is CLEARED. The SDK used to invent `TBSTATE_DISABLED
+// = 0x04`, which is TBSTATE_ENABLED — so RebuildButtons' "disabled" branch
+// OR'd the enabled bit onto a bit that was already set and changed nothing.
+// Every button was created enabled and stayed enabled; EnableButton() only
+// looked like it worked because the setter also updated the model, and the
+// next rebuild re-enabled the button anyway.
+//
+// CHECKED, PRESSED and HIDDEN are the three MinGW's <commctrl.h> does not
+// reliably expose, so only those get fallbacks — never an "enabled" one,
+// because a fallback there would silently reintroduce the same collision.
+#ifndef TBSTATE_CHECKED
+#define TBSTATE_CHECKED 0x01
+#endif
 #ifndef TBSTATE_PRESSED
 #define TBSTATE_PRESSED 0x02
 #endif
-#ifndef TBSTATE_DISABLED
-#define TBSTATE_DISABLED 0x04
+#ifndef TBSTATE_ENABLED
+#define TBSTATE_ENABLED 0x04
 #endif
 #ifndef TBSTATE_HIDDEN
 #define TBSTATE_HIDDEN 0x08
@@ -8469,8 +9834,30 @@ inline Size ScrollView_::OnMeasure(Size available) {
     // reports its real content upward. The reported size is then clamped
     // to (parent budget * 8) so a runaway content size does not produce
     // a 1e6-page Win32 scrollbar whose thumb pixel moves sub-pixel.
+    //
+    // The scrolling axis' budget must be UNCONSTRAINED, and the two
+    // orientations need different numbers for that:
+    //
+    //   * vertical: the HEIGHT is the scrolling axis, so it gets the
+    //     generous budget. The width is the cross axis and stays bounded
+    //     by the viewport.
+    //   * horizontal: the WIDTH is the scrolling axis, so it must be
+    //     free too. Constraining it made the body's HStack lay its
+    //     children out INSIDE the viewport width: HStack's overflow pass
+    //     then squeezed every button proportionally to fit, so a row of
+    //     twelve buttons came out as a tight cluster of narrow stubs
+    //     instead of a row that OVERFLOWS and can be scrolled. The
+    //     content width was then measured as the viewport width, so
+    //     there was nothing to scroll at all.
+    //
+    // The free budget is the viewport size times a large factor, so the
+    // body can be as wide (or tall) as it likes and still report it.
     const double parentBudget = std::isfinite(available.h) ? available.h : 8000.0;
-    Size bs = body->OnMeasure({ std::max(1.0, available.w - gutW), parentBudget * 8.0 });
+    const double parentWidth  = std::isfinite(available.w) ? available.w : 8000.0;
+    const double measureW = horizontal ? parentWidth * 8.0
+                                      : std::max(1.0, available.w - gutW);
+    const double measureH = parentBudget * 8.0;
+    Size bs = body->OnMeasure({ measureW, measureH });
     contentW_ = std::min(bs.w, 65535.0);
     contentH_ = std::min(bs.h, 65535.0);
 
@@ -8534,6 +9921,11 @@ inline void ScrollView_::OnArrange(Rect final) {
 
     Rect contentRect{ -(double)scrollX_, -(double)scrollY_,
         std::max(contentW_, viewW), std::max(contentH_, viewH) };
+    // The body is re-measured at the CONTENT size, not at the viewport
+    // size. Measuring it at the viewport width made the body's HStack
+    // squeeze its children to fit the viewport (see the note in
+    // OnMeasure) — the row stopped overflowing, so there was nothing to
+    // scroll, and the buttons were drawn as narrow stubs.
     body->OnMeasure({ contentRect.w, contentRect.h });
     body->OnArrange(contentRect);
 }
@@ -8762,7 +10154,7 @@ inline void ScrollView_::OnSync() {
             }
         }
 
-        detail::Walk(body.get(), [&](Widget& cw) { cw.OnSync(); });
+        detail::WalkDeepSync(body.get(), [&](Widget& cw) { cw.OnSync(); });
 
         if (viewport) {
             ::SendMessageW(viewport, WM_SETREDRAW, TRUE, 0);
@@ -8818,6 +10210,25 @@ inline void ScrollView_::OnSync() {
         }
     }
 
+    // Apply the widget's OWN `visible` flag to the two windows it owns.
+    //
+    // OnSync never touched visibility before: the only thing that ever
+    // applied it was the container-driven ApplyVisible() from the
+    // TabControl's pass. So a ScrollView that the APPLICATION hid
+    // (`visible = false`) kept its viewport and its scrollbar on screen —
+    // and because the ScrollView has no HWND of its own, the generic
+    // sync walk could not have caught it either.
+    //
+    // The argument is `containerVisible_`, NOT a constant `true`. It is the
+    // last thing the container said; re-applying a hard `true` would undo a
+    // hidden page on every self-sync (scrollTo, scrollbar messages, an
+    // OnArrange-driven sync), which put a non-selected page's content and
+    // scrollbar back on top of the selected one. `containerVisible_`
+    // defaults to true, so a stand-alone ScrollView behaves exactly as
+    // before, and the TabControl's OnAfterSync pass still wins because it
+    // runs after every OnSync and rewrites the memo.
+    ApplyVisible(containerVisible_);
+
     syncing_ = false;
 }
 
@@ -8831,12 +10242,28 @@ inline void ScrollView_::OnSync() {
 // viewport and bar stayed visible no matter which page was selected, and
 // the third page's scrollbar was drawn over the first page's list.
 inline void ScrollView_::ApplyVisible(bool show) {
+    // Remember the container's answer: OnSync re-applies visibility to both
+    // windows (they are not `hwnd`, so nothing else can), and it must
+    // re-apply THIS value rather than a blanket `true`.
+    containerVisible_ = show;
     const bool vis = show && visible;
-    auto apply = [vis](HWND h) {
+    // Visibility, `enabled` and `acceptFiles` all have to be pushed to BOTH
+    // windows, because a ScrollView owns no HWND of its own: `viewport` and
+    // `bar` are siblings parented to the ScrollView's parent, so neither the
+    // generic walk nor Widget::SyncPosAndEnable() ever touches them.
+    //
+    // `enabled` used to be dropped completely — `sv->enabled = false` left the
+    // body widgets clickable — and so was `acceptFiles`, which is only applied
+    // from Widget::SyncAcceptFiles(). Both are cheap and idempotent, so they
+    // are applied unconditionally here rather than through a cache: this
+    // function only runs from OnSync and from the container's show/hide pass.
+    auto apply = [vis, this](HWND h) {
         if (!h) return;
         ::SetWindowPos(h, nullptr, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
             (vis ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+        ::EnableWindow(h, enabled ? TRUE : FALSE);
+        ::DragAcceptFiles(h, acceptFiles ? TRUE : FALSE);
     };
     apply(viewport);
     apply(bar);
@@ -8974,10 +10401,8 @@ inline void Button::OnSync() {
     // which makes the button paint with a hole in it. Skipping the
     // redundant write removes the extra invalidation.
     {
-        wchar_t buf[512]{};
-        GetWindowTextW(hwnd, buf, 512);
         const std::wstring want = bindText ? bindText->get() : text;
-        if (want != buf) SetWindowTextW(hwnd, want.c_str());
+        if (detail::CaptionNeedsUpdate(hwnd, want)) SetWindowTextW(hwnd, want.c_str());
     }
     SyncPosAndEnable();
     // One continuous repaint, so the caption is always drawn end to end.
@@ -9076,11 +10501,10 @@ inline void Edit::OnSync() {
     // every sync would make the caret jump back to the start of the
     // field after each keystroke.
     if (!applyingModel) {
-        int len = GetWindowTextLengthW(hwnd);
-        std::wstring cur(len + 1, L'\0');
-        GetWindowTextW(hwnd, &cur[0], len + 1);
-        cur.resize(len);
-        if (cur != text) SetWindowTextW(hwnd, text.c_str());
+        // detail::WindowCaption reads the control's text with a buffer
+        // sized from the control's own length, so it handles Edit's full
+        // ~30 KB limit (and RichEdit's 64 KB) without truncating.
+        if (detail::WindowCaption(hwnd) != text) SetWindowTextW(hwnd, text.c_str());
     }
     // Re-assert the cue banner whenever the model says "empty". OnCreate
     // only set EM_SETCUEBANNER once, at creation time. After that the
@@ -9097,13 +10521,10 @@ inline void Edit::OnSync() {
 }
 inline LRESULT Edit::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_COMMAND && HIWORD(w) == EN_CHANGE && (HWND)l == hwnd) {
-        // Use a dynamic std::wstring sized to the actual text length so we
-        // support up to Edit's 32 KB text limit (EM_LIMITTEXT, default
-        // ~30000).
-        int len = GetWindowTextLengthW(hwnd);
-        std::wstring cur(len + 1, L'\0');
-        GetWindowTextW(hwnd, &cur[0], len + 1);
-        cur.resize(len);
+        // detail::WindowCaption reads the control's text with a buffer
+        // sized from the control's own length, so it supports up to
+        // Edit's 32 KB text limit (EM_LIMITTEXT, default ~30000).
+        std::wstring cur = detail::WindowCaption(hwnd);
         if (cur == text) return 0;   // no change → no event spam
         text = std::move(cur);
         // Propagate the new text to any bound Observable BEFORE emitting
@@ -9236,13 +10657,9 @@ inline void Label::OnSync() {
     // strip the HTML and turn the link into plain text.
     if (link) {
         std::wstring s = L"<a href=\"" + linkUrl + L"\">" + text + L"</a>";
-        wchar_t buf[512]{};
-        GetWindowTextW(hwnd, buf, 512);
-        if (s != buf) SetWindowTextW(hwnd, s.c_str());
+        if (detail::CaptionNeedsUpdate(hwnd, s)) SetWindowTextW(hwnd, s.c_str());
     } else {
-        wchar_t buf[512]{};
-        GetWindowTextW(hwnd, buf, 512);
-        if (text != buf) SetWindowTextW(hwnd, text.c_str());
+        if (detail::CaptionNeedsUpdate(hwnd, text)) SetWindowTextW(hwnd, text.c_str());
     }
     SyncPosAndEnable();
     // Repaint the whole control, in one continuous update region.
@@ -9354,8 +10771,89 @@ inline Size Image::OnMeasure([[maybe_unused]] Size available) {
 }
 // Image uses GDI+ for DPI-aware rendering. When filePath is set,
 // Gdiplus::Image loads PNG/JPEG/BMP/GIF/TIFF and draws scaled to the
-// widget's physical size. The traditional LoadImage path for
-// resource-only bitmaps is preserved as fallback.
+// widget's physical size. When resourceName is set the same drawing path
+// serves a bitmap compiled into the executable.
+
+namespace detail {
+// Loads an RT_BITMAP resource into a GDI+ image.
+//
+// A bitmap resource is NOT a .bmp file. It is stored as a raw
+// BITMAPINFOHEADER (+ optional colour table) immediately followed by the
+// pixel bits — the same bytes a .bmp file holds AFTER its 14-byte
+// BITMAPFILEHEADER. GDI+ has no way to open the header-less form, which
+// is the reason the widget's `resourceName` never rendered anything: there
+// was no resource loading code at all.
+//
+// The two halves are therefore recombined the way the file format defines
+// them: synthesise the file header, point bfOffBits at the pixel data, and
+// hand the concatenation to GDI+.
+//
+// `name` may be a textual resource name or a numeric ID written as digits;
+// FindResourceW distinguishes the two by pointer type, so the numeric form
+// has to be detected here and passed through MAKEINTRESOURCEW.
+inline std::unique_ptr<Gdiplus::Image> LoadBitmapResource(HINSTANCE hi, const std::wstring& name) {
+    if (!hi || name.empty()) return nullptr;
+
+    const bool numeric = std::all_of(name.begin(), name.end(),
+        [](wchar_t c) { return c >= L'0' && c <= L'9'; });
+    HRSRC hrsrc = numeric
+        ? FindResourceW(hi, MAKEINTRESOURCEW((WORD)std::wcstoul(name.c_str(), nullptr, 10)), RT_BITMAP)
+        : FindResourceW(hi, name.c_str(), RT_BITMAP);
+    if (!hrsrc) return nullptr;
+
+    HGLOBAL hglob = LoadResource(hi, hrsrc);
+    if (!hglob) return nullptr;
+    const BYTE* res = (const BYTE*)LockResource(hglob);
+    const DWORD size = SizeofResource(hi, hrsrc);
+    if (!res || size < sizeof(BITMAPINFOHEADER)) return nullptr;
+
+    const BITMAPINFOHEADER* bih = (const BITMAPINFOHEADER*)res;
+    // biSize is not always sizeof(BITMAPINFOHEADER) — an old resource can
+    // carry a BITMAPCOREHEADER or a v4/v5 header, and the colour table
+    // starts after whatever header is actually there.
+    DWORD paletteBytes = 0;
+    if (bih->biClrUsed)          paletteBytes = bih->biClrUsed * sizeof(RGBQUAD);
+    else if (bih->biBitCount <= 8) paletteBytes = (1u << bih->biBitCount) * sizeof(RGBQUAD);
+    const DWORD offBits = (DWORD)(bih->biSize + paletteBytes);
+    if (offBits >= size) return nullptr;   // header claims more than the resource holds
+
+    // CreateDIBitmap paints the pixels into a device-dependent bitmap,
+    // which is exactly the form Gdiplus::Bitmap::FromHBITMAP consumes, so
+    // no file-format round trip is needed. (An RT_BITMAP resource carries
+    // no alpha channel in practice — DIB sections compiled in as resources
+    // have their alpha bytes zeroed — so FromHBITMAP's opaque-only reading
+    // loses nothing. Transparent PNGs are what `filePath` is for.)
+    HDC screen = GetDC(nullptr);
+    if (!screen) return nullptr;
+    HBITMAP hbm = CreateDIBitmap(screen, bih, CBM_INIT,
+        res + offBits, (const BITMAPINFO*)bih, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, screen);
+    if (!hbm) return nullptr;
+
+    Gdiplus::Bitmap* bmp = Gdiplus::Bitmap::FromHBITMAP(hbm, nullptr);
+    DeleteObject(hbm);
+    if (!bmp) return nullptr;
+    if (bmp->GetLastStatus() != Gdiplus::Ok) { delete bmp; return nullptr; }
+    return std::unique_ptr<Gdiplus::Image>(bmp);
+}
+} // namespace detail
+
+inline void Image::SetImageResource(const std::wstring& name) {
+    resourceName = name;
+    filePath.clear();
+    gdiImage.reset();
+    // Load it now rather than at the next OnCreate.
+    //
+    // OnCreate only ever runs once, so without this the setter was a pure
+    // no-op on a live widget: it recorded the name and cleared whatever was
+    // on screen, and the resource itself was never read.
+    if (!name.empty()) {
+        HINSTANCE hi = detail::g_currentApp ? detail::g_currentApp->hInst : nullptr;
+        gdiImage = detail::LoadBitmapResource(hi, name);
+    }
+    if (hwnd) ::InvalidateRect(hwnd, nullptr, FALSE);
+}
+
 inline void Image::OnArrange(Rect final) { bounds_ = final; }
 inline void Image::OnCreate(HWND parent, HINSTANCE hi) {
     // Empty state is silent visually (the ImageDrawItem handler paints the
@@ -9399,6 +10897,10 @@ inline void Image::OnCreate(HWND parent, HINSTANCE hi) {
             if (raw) delete raw;
             gdiImage.reset();
         }
+    } else if (!resourceName.empty()) {
+        // The resource path: a bitmap compiled into the executable, which
+        // takes precedence over nothing (filePath wins when both are set).
+        gdiImage = detail::LoadBitmapResource(hi, resourceName);
     }
 }
 inline void Image::OnSync() {
@@ -9556,9 +11058,7 @@ inline void Checkbox::OnCreate(HWND parent, HINSTANCE hi) {
 inline void Checkbox::OnSync() {
     if (!hwnd) return;
     {
-        wchar_t buf[512]{};
-        GetWindowTextW(hwnd, buf, 512);
-        if (text != buf) SetWindowTextW(hwnd, text.c_str());
+        if (detail::CaptionNeedsUpdate(hwnd, text)) SetWindowTextW(hwnd, text.c_str());
     }
     SyncPosAndEnable();
     ::InvalidateRect(hwnd, nullptr, TRUE);
@@ -9612,9 +11112,7 @@ inline void Radio::OnCreate(HWND parent, HINSTANCE hi) {
 inline void Radio::OnSync() {
     if (!hwnd) return;
     {
-        wchar_t buf[512]{};
-        GetWindowTextW(hwnd, buf, 512);
-        if (text != buf) SetWindowTextW(hwnd, text.c_str());
+        if (detail::CaptionNeedsUpdate(hwnd, text)) SetWindowTextW(hwnd, text.c_str());
     }
     SyncPosAndEnable();
     ::InvalidateRect(hwnd, nullptr, TRUE);
@@ -9809,9 +11307,16 @@ inline void ComboBox_::OnSync() {
     // 70 DIPs were an empty white rectangle under the closed field, and
     // because the combo was the tallest widget in its row it stretched the
     // whole row — which is exactly the raggedness the sample showed.
-    SetWindowPosDip(hwnd, bounds_);
-    EnableWindow(hwnd, enabled);
-
+    //
+    // This used to hand-roll SetWindowPos + EnableWindow + SyncOwnVisibility
+    // because the combo's box IS `bounds_` and nothing extra was needed. That
+    // hand-rolled path silently dropped every OTHER step the shared helper
+    // performs: `visible` was lost once already (fixed by calling
+    // SyncOwnVisibility explicitly), and `acceptFiles` was still lost, because
+    // SyncAcceptFiles() is only reached from SyncPosAndEnable(). Routing
+    // through the shared helper means a future step added there cannot be
+    // missed here again.
+    SyncPosAndEnable();
     LRESULT cur = ::SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
     // Always sync the native selection, including to -1. When the user
     // clicks the blank area of an open CBS_DROPDOWNLIST, Win32 reports
@@ -10240,16 +11745,43 @@ inline void ListView_::OnSync() {
               if (lv->iItem >= 0 && lv->iItem < (int)items.size()) {
                   // Read the text the edit box now holds. The label of
                   // the row is column 0 for a report view.
-                  wchar_t buf[512]{};
-                  LVITEMW it{};
-                  it.iSubItem = 0;
-                  it.cchTextMax = 512;
-                  it.pszText = buf;
-                  if (::SendMessageW(hwnd, LVM_GETITEMTEXTW, lv->iItem, (LPARAM)&it)) {
-                      const std::wstring edited(buf, (size_t)it.cchTextMax);
+                  //
+                  // The buffer is sized from the MODEL and grown if the text
+                  // turns out to be longer — a fixed 512-wchar buffer
+                  // silently truncated a long label, so the model ended up
+                  // holding a DIFFERENT string than the one the user typed.
+                  //
+                  // Use the character count LVM_GETITEMTEXTW RETURNS, not
+                  // `it.cchTextMax`.
+                  //
+                  // cchTextMax is the buffer's CAPACITY. The control
+                  // only writes the string itself, leaving the rest of the
+                  // buffer untouched. Building the std::wstring from the
+                  // capacity therefore appends uninitialised wchar_t
+                  // values to the committed label — a read of indeterminate
+                  // memory (UB) that also corrupts the model: any stray
+                  // non-NUL byte inside that tail survives the find(L'\0')
+                  // trim below and ends up in `cells[0]`.
+                  std::wstring clean;
+                  size_t cap = (size_t)std::max(1, SubItemTextLength(lv->iItem, 0)) + 1;
+                  for (int attempt = 0; attempt < 8; ++attempt) {
+                      std::wstring buf(cap, L'\0');
+                      LVITEMW it{};
+                      it.iSubItem = 0;
+                      it.cchTextMax = (int)cap;
+                      it.pszText = &buf[0];
+                      const LRESULT copied = ::SendMessageW(hwnd, LVM_GETITEMTEXTW, lv->iItem, (LPARAM)&it);
+                      if (copied < 0) break;
+                      if ((size_t)copied < cap - 1) {
+                          clean.assign(buf, (size_t)copied);
+                          break;
+                      }
+                      cap = cap * 2 + 16;
+                  }
+                  if (!clean.empty()) {
                       // Trim the trailing NULs the control reports.
-                      size_t n = edited.find(L'\0');
-                      std::wstring clean = (n == std::wstring::npos) ? edited : edited.substr(0, n);
+                      size_t n = clean.find(L'\0');
+                      if (n != std::wstring::npos) clean.resize(n);
                       if (!items[lv->iItem].cells.empty())
                           items[lv->iItem].cells[0] = clean;
                   }
@@ -10336,6 +11868,47 @@ inline HTREEITEM AddTreeNodeAndReturn(HWND hTv, HTREEITEM parent, const TreeNode
     }
     return h;
 }
+
+// The label of a tree item, read with a buffer that is GROWN until the
+// text fits.
+//
+// TreeView has no "how long is this item's text" message, so the only
+// signal available is the read itself: TVM_GETITEM copies at most
+// cchTextMax-1 characters and NUL-terminates, which means a result that
+// fills the buffer to the last slot may have been cut. Treat "filled it"
+// as "truncated", double the buffer, read again — the same rule
+// LVM_GETITEMTEXTW needs (DESIGN.md §15).
+//
+// `hint` is the caller's guess at the length (the model already knows it),
+// so the usual case is one read.
+inline bool ReadTreeItemText(HWND hTv, HTREEITEM item, size_t hint,
+                             std::wstring& out) {
+    out.clear();
+    if (!hTv || !item) return false;
+    size_t cap = std::max<size_t>(2, hint + 1);
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        std::wstring buf(cap, L'\0');
+        TVITEMW it{};
+        it.hItem      = item;
+        it.mask       = TVIF_TEXT;
+        it.pszText    = &buf[0];
+        it.cchTextMax = (int)cap;
+        if (!TreeView_GetItem(hTv, &it)) return false;
+        // Size the result by the TERMINATOR, never by the capacity: the
+        // control writes the string and leaves the rest of the buffer as
+        // the caller initialised it.
+        const size_t len = buf.find(L'\0');
+        if (len == std::wstring::npos) return false;   // unterminated: unusable
+        if (len + 1 < cap) {                            // fits, with room to spare
+            buf.resize(len);
+            out = std::move(buf);
+            return true;
+        }
+        cap = cap * 2 + 16;
+    }
+    return false;
+}
+
 // TreeView model/view sync. Rebuild nodeHandles + handleIndex by
 // walking the hwnd tree in DFS and the model in DFS in parallel.
 // AddTreeNodeAndReturn inserts in DFS order — root, then root[0]'s
@@ -10492,7 +12065,17 @@ inline void TreeView_::RemoveNode(HTREEITEM h) {
         }
         if (holder) holder->erase(holder->begin() + pos);
     }
-    TreeView_DeleteItem(hwnd, h);
+    // Deleting the selected node makes the control move the caret, which
+    // fires TVN_SELCHANGED. That is a consequence of the SDK's own edit,
+    // not a user choice — suppress the echo, exactly as for Select().
+    // Save/restore, not clear: RemoveNode can be called from inside an
+    // onSelect handler.
+    {
+        const bool wasSuppressed = suppressSelectNotify;
+        suppressSelectNotify = true;
+        TreeView_DeleteItem(hwnd, h);
+        suppressSelectNotify = wasSuppressed;
+    }
     // Drop our handle from the index BEFORE rebuilding, so the
     // rebuild doesn't list this dead HTREEITEM.
     handleIndex.erase(h);
@@ -10581,7 +12164,9 @@ inline LRESULT TreeView_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[mayb
                 auto it = handleIndex.find(sel);
                 if (it != handleIndex.end()) ev.index = (int)it->second;
             }
-            onSelect.emit(ev);
+            // A selection the SDK made itself (Select() / RemoveNode()) is
+            // not a user action. See DESIGN.md §3.6.
+            if (!suppressSelectNotify) onSelect.emit(ev);
             return 0;
         }
 
@@ -10602,18 +12187,22 @@ inline LRESULT TreeView_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[mayb
             }
             if (index >= 0) {
                 // Read the committed text back out of the control.
-                wchar_t buf[512]{};
-                TVITEMW it{};
-                it.hItem = item;
-                it.mask = TVIF_TEXT;
-                it.pszText = buf;
-                it.cchTextMax = 512;
-                if (TreeView_GetItem(hwnd, &it)) {
-                    std::wstring edited(buf);
-                    size_t nul = edited.find(L'\0');
-                    if (nul != std::string::npos) edited.resize(nul);
+                //
+                // The buffer is seeded from the MODEL's length and grown
+                // until the read fits. A fixed 512-wchar buffer silently
+                // truncated a long label, so the model ended up holding a
+                // DIFFERENT string than the one the user typed — and the
+                // truncation only ever showed up on labels longer than 511
+                // characters, which is why a short-name test never saw it.
+                // See DESIGN.md §15.
+                //
+                // The bool says whether the READ worked, which is a
+                // different question from whether the text is empty: a
+                // user who clears the label commits an empty string, and
+                // that must reach the model like any other edit.
+                std::wstring edited;
+                if (detail::ReadTreeItemText(hwnd, item, GetNodeText(index).size(), edited))
                     SetNodeText(index, edited);
-                }
             }
             SelectEvent ev;
             ev.sender = this;
@@ -11304,9 +12893,41 @@ inline void DateTimePicker::OnCreate(HWND parent, HINSTANCE hi) {
 }
 inline void DateTimePicker::OnSync() {
     SyncPosAndEnable();
-    // Re-push the value so programmatic changes after construction
-    // take effect (DateTime_SetSystemtime only fired once in OnCreate).
-    if (hwnd && value.wYear) DateTime_SetSystemtime(hwnd, GDT_VALID, &value);
+    if (!hwnd) return;
+    // Mirrors the model into the control, both directions.
+    //
+    // Reading the control back first is what makes a sync pass cheap AND
+    // idempotent: re-issuing DTM_SETSYSTEMTIME on every layout pass rebuilt
+    // the internal field text for an unchanged value, the same class of
+    // defect Hotkey::OnSync documents for HKM_SETHOTKEY.
+    //
+    // A widget without DTS_SHOWNONE cannot represent "no date". If the model
+    // is empty there, there is nothing to push and nothing to compare — the
+    // write is skipped rather than re-issued every pass (DTM_SETSYSTEMTIME
+    // with GDT_NONE on such a control is silently ignored, so retrying it
+    // forever would be pure waste).
+    SYSTEMTIME cur{};
+    const DWORD read = (DWORD)::SendMessageW(hwnd, DTM_GETSYSTEMTIME, 0, (LPARAM)&cur);
+    const bool wantValid = value.wYear != 0;
+    const bool isValid   = (read == GDT_VALID);
+
+    if (!wantValid) {
+        if (!showNone || !isValid) return;   // nothing to clear, or cannot
+        DateTime_SetSystemtime(hwnd, GDT_NONE, nullptr);
+        return;
+    }
+    if (!isValid) {
+        DateTime_SetSystemtime(hwnd, GDT_VALID, &value);
+        return;
+    }
+    // Both valid: compare what the control actually displays. Second and
+    // millisecond are included because the SDK exposes them.
+    if (cur.wYear   != value.wYear   || cur.wMonth  != value.wMonth  ||
+        cur.wDay    != value.wDay    || cur.wHour   != value.wHour   ||
+        cur.wMinute != value.wMinute || cur.wSecond != value.wSecond ||
+        cur.wMilliseconds != value.wMilliseconds) {
+        DateTime_SetSystemtime(hwnd, GDT_VALID, &value);
+    }
 }
 inline LRESULT DateTimePicker::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[maybe_unused]] WPARAM w, LPARAM l) {
     if (m == WM_NOTIFY) {
@@ -11501,12 +13122,26 @@ inline void IpAddress_::OnCreate(HWND parent, HINSTANCE hi) {
 }
 inline void IpAddress_::OnSync() {
     if (!hwnd) return;
-    SetWindowPosDip(hwnd, bounds_);
-    // The four Edit fields are children of the container HWND, not of the
-    // top-level window, so the generic tree walk never reaches them.
-    if (auto* row = detail::ipCompositeRow[this]) {
-        detail::Walk(row, [](Widget& w) { w.OnSync(); });
-    }
+    // The composite's own host window is exactly `bounds_`, so the shared
+    // helper covers every per-widget step: position, `enabled`, `visible` and
+    // `acceptFiles`.
+    //
+    // This used to hand-roll SetWindowPos + SyncOwnVisibility. That dropped
+    // `enabled` entirely — `ip->enabled = false` left all four octet fields
+    // editable, because nothing in the file ever called EnableWindow on the
+    // host — and it also dropped `acceptFiles`, which is only applied from
+    // SyncAcceptFiles(). Both are now inherited from the shared path.
+    SyncPosAndEnable();
+    // The four Edit fields are NOT synced from here.
+    //
+    // The composite pushes its private HStack (`row`) into its own `children`
+    // vector, so Application::syncAll's WalkDeepSync reaches the four Edits
+    // and the three dots itself. Walking `row` here as well gave every field
+    // TWO SetWindowPos calls per sync pass — measured: 2 per pass on one Edit
+    // HWND, which is the same double-sync defect the WalkDeepSync split fixed
+    // for GroupBox / ScrollView / Pager bodies.
+    //
+    // The children still get positioned exactly once, by the walk.
 }
 
 inline void IpAddress_::SetValue(uint8_t a_, uint8_t b_, uint8_t c_, uint8_t d_) {
@@ -11554,9 +13189,37 @@ inline void MonthCalendar_::OnCreate(HWND parent, HINSTANCE hi) {
         SYSTEMTIME range[2] = { rangeMin, rangeMax };
         MonthCal_SetRange(hwnd, GDTR_MIN | GDTR_MAX, range);
     }
+    // Apply the initial selection.
+    //
+    // `value` is a documented field (it exists in Options and as a public
+    // widget field, and SetSelection() writes it), but nothing ever sent it
+    // to the control: OnCreate applied the range and stopped. So
+    // Options{ .value = someDate } was a no-op and the calendar opened on
+    // TODAY instead of the requested month. SetSelection() appeared to work
+    // only because it issues MCM_SETCURSEL itself.
+    if (value.wYear) ::SendMessageW(hwnd, MCM_SETCURSEL, 0, (LPARAM)&value);
 }
 inline void MonthCalendar_::OnSync() {
     SyncPosAndEnable();
+    if (!hwnd) return;
+    // Mirror the model's `value` into the control, but only when it
+    // actually DIFFERS.
+    //
+    // OnSync used to do nothing but position the window, so assigning the
+    // public `value` field after construction never reached the native
+    // control — the model and the calendar drifted apart, which §3.6
+    // forbids for every two-sided control. Reading the control back and
+    // comparing first keeps a sync pass idempotent (an unconditional
+    // MCM_SETCURSEL on every layout pass would scroll the view back to the
+    // selected month on every resize, undoing the user's browsing).
+    if (!value.wYear) return;               // nothing to apply
+    SYSTEMTIME cur{};
+    if (!::SendMessageW(hwnd, MCM_GETCURSEL, 0, (LPARAM)&cur))
+        return;                             // control refused to answer
+    if (cur.wYear == value.wYear && cur.wMonth == value.wMonth &&
+        cur.wDay == value.wDay)
+        return;                             // already showing it
+    ::SendMessageW(hwnd, MCM_SETCURSEL, 0, (LPARAM)&value);
 }
 inline LRESULT MonthCalendar_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[maybe_unused]] WPARAM w, LPARAM l) {
     if (m == WM_NOTIFY) {
@@ -11766,14 +13429,19 @@ inline void Toolbar_::RebuildButtons() {
         // The enabled/hidden state comes from the MODEL, not from a
         // hard-coded "enabled" — the rebuild has to restore whatever the
         // caller had set through EnableButton / HideButton.
-        b.fsState = TBSTATE_ENABLED;
-        if (!buttons[i].enabled) b.fsState |= TBSTATE_DISABLED;
+        b.fsState = 0;
+        if (buttons[i].enabled) b.fsState |= TBSTATE_ENABLED;
+        // There is no "disabled" state bit — a disabled button is one whose
+        // TBSTATE_ENABLED bit is absent, which is why the flag is set above
+        // rather than cleared here.
         if (buttons[i].hidden)    b.fsState |= TBSTATE_HIDDEN;
+        if (buttons[i].checked)   b.fsState |= TBSTATE_CHECKED;
+        if (buttons[i].pressed)   b.fsState |= TBSTATE_PRESSED;
         b.fsStyle = BTNS_BUTTON;
         if (buttons[i].dropdown) b.fsStyle = BTNS_DROPDOWN;
         // Toolbar IDs in 3000-range to avoid collision
         // with MenuBar (5000-range) and Statusbar (100-range).
-        b.idCommand = (int)(3000 + i);
+        b.idCommand = CmdId((int)i);
         if (!buttons[i].text.empty()) {
             b.iString = ::SendMessageW(hwnd, TB_ADDSTRING, 0,
                                      (LPARAM)buttons[i].text.c_str());
@@ -11810,16 +13478,30 @@ inline LRESULT Toolbar_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM 
         int id = LOWORD(w);
         // Cast to int first so subtraction can't wrap in size_t.
         // id is always a small positive value (toolbar IDs are 3000+).
-        int idx = (id >= 3000) ? (id - 3000) : -1;
-        if (idx >= 0 && (size_t)idx < buttons.size() && !buttons[idx].onClick.empty()) {
-            ClickEvent ev; ev.sender = this;
-            // Same as for a Button: a WM_COMMAND carries no modifier state,
-            // so the currently-held keys are the only source.
-            ev.modifiers = detail::CurrentModifiers();
-            DWORD mp = GetMessagePos();
-            ev.screenPos.x = (double)(short)LOWORD(mp);
-            ev.screenPos.y = (double)(short)HIWORD(mp);
-            buttons[idx].onClick.emit(ev);
+        int idx = (id >= CmdIdBase) ? (id - CmdIdBase) : -1;
+        if (idx >= 0 && (size_t)idx < buttons.size()) {
+            // A check/press button toggles its own visual state, and the
+            // control's WM_COMMAND does not tell us which way it went. Read
+            // it back into the model, or a rebuild would restore the state
+            // the button had BEFORE the user clicked it.
+            //
+            // TB_GETSTYLE takes an INDEX while TB_ISBUTTONCHECKED takes a
+            // command id — the two are deliberately not interchangeable.
+            const LRESULT bs = ::SendMessageW(hwnd, TB_GETSTYLE, (WPARAM)idx, 0);
+            if ((bs & (BTNS_CHECK | BTNS_CHECKGROUP)) != 0) {
+                buttons[idx].checked =
+                    ::SendMessageW(hwnd, TB_ISBUTTONCHECKED, (WPARAM)CmdId(idx), 0) != 0;
+            }
+            if (!buttons[idx].onClick.empty()) {
+                ClickEvent ev; ev.sender = this;
+                // Same as for a Button: a WM_COMMAND carries no modifier state,
+                // so the currently-held keys are the only source.
+                ev.modifiers = detail::CurrentModifiers();
+                DWORD mp = GetMessagePos();
+                ev.screenPos.x = (double)(short)LOWORD(mp);
+                ev.screenPos.y = (double)(short)HIWORD(mp);
+                buttons[idx].onClick.emit(ev);
+            }
             return 0;
         }
     }
@@ -12026,10 +13708,51 @@ inline void Rebar_::InsertPendingBands() {
 }
 inline void Rebar_::OnSync() {
     SyncPosAndEnable();
+    if (!hwnd) return;
     // The bands go in here, not in OnCreate: by now the rebar has been
     // given its real size, which is what RB_INSERTBAND needs to accept a
     // band. See the note in OnCreate.
     InsertPendingBands();
+    SyncBandChildBounds();
+}
+
+// Mirror the rectangle the NATIVE rebar gave each band child into the widget
+// tree.
+//
+// A band child's geometry is decided by the rebar control (gripper width,
+// band padding, row height on a wrapped rebar), not by the SDK layout. But the
+// child is also a Widget, and the sync walk reaches it through
+// Rebar::bands -> OnSync -> SyncPosAndEnable -> SetWindowPosDip(hwnd,
+// bounds_). Nothing ever WROTE bounds_ for a band child: layoutRoot hands body
+// tasks to GroupBox / TabControl / Pager but not to Rebar, and
+// Rebar_::OnArrange only stores the rebar's own rect.
+//
+// So bounds_ stayed {0,0,0,0} and every sync pass collapsed the band child to
+// the rebar's origin at 1x1 px — the rebar then had a band with an invisible
+// child in it. Measured: a Label in a band ended up 2x2 at the rebar's
+// top-left, while the native band reported 865x32 for it.
+//
+// Reading the real rect back makes the two agree without second-guessing the
+// control: the child's own OnSync then re-applies exactly the rectangle the
+// rebar chose, so a sync pass is idempotent instead of destructive. It also
+// gives a band child that is a CONTAINER (a VStack, say) a correct bounds_, so
+// its own children are positioned relative to the band rather than to (0,0).
+void Rebar_::SyncBandChildBounds() {
+    if (!hwnd) return;
+    for (auto& band : bands) {
+        if (!band.child || !band.child->hwnd) continue;
+        RECT r{};
+        if (!::GetWindowRect(band.child->hwnd, &r)) continue;
+        // GetWindowRect is in screen coordinates; the widget tree — like
+        // SetWindowPos on a child — works in the host's client coordinates.
+        ::MapWindowPoints(HWND_DESKTOP, hwnd, reinterpret_cast<POINT*>(&r), 2);
+        band.child->bounds_ = Rect{
+            detail::PxToDip((double)r.left),
+            detail::PxToDip((double)r.top),
+            detail::PxToDip((double)(r.right - r.left)),
+            detail::PxToDip((double)(r.bottom - r.top))
+        };
+    }
 }
 
 // Defined out of line because it needs detail::CreateSubtree, which is
@@ -12145,12 +13868,13 @@ inline void Pager_::OnArrange(Rect final) {
 inline void Pager_::OnSync() {
     if (!hwnd) return;
     SyncPosAndEnable();
-    // The content's own OnSync (called by WalkDeep from syncAll) handles
-    // SetWindowPos for each child widget relative to Pager's hwnd. But
-    // WalkDeep doesn't recurse through `content` field — so explicitly
-    // walk content here too. Without this, content widgets stay at
-    // their (0,0,0,0) initial position.
-    if (content) detail::WalkDeep(content.get(), [](Widget& cw) { cw.OnSync(); });
+    // The content is NOT synced from here.
+    //
+    // WalkDeepSync (the OnSync walk) already descends into Pager::content,
+    // so walking it here too ran every content widget's OnSync twice per
+    // frame. The old comment claimed WalkDeep did not recurse into
+    // `content`; it does — see detail::WalkDeep.
+    //
     // Re-report the position: the pager decides whether its children are
     // visible from this message, so it has to be sent again whenever the
     // pager was resized.
@@ -12296,12 +14020,10 @@ inline LRESULT RichEdit_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM
         }
     }
     if (m == WM_COMMAND && HIWORD(w) == EN_CHANGE && (HWND)l == hwnd) {
-        // Use GetWindowTextLengthW + a sized std::wstring to support up to
+        // detail::WindowCaption reads the control's text with a buffer
+        // sized from the control's own length, so it supports up to
         // RichEdit's 64KB limit.
-        int len = GetWindowTextLengthW(hwnd);
-        std::wstring buf(len + 1, L'\0');
-        GetWindowTextW(hwnd, &buf[0], len + 1);
-        buf.resize(len);
+        std::wstring buf = detail::WindowCaption(hwnd);
         if (buf != text) {
             text = std::move(buf);
             // Propagate to the bound Observable BEFORE emitting onChange,

@@ -122,8 +122,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     //
     // `acceptFiles` registers the widget as a Shell drop target, and
     // `onDropFiles` receives the dropped paths. Only file-system objects
-    // are supported — for OLE drag-and-drop of arbitrary payloads the SDK
-    // has a separate extension point.
+    // are supported: this is the legacy Shell drag-drop, so it cannot
+    // carry arbitrary payloads (a dragged text selection, a custom COM
+    // data object, or anything that is not a file on disk).
     auto dropBox = std::make_unique<Edit>(Edit::Options{
         .common = {
             .tooltip     = L"drag a file from Explorer onto this field",
@@ -170,6 +171,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     // With no handler wired, the SDK lets Win32 show the control's own
     // context menu. With a handler, the SDK emits `onContextMenu` and the
     // application decides what to do.
+    //
+    // The ListBox below is the easy case: the stock LISTBOX forwards
+    // WM_CONTEXTMENU to its parent by itself. The Edit that follows is
+    // the interesting one — the stock EDIT class handles the message
+    // itself (it shows the built-in spelling / clipboard menu), so
+    // without the SDK's own forwarding the signal would never fire on a
+    // text field.
     auto ctx = std::make_unique<ListBox>(ListBox::Options{
         .items = { L"Right-click me", L"and me" },
     });
@@ -180,6 +188,18 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                       (int)e.screenPos.x, (int)e.screenPos.y));
     });
     root->Add(std::move(ctx));
+
+    // A text field with a context-menu handler of its own.
+    auto ctxEdit = std::make_unique<Edit>(Edit::Options{
+        .common = { .tooltip = L"right-click me — this is a text field" },
+        .placeholder = L"right-click this field",
+    });
+    ctxEdit->fixedWidth = 220;
+    ctxEdit->onContextMenu.connect([report](const ClickEvent& e) {
+        report(Format(L"Edit context menu at screen (%d, %d)",
+                      (int)e.screenPos.x, (int)e.screenPos.y));
+    });
+    root->Add(std::move(ctxEdit));
 
     // ---- Window ------------------------------------------------------------
     Window window;

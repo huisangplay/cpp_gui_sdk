@@ -65,6 +65,25 @@ LRESULT AppWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   `SetWindowSubclass` 装了 forwarder，把 `WM_COMMAND` 和 `WM_NOTIFY` 一起
   转发给顶层窗口。否则控件产生的通知会停在容器上，永远到不了分发点。
   转发时 `NMHDR::hwndFrom` 仍是原始控件 HWND，所以最终仍能找到正确的 Widget。
+- **控件级转发**：另外两个消息是**发给子控件本身**、而 stock 窗口过程会
+  直接吞掉的，所以每个控件都装了 `detail::InstallWidgetEventForwarder`：
+
+  | 消息 | stock 控件的行为 | 后果 |
+  |---|---|---|
+  | `WM_DROPFILES` | 完全没有处理 | `acceptFiles` + `onDropFiles` 配好了，拖放却毫无反应 |
+  | `WM_CONTEXTMENU` | `LISTBOX`/`STATIC` 会转发给父窗口，但 `EDIT`/`RichEdit` 自己处理（弹拼写菜单） | `onContextMenu` 在列表框上有效，在文本框上**静默失效** |
+
+  forwarder 在**消息到达时**才判断要不要转发（查 `GWLP_USERDATA` 拿回
+  Widget，看 `acceptFiles` / `onContextMenu` 有没有处理器），而不是安装时
+  决定——因为处理器可以在窗口创建之后才 `connect`，也可以再 `disconnect`。
+
+  转发用私有的 `detail::kWidgetEventMsg`（`WM_APP + 0x51`），`wParam` 装
+  事件负载（`DROPFILES` 句柄 / 屏幕坐标），`lParam` 装接收控件的 HWND。
+  原始消息号走带外通道 `detail::g_forwardedMsg`——消息只有两个参数，
+  而 HWND 在 Win64 下是完整的 64 位值，没有位可以挤。
+
+  转发用 `SendMessage` 而不是 `PostMessage`：`DROPFILES` 句柄必须恰好
+  `DragFinish` 一次，`PostMessage` 遇到窗口先销毁就会把句柄漏掉。
 
 ### 2.4 DPI
 
@@ -82,6 +101,213 @@ LRESULT AppWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 - 进程默认开启 **Per-Monitor V2** DPI 感知（`ApplicationOptions::perMonitorDpi`
   可关闭）；创建顶层窗口前还会再设一次线程级 DPI 上下文，以覆盖启动器
   已经提交了进程级 DPI 感知的情况。
+- `detail::GetProcFn` 解析的 DLL **按需加载**，不是只查已经加载的模块。
+  `GetModuleHandleW` 只能找到**已经在内存里**的 DLL：链接时如果没有任何
+  符号引用，`--as-needed` 会把那个 import 依赖丢掉，DLL 就根本没被加载。
+  受影响的是两个：
+
+  | DLL | 函数 | 之前的后果 |
+  |---|---|---|
+  | `uxtheme.dll` | `SetWindowTheme` | 指针恒为 null，SDK 的"现代视觉样式"代码**从未执行过**；`ApplicationOptions::visualStyles` 完全无效 |
+  | `shcore.dll` | `GetDpiForMonitor` | 指针恒为 null，DPI 退化成 `GetDeviceCaps(LOGPIXELSX)`——那是**系统** DPI 而不是**显示器** DPI，正是本节开头警告的"文字被裁掉"的根因 |
+
+  加载用 `LOAD_LIBRARY_SEARCH_SYSTEM32`（找不到再退回默认搜索顺序），
+  避免从可执行文件所在目录捡到伪造的 DLL。模块引用**故意保留**：返回的
+  函数指针可能活得比这次调用久，卸载 DLL 会让它悬空。
+
+### 2.5 视觉样式
+
+- `ApplicationOptions::visualStyles`（默认 `true`）是**真正生效**的开关。
+  `detail::VisualStylesEnabled()` 是唯一的判定入口，每个控件问它，而不是
+  各自决定。
+
+- `true`：`detail::UseModernVisualStyle()` 调 `SetWindowTheme(h, L"Explorer")`，
+  让 ListView / TreeView / TabControl / Toolbar / Rebar 用上 Explorer 主题。
+
+- `false`：调 `SetWindowTheme(h, L"")` 把控件**退出**主题。仅仅"不调用"
+  是不够的——链接了 comctl32 v6（通过 manifest）的进程里，控件是否带主题
+  由 OS 决定，SDK 不主动设置就等于保留了默认主题。
+
+- `ComboBox` 是**例外**：它**不**调 `UseModernVisualStyle`。在
+  `CBS_DROPDOWN[LIST]` 上调用 `SetWindowTheme` 会让下拉框不再绘制当前项
+  文本（`CB_GETCURSEL` 仍然正确，但 `GetWindowTextW` 返回空），用户看到的是
+  一个空白框。Explorer 风格的 combo 本来就不受支持，comctl32 v6 用的是
+  系统原生样式——不调用正好就是这个效果。
+
+### 2.6 拖放目标
+
+- `acceptFiles` 是**可运行时改**的公开字段，所以 `DragAcceptFiles` 必须能
+  两个方向都走。
+
+- `Widget::SyncAcceptFiles()` 是唯一的权威：带 `acceptFilesApplied_` 缓存，
+  只在状态**真的变了**时才发消息，语义和 `visibleApplied_` 一样。它挂在
+  `SyncPosAndEnable()` 里，所以每个控件每次同步都会更新。
+
+- 之前只调用过 `DragAcceptFiles(hwnd, TRUE)`（创建时和运行时添加控件时），
+  从来没有 `FALSE`。所以运行时把 `acceptFiles` 置 false 之后，控件**仍然**
+  在 shell 那边注册着：鼠标移上去还是"可以放这里"的光标，Explorer 还是会
+  把 `WM_DROPFILES` 送过来，只是 SDK 因为读到 flag 是 false 而丢弃——一个
+  看起来像死掉但还在接手的拖放目标。
+
+- `WM_DROPFILES` 的 `HDROP` **每条出口都要 `DragFinish` 一次**。转发的路径
+  里，`DragFinish` 在所有判断之前执行：早退分支（控件没注册、处理器已
+  disconnect）原来直接 `return`，句柄就漏了。
+
+### 2.7 每个控件的同步只有一条路
+
+`Widget::SyncPosAndEnable()` 是**唯一**把控件自身状态推到原生窗口的地方，
+它做四件事：位置（`SetWindowPosDip`）、`enabled`（`EnableWindow`）、
+`visible`（`SyncOwnVisibility`）、`acceptFiles`（`SyncAcceptFiles`）。
+
+- **不要手写其中的一部分。** 曾经有三个控件各自手搓，每个都漏了不同的
+  一项，而且因为漏得静默，很久都没被发现：
+
+  | 控件 | 手写的东西 | 漏掉的 |
+  |---|---|---|
+  | `IpAddress_` | `SetWindowPosDip` + `SyncOwnVisibility` | `enabled`、`acceptFiles` |
+  | `ScrollView_` | 自己摆 `viewport` / `bar` | `enabled`、`acceptFiles` |
+  | `ComboBox_` | `SetWindowPosDip` + `EnableWindow` + `SyncOwnVisibility` | `acceptFiles` |
+
+  后果是 `ip->enabled = false` 之后四个八位组照样能打字，`sv->enabled =
+  false` 之后滚动区照样能点。
+
+- `ScrollView` 是**唯一的结构性例外**：它没有自己的 `hwnd`，`viewport` 和
+  `bar` 是挂在它**父窗口**下的兄弟窗口，所以通用遍历和
+  `SyncPosAndEnable()` 都够不到它们。它走 `ApplyVisible()`，由那个函数把
+  `visible` / `enabled` / `acceptFiles` 一起推给两个窗口。这里**故意不用
+  缓存**：它只在 `OnSync` 和容器的显示/隐藏时跑，无条件重发更简单，也不
+  会和 TabControl 的显示隐藏争夺状态。
+
+### 2.8 每窗口状态不能跨窗口传播
+
+`Application::hwnds` 是**整个 Application** 的映射（每个窗口的每个控件都在
+里面）。任何"每窗口"的东西拿它当遍历范围都是错的。
+
+- `WM_DPICHANGED` 原来把 `owningWin->windowFont` 发给 `app->hwnds` 里的
+  **全部** HWND。两个窗口在不同 DPI 的显示器上时，拖动**一个**窗口会让
+  **另一个**窗口的控件也被换字体——而且换之前那个 `windowFont` 已经被
+  `DeleteObject` 了，于是另一个窗口的控件握着一个**悬空的 HFONT**。
+
+- 现在统一走 `Application::applyFontToWindow(Win&)`，范围是那棵树的
+  `WalkDeep`。所有要应用 `Win::windowFont` 的地方都必须走它。
+
+- 布局用的 `detail::g_dpiScale` 是**线程级**的，但它表示的是**当前正在处理的那个
+  窗口**的缩放，不是进程常量。`detail::DpiScaleScope` 在进入某个窗口的
+  布局 / 同步 / 消息处理时把该窗口的 scale 装进去，离开时恢复原值。
+
+  ```cpp
+  // layoutRoot / syncAll / AppWndProc 三处入口都这样做
+  detail::DpiScaleScope dpiScope(Application::ScaleOf(w));   // w.dpi / 96.0
+  ```
+
+  为什么需要它：`g_dpiScale` 以前只由 `Window::show` 和 `WM_DPICHANGED`
+  写，所以它描述的是"最后改过 DPI 的那个窗口"。之后**任何**窗口的布局都
+  用那一个值——笔记本 + 外接屏（两个不同 DPI）时，稀疏屏上的窗口会按稠密
+  屏的倍数布局，控件物理尺寸就错了，而且 DIP↔px 的往返会自相矛盾。
+
+  用作用域装/卸是最小改动：布局引擎和所有 `OnSync` / `OnArrange` /
+  `OnWin32Message` 里那几百处 `detail::Scale()` 调用一个字都不用改，只是
+  读到的值永远属于当前正在处理的窗口。
+
+  嵌套是安全的：每个作用域恢复它进来时看到的值。`WM_DPICHANGED` 需要在
+  自己的处理函数里重新布局，正好依赖这一点。
+
+- `WM_DPICHANGED` 里**不要**再写 `detail::g_dpiScale`。`owningWin->dpi` 是
+  每窗口的权威值，外层作用域已经装好了**变化前**的 scale（`oldScale` 正好
+  用它换算建议矩形），而 `layoutRoot` / `syncAll` 会各自按**新**的
+  `owningWin->dpi` 重新装一次。手写全局赋值会被作用域的析构还原掉，等于
+  没写，还容易让人误以为它是有效路径。
+
+### 2.9 `cursor` 的解析
+
+`WM_SETCURSOR` 要找到**指针底下最深的那层**控件，而不是顶层窗口的直接
+子窗口。
+
+- `ChildWindowFromPointEx` 是**浅层**的：只返回直接子窗口，不往下钻。用它
+  从顶层窗口找，永远只能拿到第一层容器（GroupBox / ScrollView / Pager），
+  嵌在里面的控件的 `cursor` **完全不可达**。实测：从顶层命中返回 GroupBox
+  （`cursor = 0`），而指针底下的 Label 在下面两层、`cursor = IDC_ARROW`。
+
+- 现在用 `WindowFromPoint`（会递归到真正的叶子）再**向上**走父链，取最近的
+  一个 `cursor != 0` 的控件。向上继承是控件库该有的行为：容器设了 cursor
+  就覆盖它的整个 body。
+
+- 遍历**从接收者自己开始**。`WM_SETCURSOR` 是送给"光标所在的那个窗口"的，
+  BUTTON / EDIT 这类控件自己处理 HTCLIENT，消息根本不会到顶层窗口。只从
+  `hWnd` 的**下面**开始找会把这个控件本身跳过去。
+
+### 2.10 控件属于哪个窗口：`topHwnd_`
+
+`Application::relayout(Widget*)` 要先回答"这个控件属于哪个窗口"，才能跑那
+个窗口的布局。
+
+- 以前是遍历**每个**窗口的树用 `WalkDeep` 找地址匹配：O(窗口数 × 控件数)。
+  而 `relayout` 在**每次内容变化**时都会跑（`SetText`、勾选框状态、items
+  编辑），所以这个代价是常驻的。
+
+- 现在 `Widget::topHwnd_` 在 `registerHWND` 时用 `GetAncestor(h, GA_ROOT)`
+  记下顶层句柄，查找退化成 O(窗口数) 的句柄比较。实测（2 窗口 × 300 控件，
+  目标在第二个窗口）：**0.001 µs/call vs 15.5 µs/call，约 13000 倍**。
+
+- **fallback 保留**：`topHwnd_` 为空时（控件在 Application 之外创建，或句柄
+  早于这个字段存在）回退到原来的树搜索，并在找到后把字段补上。正确性不换
+  性能。
+
+- `topHwnd_` 的生命周期和 `owner_` 一致：`unregisterHWND` 和
+  `~Application` 都会清空它。HWND 会被 Windows 回收再分配给无关窗口，留着
+  它会让 `relayout` 匹配到别人的 `Win`。
+
+### 2.11 滚轮命中：先按窗口矩形收窄
+
+`Application::scrollViewAtPoint()` 决定滚轮落到哪个 ScrollView。它按**窗口**
+遍历，每个窗口全树 `WalkDeep`。多窗口程序里，绝大多数窗口都不可能包含答案。
+
+- 收窄用的必须是一个**超集**判断，不能是精确判断，否则会漏掉正确答案：
+
+  - 有 `focus` 句柄时，`GetAncestor(focus, GA_ROOT)` 精确指出所属窗口（一条
+    父链查询，~224 ns）。
+  - 有屏幕坐标时，用 `GetWindowRect` 过滤：viewport 一定在窗口矩形内，所以
+    「矩形含点」是真实答案的超集。两个顶层窗口重叠时两个都扫，「最深者胜」
+    仍然和旧的全局扫描结果一致。
+
+- **`WindowFromPoint` 被否掉了**：它做实打实的 z-order 命中测试，实测
+  **~6.4 µs**，比它想省下的全树遍历（1–8 µs）还贵，小窗口上是负优化。
+
+- 收窄后仍保留全量 fallback：点不在任何窗口内、或 `focus` 不属于本
+  Application 时，退回原来的全局扫描。正确性永远不依赖收窄的准确性。
+
+- 实测（点落在最后一个窗口的 viewport 内）：8 窗口 3.6x、16 窗口 7.4x，各控件
+  规模下一致。2 窗口时约 1x（收窄本身也有固定开销，窗口太少时不划算但也无害）。
+
+- 探针 `probe_scrollview_lookup` 把每个用例都和一份独立实现的**全量扫描**结果
+  对照，确保收窄只改性能、不改答案。
+
+### 2.12 注册用的句柄不总是 `hwnd`
+
+`Widget::registeredHwnd_` 记录**注册时实际用的那个 HWND**，它不一定等于
+`hwnd`。
+
+- ScrollView 没有自己的窗口：`viewport` 和 `bar` 都挂在它的父窗口下。为了能
+  收到 `WM_VSCROLL`，它调用 `registerHWND(this, bar)` 把**滚动条**登记成
+  自己的路由入口。这时 `sv.hwnd` 是 `nullptr`。
+
+- 所以 `~Widget` 里不能写 `if (owner_ && hwnd) unregisterHWND(hwnd)`：对
+  ScrollView 来说 `hwnd` 为空，这条判断会让它**永远不注销**，`hwnds` 和
+  `widgetOf` 里就永久留着一个指向已释放对象的 `Widget*`。
+
+- 后果不是立刻崩，而是延迟的、非确定性的堆损坏：`~Application` 扫这两个表
+  时写穿悬空指针，NT 堆检查器报
+  `Free Heap block ... modified after it was freed`。这类 bug 极难定位，所以
+  探针 `probe_widget_unregister` 专门钉住它。
+
+- 修法：`~Widget` 改用 `registeredHwnd_`，`unregisterHWND` / `~Application`
+  一并清空。
+
+**顺带修掉的一个既有 UAF**：`~Application` 里那段「把每个 widget 从
+Application 上摘下来」的循环必须在 `DestroyWindow` **之前**跑。反过来（先销毁
+窗口再扫表）会写已释放的 widget —— `hwnds` 的条目数并不等于「还活着的 widget
+数」，容器即使没有自己的窗口也会登记。探针覆盖了两种析构顺序，包括
+`Application` 先于 `Window` 销毁（合法但不直观的写法）。
 
 ---
 
@@ -290,6 +516,37 @@ SDK 只认**真正发生变化的那一条**：新状态里带 `LVIS_SELECTED`�
 `LVIS_SELECTED` 和 `LVIS_FOCUSED`，不会碰这两个位——否则应用标记为
 「剪切」的行一被选中，标记就消失了。
 
+#### TreeView 的同一套规则
+
+`TreeView` 遵守同一份契约，机制也一样：
+
+| 调用 | 原生动作 | 是否发 `onSelect` |
+|---|---|---|
+| 用户点击 / 键盘 | — | **发** |
+| `Select(h)` | `TVM_SELECTITEM` | **不发** |
+| `RemoveNode(h)` | `TreeView_DeleteItem` | **不发** |
+
+这三个动作都会让控件发 `TVN_SELCHANGED`。`TVM_SELECTITEM` 是**同步**
+发通知的，所以 `Select()` 早先是「程序改选中 → 应用收到一次点击事件」，
+直接违反上表。`RemoveNode` 删掉当前选中节点时，控件自己把 caret 挪到
+邻居上，也是一次通知。两者都用 `suppressSelectNotify` 屏蔽掉回声。
+
+#### 屏蔽标志要**保存并恢复**，不是清零
+
+```cpp
+const bool wasSuppressed = suppressSelectNotify;
+suppressSelectNotify = true;
+::SendMessageW(hwnd, TVM_SELECTITEM, TVGN_CARET, (LPARAM)h);
+suppressSelectNotify = wasSuppressed;     // ← 不是 = false
+```
+
+清零在**嵌套**时是错的。最常见的嵌套形状是「用户点了某个节点，handler
+顺手把选中挪到别处」（比如点到分组标题就跳到第一个子项）：内层 `Select()`
+返回时把标志清成 `false`，外层那次调用的回声于是被当成用户操作报出去。
+
+`ListView_` 从头就是这么写的（`SetSelectedIndex` / `SortRows` 都是
+save/restore），`TreeView_` 原来清成 `false`，两边不一致；现在统一。
+
 ---
 
 ## 4. 布局
@@ -310,6 +567,13 @@ virtual void  OnArrange(Rect final);      // 写入 bounds_
 1. `GetClientRect` 拿到**物理像素**，除以 `g_dpiScale` 换回 DIP。
 2. 为 overlay 预留空间：菜单条 20 DIP、Toolbar/Rebar 从顶部、Statusbar
    从底部。这些预留同样在 DIP 空间里算。
+
+   **overlay 必须 arrange，不能只 measure。** 原生 statusbar 会在
+   `WM_SIZE` 里把自己贴到底部，所以窗口位置看着是对的——但它的
+   `bounds_` 一直是 `(0,0,0,0)`，而部件的右边界数组（`SB_SETPARTS`）
+   正是从 `bounds_.w` 算出来的。宽度为 0 时，所有「自动宽度」的部件都
+   落到 `rest = 0 - edge`，被夹到 1 像素。三个部件、第一个声明宽度的
+   情形下，中间那块直接塌成一条线。
 3. 遍历控件树 measure → arrange。
 4. 收集容器 body 的 arrange 任务（`GroupBox` / `TabControl` / `Pager`），
    在最后统一执行——容器 body 的坐标是**容器本地**的。
@@ -337,11 +601,77 @@ measure 和 arrange **共用同一个 sizer**（`detail::GridSizer::Resolve`）�
 并且在分配前先扣掉 `spacingX`/`spacingY` 的间隙预算、最后按比例 clamp。
 两个 pass 不可能得出互相矛盾的结论。
 
+`Grid` 的 measure 和 arrange **还共用同一次单元格解析**
+（`detail::ResolveGridCells`）：调用方给的 `(col, row, colSpan, rowSpan)`
+先被解析成「这个控件实际占了哪几个格子」，两个 pass 再拿同一份答案。
+这一步是必须的，因为格子的归属规则有优先级：
+
+1. 请求的格子超出网格范围 → 控件不参与这个网格（被跳过）；
+2. 请求的格子已被占用 → 控件移到**第一个空闲格子**（按行优先从左上扫）；
+3. span 撞上已占用的格子 → span 被**截断**成实际能拿到的格子；
+4. 网格已满（找不到任何空闲格子）→ 控件保留它请求的格子，
+   与占位者**重叠**。
+
+第 4 条是关键：控件**绝不会被静默丢弃**。被丢弃的控件永远不会被
+arrange，于是保留 2×2 的默认矩形——不可见、点不到，而和它重叠的控件
+还会长大盖住它。重叠至少是**看得见**的错误，调用方能发现；不可见
+的错误只会让人以为 UI 坏了。
+
+第 2 条和第 4 条如果各算各的，measure 和 arrange 就会描述**两个不同的
+网格**：measure 按请求的格子给行分配高度，arrange 却把控件放到了另一个
+格子——控件就落进一个高度为 0 的行里。共用一份解析结果消灭了这种分歧。
+
 容器 chrome 的度量值（GroupBox inset、TabControl body rect 等）是
 `detail::` 里的**单一常量**，measure / arrange / `layoutRoot` 三处读同一个值，
 不会各自漂移。
 
-### 4.3 尺寸约定
+### 4.3 容器 body 的 sync 归属
+
+`syncAll()` 每帧跑两个 pass：
+
+| pass | 用的遍历 | 作用 |
+|---|---|---|
+| `OnSync` | `WalkDeepSync` | `SetWindowPos` + 状态消息 |
+| `OnAfterSync` | `WalkDeep` | tab body 可见性等「必须最后赢」的事 |
+
+两者唯一的差别：**`WalkDeepSync` 不进 `ScrollView::body`**。
+
+原因是归属权。普通容器（GroupBox / TabControl / Pager / Rebar）的 body 由
+遍历负责，所以它们的 `OnSync` **不许**再自己走一遍 body——否则每个 body
+控件每帧被 sync 两次。ScrollView 是例外：它的 `OnSync` 把整个 body 的
+sync 包在一个 `BeginDeferWindowPos`/`EndDeferWindowPos` 批次里，为的是让
+子控件**原子地**一起移动（逐个移动会被 Win32 的增量重绘抓到中间状态，
+表现为滚动条残影和整窗闪烁）。所以 ScrollView 的 body 归它自己管，遍历
+到它就停。
+
+`OnAfterSync` 用的是完整 `WalkDeep`：可见性必须**每个控件都收到一次**，
+包括 ScrollView 的 body。
+
+### 4.4 `visible` 的唯一出口
+
+`visible` 是 `Widget` 上的公开字段，语义是「下一次 sync pass 生效」。
+把标志推给原生窗口只有两条路，二者都汇到 `SyncOwnVisibility()`：
+
+| 情况 | 调用 |
+|---|---|
+| 控件在自己的 `bounds_` 上、有单个 hwnd | `SyncPosAndEnable()`（内部已调用） |
+| 控件自己摆放别的窗口（复合控件 host、无自有 hwnd） | `SyncOwnVisibility()` |
+
+**跳过这两者就等于丢掉 `visible`。** `ComboBox_` 和 `IpAddress_` 曾经
+手写 `SetWindowPosDip` + `EnableWindow` 而不走 `SyncPosAndEnable`，结果
+`visible = false` 时布局引擎不给它空间，原生窗口却还留在屏幕上盖住邻居。
+
+`ScrollView_` 更特殊：它没有自有 hwnd，只有 `viewport` 和 `bar`。它重写
+`ApplyVisible(bool)`（容器驱动的那条路），并在自己的 `OnSync` 末尾调用
+`ApplyVisible(true)`，因为否则只有「在 TabControl 里」这一种情况会应用
+可见性——不在 TabControl 里的 ScrollView 完全忽略 `visible = false`。
+
+顺序上不冲突：`ScrollView::OnSync` 先按自己的 `visible` 显示，随后
+TabControl 在 `OnAfterSync` 里按「哪个页被选中」再覆盖一次，后者赢。
+
+---
+
+### 4.5 尺寸约定
 
 - `fixedWidth` / `fixedHeight` 定义在 **基类 `Widget`** 上，所以每个控件
   （包括容器）都能用。只有一个真源。
@@ -357,7 +687,7 @@ measure 和 arrange **共用同一个 sizer**（`detail::GridSizer::Resolve`）�
   `OnArrange`）都必须经由这两个访问器读取尺寸，直接读裸字段会把两种
   单位混在一起，导致控件被缩放两次或一次都没缩放。
 
-### 4.4 伸缩（flex）
+### 4.6 伸缩
 
 `setFlexGrow(ratio)` / `setFlexGrowY(ratio)` 按**比例**分配剩余空间，
 所以 `1 : 3` 会让一个控件拿到约三倍。
@@ -374,7 +704,7 @@ extra = freeSpace * (child->growX_ / totalGrow);
  悄悄覆盖 `fixedWidth`——同一行里的两个滚动条都被撑满，然后盖住下面
 的内容。
 
-### 4.5 溢出收缩
+### 4.7 溢出收缩
 
 容器的高度不够时，VStack 会分三轮收缩子控件：
 
@@ -385,7 +715,7 @@ extra = freeSpace * (child->growX_ / totalGrow);
 之所以要区分前两轮：几乎所有控件的 `OnMeasure` 都会设 `minH_ = prefH_`，
 所以"收缩到声明的最小值"其实是一个空池，什么也压不下去。
 
-### 4.6 ScrollView
+### 4.8 ScrollView
 
 - `body` 是被滚动的内容，`viewport` 是一个普通的 `STATIC` 窗口，负责承载
   和裁剪 body 子控件。它**不是**滚动条。
@@ -404,7 +734,47 @@ extra = freeSpace * (child->growX_ / totalGrow);
 - 滚动偏移在**所有**可能改变它的路径上都做 clamp（`scrollTo()`），
   而不只是 `OnArrange`——后者只在布局变化时才跑。
 
-### 4.7 滚动条的配色
+#### 滚轮方向：两条轴的正负号**不一样**
+
+Win32 的滚轮 delta 正负号很容易弄反，这里写死契约：
+
+| 消息 | delta > 0 的含义 | 浏览器行为 |
+|---|---|---|
+| `WM_MOUSEWHEEL` | 滚轮**远离**用户（向上滚） | 往文档**顶部**走，offset **减小** |
+| `WM_MOUSEHWHEEL` | 滚轮向**右**倾 | 往**右**走，offset **增大** |
+
+所以竖直轴要**取反**，水平轴**不取反**——两条轴不是镜像关系。原来
+直接把 `notches` 加进 `scrollBy`，结果是「向下滚，内容往上跳」，用户
+读作「滚轮反了」。
+
+#### 水平 ScrollView 必须按**内容宽度**量 body
+
+竖直和水平两条轴都是「滚动轴」，量 body 时都必须**不受视口约束**：
+
+`contentW_` 是用 `body->OnMeasure()` 的返回值算出来的，而 `OnArrange` 的
+shrink pass 又**按 `contentW_`** 决定要不要压缩子控件。如果按视口宽度去
+量 body，bug 会串成一条链：
+
+1. body 是一个 `HStack`，它在视口宽度内排布 → 溢出 → shrink pass 把
+   每个按钮**等比压扁**，一行 12 个按钮变成挤成一团的窄条；
+2. `HStack` 报回的宽度就是视口宽度 → `contentW_ == pageW` →
+   `maxScrollX() == 0` → 根本**没有东西可滚**。
+
+现在 `measureW` 在 `horizontal` 时给 `parentWidth * 8`（和竖直轴的
+`parentBudget * 8` 同一套思路），`OnArrange` 也用 `contentW_` 而不是
+`pageW_` 去重排 body。
+
+#### `HStack::OnMeasure` 必须返回 `prefW_` 而不是 `minW_`
+
+`minW_` 是**故意**设为 0 的——溢出时允许被压。但 measure 的返回值是父
+容器（以及上层任何 `ScrollView`）记下的「自然尺寸」，返回 0 等于宣称
+「我这个 HStack 宽度是 0」。
+
+上一条 bug 的直接诱因就是这里：`HStack` 量出宽度 0 → `contentW_ = 0` →
+比视口还小 → 判定「没东西可滚」。`VStack` 返回的是 `{ minW_, prefH_ }`
+且 `minW_ = prefW_`，所以竖直方向没暴露；水平方向一测就现形。
+
+### 4.9 滚动条的配色
 
 Win32 的 `SCROLLBAR` 类控件（不走 comctl32 主题化）**用 `WM_CTLCOLORSCROLLBAR`
 返回的刷子画轨道**，而滑块和两端的箭头按钮用系统按钮面色（`COLOR_BTNFACE`）。
@@ -561,7 +931,108 @@ struct Widget {
 批量添加（`Add(a, b, c)`）只触发**一次**布局，而不是三次——否则往
 一个可见树上加 N 个控件要对整个窗口跑 N 遍 measure/arrange/sync。
 
-### 6.3 控件清单
+### 6.3 多窗口、owner 与模态对话框
+
+一个 `Application` 可以持有**多个**顶层窗口。每次 `show()` 都会
+`CreateWindowExW` 出一个新的 `WS_OVERLAPPEDWINDOW`，父窗口传 `nullptr`。
+
+```cpp
+Window main;  main.content  = std::move(root1);  main.show(app);
+Window popup; popup.content = std::move(root2);  popup.show(app, main.hwnd());
+```
+
+#### owner 关系
+
+`show(app, owner)` 的第二个参数直接作为 `CreateWindowExW` 的
+`hWndParent` 传入。对非 `WS_CHILD` 窗口，Win32 把这个值解释为
+**owner**（归属窗）而不是 parent（父窗口）：
+
+- 被归属窗永远浮在 owner 之上，不会被 owner 盖住
+- owner 最小化时它一起最小化
+- 不占任务栏按钮
+- owner 销毁时操作系统连带销毁它
+
+它**不是**子窗口——子窗口会被父窗口的客户区裁剪，永远无法浮到父窗口
+外面。`probe_multiwindow` 显式断言 `(GWL_STYLE & WS_CHILD) == 0` 和
+`GetWindow(h, GW_OWNER) == hOwner`，两者一起才把这件事钉住。
+
+#### 模态
+
+`showModal(app, owner)` 不只是禁用 owner，它跑一个**嵌套消息循环**，
+调用方在对话框关闭前不返回：
+
+```cpp
+int r = dlg.showModal(app, main.hwnd());   // 阻塞
+dlg.close(42);                             // 从回调里退出，r == 42
+```
+
+关键实现约束：
+
+- owner 用 `EnableWindow(owner, FALSE)` 禁用。**不能用
+  `EnableWindow` 的返回值判断它原先是否启用**——MSDN 说返回非零表示
+  之前是启用的，实测正好相反（启用状态下 `EnableWindow(h, FALSE)`
+  返回 0）。因此必须先 `IsWindowEnabled` 取值，否则 dialog 关闭后
+  owner 会一直灰着。
+- 循环的终止条件有两个，缺一不可：`state->closing`（`close()` 被调用，
+  立刻停）和 `IsWindow(self)`（窗口真的没了，覆盖 X 按钮、Esc、
+  Alt+F4 这些不经过 `close()` 的路径，以及 owner 被销毁时连带销毁
+  归属窗的路径）。只用标志位会在用户点 X 时死循环，只用 `IsWindow`
+  则会在 `close()` 之后多显示一帧。
+- 循环内吃到 `WM_QUIT` 说明主窗口在对话框背后被关掉了。此时要停止
+  pump 并**重新 PostQuitMessage**，否则外层 `Application::Run()`
+  会对着一个已死的应用继续跑。
+- 模态窗口用 `WS_POPUP | WS_CAPTION | WS_SYSMENU` +
+  `WS_EX_DLGMODALFRAME`，不是 `WS_OVERLAPPEDWINDOW`：对话框不该有
+  最小化按钮和任务栏按钮。它仍然是普通的 `GuiSdkWindow`（没有对话框
+  模板、不走 `IsDialogMessageW`）。
+
+#### 什么时候整个应用退出
+
+`WM_DESTROY` 只在**最后一个**顶层窗口消失时 `PostQuitMessage`。
+原来的规则是"任何顶层窗口销毁就退出"，这会让多窗口只能看不能用——
+点一下弹窗的 X，主窗口还活着，但消息循环已经收到 `WM_QUIT` 了。
+
+计数时必须**排除正在销毁的 hWnd 自己**：此刻 `IsWindow(hWnd)` 已经是
+FALSE，但它的 `Win` 条目还在 `app.windows` 里，算进去会让唯一一个
+窗口误以为还有别人活着，应用于是永远不退出。
+
+#### 析构时不能发 WM_QUIT
+
+`~Application` 销毁窗口同样会走到 `WM_DESTROY`。它 post 的 `WM_QUIT`
+属于**线程**的消息队列，不属于这个 `Application`，所以会活过析构并
+毒害同一线程上下一个 `Application`：它的消息循环立刻返回，模态循环
+还没显示就退出。`Application::shuttingDown` 标志就是为这个设的，
+析构期间不 post。
+
+> 这个问题是 `probe_multiwindow` 抓出来的：同一线程连续构造多个
+> `Application` 时，第二个开始所有检查全部失败。
+
+#### 生命周期：Window 可以比 Application 活得久
+
+`Window` 的可变运行时状态放在一个 `shared_ptr<WindowState>` 里，
+`Window` 对象和 `Application::Win` 各自持有一份。
+
+这不是过度设计，是两个真实的悬垂指针逼出来的：
+
+1. **WndProc 找不到 `Window` 对象。** `WM_CLOSE` 需要告诉
+   "某个 `Window`" 它正在关闭（模态循环在等这个信号），但
+   `Application` 只知道自己的 `Win` 条目。`Window` 挂在
+   `shared_ptr` 上，两边拿到的是同一个状态对象，谁先死都不影响对方。
+2. **`Window` 可能比 `Application` 活得久。** SDK 要求
+   `Application` 声明在 `Window` 前面，但反过来写是合法的 C++，
+   而且很容易写错。原来的 `Window` 持有一个指向
+   `Application::Win` 的裸指针，`Application` 一死它就悬垂。
+
+同样地，**控件树也不能比 `Application` 活得久**。`Widget::~Widget`
+要回调 `Application` 去注销自己的 HWND，而控件树是 `Window` 拥有的
+（也就是调用方拥有的）。`~Application` 因此必须把每个控件的
+`owner_` 清空，否则控件树析构时会对一个**已释放**的 `Application`
+调用 `unregisterHWND`，然后去访问它里面已经析构的哈希表。
+
+> 这两个问题都被 `probe_multiwindow` 的 "outliving the application"
+> 一节钉住了：先 `Application` 后 `Window` 的写法以前必崩。
+
+### 6.4 控件清单
 
 | 类别 | 控件 |
 |---|---|
@@ -573,7 +1044,7 @@ struct Widget {
 | 框架 | `Toolbar` `Statusbar` `Rebar` `Pager` `Animate` `MenuBar` |
 | 编辑器 | `RichEdit` |
 
-### 6.4 StockIcon
+### 6.5 StockIcon
 
 ```cpp
 enum class StockIcon { None, Info, Warning, Error, App, Question,
@@ -583,7 +1054,42 @@ Label{ Label::Options{ .icon = StockIcon::Info } }
 
 底层是 `LoadIconW(nullptr, IDI_*)`，不需要外部资源文件。
 
-### 6.5 Win32 字符串与回调的生命周期约定
+### 6.6 Image 的两种数据源
+
+```cpp
+Image{ Image::Options{ .filePath = L"C:\\pic.png" } };   // 磁盘文件
+Image{ Image::Options{ .resourceName = L"IDB_LOGO" } };  // 编译进 exe 的资源
+```
+
+两条路最终都进 `gdiImage`，但解码方式不同：
+
+| 来源 | 走的路径 |
+|---|---|
+| `filePath` | `Gdiplus::Image::FromFile`，支持 PNG/JPEG/BMP/GIF/TIFF，**带 alpha** |
+| `resourceName` | `detail::LoadBitmapResource` → `CreateDIBitmap` → `Gdiplus::Bitmap::FromHBITMAP`，**不带 alpha** |
+
+`filePath` 优先：两者都设时用文件。
+
+资源这条路有个必须注意的格式细节：**RT_BITMAP 资源不是 .bmp 文件**。
+资源里存的是裸的 `BITMAPINFOHEADER`（+ 调色板）紧跟像素位，也就是 .bmp
+文件在 14 字节 `BITMAPFILEHEADER` **之后**的部分。GDI+ 打不开这种无文件
+头的形态，所以 SDK 自己按文件格式的定义把两半拼回去（补文件头、按
+`biSize + 调色板` 算出 `bfOffBits`），再交给 `CreateDIBitmap`。
+
+调色板大小不能写死：`biClrUsed` 非 0 时用它，否则 `biBitCount <= 8` 时
+是 `2^biBitCount`，再否则为 0。头大小同理——旧资源可能是
+`BITMAPCOREHEADER` 或 v4/v5 头。
+
+`resourceName` 既可以写名字，也可以写**数字 ID 的十进制字符串**。
+`FindResourceW` 靠**指针类型**区分名字和 ID，所以数字形式必须由 SDK
+自己转成 `MAKEINTRESOURCEW`，否则会被当成字面量名字 `"1"` 去找。
+
+`SetImageResource(name)` 会**立刻**加载。这一点重要：`OnCreate` 只跑
+一次，如果 setter 只记下名字而不读资源，那它在活控件上就是个纯空操作
+——记了名字、清掉了画面、资源永远不读。`SetImageResource(L"")` 则是
+清空。
+
+### 6.7 Win32 字符串与回调的生命周期约定
 
 Win32 控件对「谁来持有这份数据」的处理并不统一。SDK 按下面三类处理，
 所有控件都遵守同一套规则：
@@ -670,3 +1176,243 @@ g++ -std=c++20 -Wall -Wextra -fsyntax-only -I. your_app.cpp
 - 改动涉及布局或控件生命周期时，用真实窗口跑一遍比读代码可靠：把控件树
   打印出来（`detail::TraceEnabled()`）比对 measure/arrange 的矩形，比
   注释更能说明问题。
+- `run_probes.bat` 跑全部回归探针。探针分两类：
+
+  * 纯逻辑探针（无窗口）：绑定/信号/排序/树操作等，直接调 SDK 的模型层。
+  * 真窗口探针（`Application` + `window.show()`）：布局、原生控件交互、
+    通知回声。**这类不能靠读代码验证**——原生控件的行为（statusbar
+    自己贴底、listview 的通知突发、`TVM_SELECTITEM` 同步发通知）只能
+    实测出来。
+
+  * 边界值探针：针对「定长缓冲」类缺陷（§15）。这类缺陷只在超过阈值时
+    出现，所以探针必须贴着阈值测（511 / 512 / 513），而不是只测一个
+    「足够长」的值。`probe_treeview_long_label` 就是按这个形状写的。
+
+  需要二进制输入的探针（`probe_image_resource`）额外链接 `windres`
+  编出来的 `.res`，由脚本单独处理。
+
+- **工具本身也要有回归**。`tools/embed_manifest.exe` 属于构建链，它写坏
+  一版 PE 会让所有样例和探针一起失效，所以它有专门的探针
+  `probe_manifest_inject`：链接一份具名 + 一份数字 ID 的 `RT_BITMAP`，
+  再用 `FindResourceW`（而不是自己重写的解析器）确认注入 manifest 之后
+  两份资源都还在、字节没变。脚本里连注两次，同时验证**幂等性**——注一次
+  长一节是这条链最容易出现的退化。
+
+## 11. 应用清单（manifest）注入
+
+ComCtl32 v6 的类（`ReBarWindow32`、`SysIPAddress32`、`SysLink`、
+`SysPager`）只存在于 v6 分支，而进程绑定哪一版 `comctl32.dll` 完全由
+**嵌入 exe 清单**里的 `dependentAssembly` 决定。没有清单 = 静默退回
+v5.81：控件变 Win95 灰、上述类根本不注册（`CreateWindowEx` 返回
+NULL，且 `GetLastError` 往往还是 0）。
+
+清单可以链接期注入（`windres gui.rc` 后一起链接），也可以后置注入
+（`embed_manifest.bat`）。后置注入因为 GNU `objcopy` 无法重写 PE 资源
+目录，由 `tools/embed_manifest.cpp` 自己做：解析 PE → 收集原有资源树
+→ 替换 `RT_MANIFEST`/id 1 → 重建整个 `.rsrc` → 追加到文件尾并改节头。
+
+重建资源树时有几个**必须**做对、错了就静默丢资源的点：
+
+| 层 | 条目 `OffsetToData` 的含义 | 写错的后果 |
+|---|---|---|
+| 根（type 层） | `0x80000000 \| 子目录在本段内的偏移` | 资源全丢 |
+| name 层 | 同上 | 资源全丢 |
+| **language 层** | **`ResDataEntry` 在本段内的偏移** | 资源全丢 |
+| `ResDataEntry::OffsetToData` | **镜像 RVA**（全树唯一的 RVA） | 资源全丢 |
+
+两个曾经踩过的坑，现在都在代码里写明了：
+
+1. **树只有三层**（type → name → language），
+   language 条目**直接**指向 `ResDataEntry`。多插一层「language 目录」
+   会让树变成四层，`objdump` 会报 `Corrupt .rsrc section detected!`，
+   Windows 加载器则直接拒绝加载（*不是有效的 Win32 应用程序*）。
+2. language 条目的偏移是**相对资源段起点**的，不是 RVA。早期版本按
+   RVA 处理（还加了 `offset < secRva` 就 `continue` 的过滤），于是
+   **一个叶子都收集不到**，重建出来的段里只剩新清单，exe 原有的图标、
+   位图、版本信息全部消失。
+
+具名资源（`PROBE_BMP BITMAP ...`）的 key 是**字符串**不是整数。把名字
+哈希成假 ID 会让 `FindResourceW(L"PROBE_BMP", ...)` 永远找不到它——所以
+`ResName` 保留 `named`/`id`/`str` 三元信息，名字原样写回。
+
+重建后的段往哪写也不能随便：
+
+- 每次都「追加到文件末尾」→ 重复注入会把文件撑到无穷大。
+- 每次都「截断到最后一个节的 raw 末尾再写」→ MinGW 把 **COFF 符号表**
+  放在节数据之后，COFF 头里的 `PointerToSymbolTable` 是绝对文件偏移，
+  截在那里会让它以越界收场。此时 exe **照样能运行**（加载器不读 COFF
+  符号表），但 `objdump`/`editbin` 一律报 *file format not recognized*。
+
+所以只在「当前 `.rsrc` 的 raw 数据正好是文件尾部」（即本工具上一次的
+输出形态）时原地回收，其它情况一律追加，中间夹着的符号表/调试信息
+原样保留。这条已经进回归：探针跑完注入后额外用 `objdump -f` 验一遍
+PE 头是否仍然完整。
+
+
+## 12. 模型字段 ↔ 原生控件的单向回写
+
+控件上的公开字段（`value`、`selectedIndex`、`visible`…）是 SDK 的**模型**。
+模型要生效只有两条路：调用 setter，或者等下一次 OnSync 把它推给原生
+控件。README 只对 `visible` 明说了「下次 sync 生效」，但这条对每个两
+侧控件都成立（§3.6）。
+
+于是 `OnSync` 有一个不能省的义务：**模型说什么，控件就得显示什么——两个方向都要**。
+只写一个方向的 `OnSync` 会让模型的一半取值变成只写字段。
+
+| 控件 | 曾经的写法 | 后果 |
+|---|---|---|
+| `DateTimePicker` | `if (value.wYear) SetSystemtime(...)` | 判断条件正是被清空的字段，`value = SYSTEMTIME{}` 永远推不下去；`Clear()` 只给控件发 `GDT_NONE` 却不改模型，下一次 sync 把旧日期写回来 |
+| `MonthCalendar_` | `OnSync` 只调 `SyncPosAndEnable()`；`OnCreate` 只应用 range | `value` 从未进入控件，`Options{ .value = ... }` 是空操作，日历停在今天 |
+
+正确的形态是**读回再比**：
+
+```cpp
+SYSTEMTIME cur{};
+SendMessageW(hwnd, MCM_GETCURSEL, 0, (LPARAM)&cur);
+if (SameDay(cur, value)) return;      // 已经一致 → sync 幂等
+SendMessageW(hwnd, MCM_SETCURSEL, 0, (LPARAM)&value);
+```
+
+三个要点：
+
+1. **幂等**。无条件重推会让每次 layout 都滚回选中月、重建日期文本，
+   和 `Hotkey` / `Slider` / `Progress` 里已经写明的那条代价一样。
+2. **两个方向都覆盖**。清空（`SYSTEMTIME{}` / `-1`）和设置同样重要，
+   守卫条件不能依赖「被清空的恰好是那个字段」。
+3. **setter 要同步模型**。`Clear()` 这种只发原生消息不改字段的写法，
+   在「`OnSync` 会重推模型」的前提下必然被回滚。
+
+
+## 13. 原生控件的「寻址方式」
+
+Win32 控件经常用**命令 id**（command id）而不是**下标**来指认一个子项。
+两者数值不同，把下标当 id 传过去，调用会静默地什么也没做。
+
+| 消息 | 寻址方式 |
+|---|---|
+| `TB_ENABLEBUTTON` / `TB_HIDEBUTTON` / `TB_CHECKBUTTON` / `TB_PRESSBUTTON` / `TB_ISBUTTONCHECKED` | **命令 id** |
+| `TB_GETSTYLE` | 下标 |
+| `ListView_SetItemState` | 行号（`-1` = 全部行） |
+| `Statusbar` 的 `SB_SETTEXT` | 部件下标（simple 模式下整条都是部件 0） |
+
+SDK 自己分配的 id 段（Toolbar 3000+、MenuBar 5000+、Statusbar 100-200）
+就是为了避开 0——而 0 恰好就是「第一个下标」。所以这两者**永远不相等**，
+把下标当 id 传是必然错的。
+
+Toolbar 是自己踩过的坑：`EnableButton(index, false)` 传的是下标，
+控件按 id 找按钮，3000 段里没有 0 这个 id，于是**每一次调用都是空操作**。
+
+还有一个更隐蔽的：状态位本身。真实的 Win32 值是
+
+```text
+TBSTATE_CHECKED 0x01   TBSTATE_PRESSED 0x02   TBSTATE_ENABLED 0x04
+TBSTATE_HIDDEN  0x08   TBSTATE_INDETERMINATE 0x10
+```
+
+**没有「disabled」这个位**——禁用就是「`TBSTATE_ENABLED` 被清掉」。
+SDK 自己定义了一个 `TBSTATE_DISABLED = 0x04`，而 0x04 正是 `TBSTATE_ENABLED`。
+于是「禁用」分支等于往一个已经置上的位上再 OR 一次，**什么也没变**：
+所有按钮都被创建成可用状态。
+
+两条合起来的效果是：`EnableButton()` 看起来生效（因为 setter 同时改了模型），
+但控件本身一直是可用的；等到下一次重建（插入/删除按钮）又被重新启用。
+
+教训有两条：
+
+1. **凡是「按 id 寻址」的消息，调用前先确认 id 和下标是不是同一个量纲。**
+   两者只要不是同一个基准函数，调用就是静默失败。
+2. **不要自己造 Win32 常量。** 缺的常量（MinGW 的 `<commctrl.h>` 确实缺 `TBSTATE_CHECKED`）可以补，但补的值
+   必须和 Win32 一致；造出一个「看起来对但其实是另一个常量」的值，比缺一个常量危险得多——
+   缺常量会编译报错，撞常量会静默出错。
+
+
+## 14. 消息参数的形状
+
+`lParam` 指向的结构必须和消息文档要求的**完全一致**。Toolbar 的 `TB_SETROWS`：
+
+```text
+wParam = MAKELPARAM(rowCount, fResize)
+lParam = pointer to a RECT (the toolbar's new bounding rectangle), or NULL
+```
+
+SDK 原来传的是 `(LPARAM)&rows`——一个 4 字节的 `int`。控件于是按 `RECT` 读 16 字节，
+**越界读了栈上相邻的内存**，同时拿到一个垃圾矩形。
+
+这类错误不一定会立刻崩：越界读到的往往还是合法的栈值，
+所以症状是「行数偶尔不对」，而不是崩溃。
+
+凡是 `lParam` 是「指向某个结构」的消息，传之前先确认结构的大小和字段。
+
+
+## 15. 「读回来再比」必须读到全
+
+控件的当前值要读回来做比较时，**读的长度必须是真的长度**。
+
+`GetWindowTextW(hwnd, buf, n)` 的语义是：最多复制 `n` 个字符，**包含结尾的
+NUL**。所以 `n = 512` 只能读到前 511 个字符，而且返回值就是 511——
+调用方如果按「读满了 = 内容更长」来判断，就必须再读一次。
+
+SDK 里 `Button` / `Label` / `Checkbox` / `Radio` 都用同一个 512 缓冲比较
+标题：
+
+```cpp
+wchar_t buf[512]{};
+GetWindowTextW(hwnd, buf, 512);
+if (text != buf) SetWindowTextW(hwnd, text.c_str());
+```
+
+标题超过 511 个字符时，`buf` 永远只是前 511 个字符，
+`text != buf` **永远成立**——于是每一次 sync 都会重写一次标题。
+而重写标题不是免费的：`SetWindowTextW` 会 invalidate 旧标题的墨迹矩形，
+这正是 §4 那个「标签中间有个洞」要避开的事。所以一个长标题的按钮，
+每次布局、每次缩放、每次 DPI 变化都会重画一次。
+
+正确形态是先问长度再分配：
+
+```cpp
+inline std::wstring WindowCaption(HWND h) {
+    const int len = ::GetWindowTextLengthW(h);
+    if (len <= 0) return {};
+    std::wstring s((size_t)len + 1, L'\0');
+    const int got = ::GetWindowTextW(h, &s[0], (int)s.size());
+    if (got <= 0) return {};
+    s.resize((size_t)got);
+    return s;
+}
+```
+
+同一条规则还适用于所有「读进定长缓冲」的路径：
+
+- `LVM_GETITEMTEXTW` 没有长度查询消息，只能**读满即视为截断、扩容重读**
+  （`FindRowInColumn` 原来用 512 缓冲，超过 511 字符的单元格找不到）；
+- `LB_GETTEXT` / `CB_GETLBTEXT` 同样没有长度参数，但有配套的
+  `LB_GETTEXTLEN` / `CB_GETLBTEXTLEN`，先用它们定尺寸；
+- `TVM_GETITEM` **连长度消息都没有**，所以唯一可用的信号就是读本身：
+  读回来正好填满缓冲区，说明可能被截断，必须扩容重读。
+  `TVN_ENDLABELEDIT` 的回写就走这条路（`detail::ReadTreeItemText`），
+  否则重命名一个超过 511 字符的节点，模型里会留下一个被截断的字符串；
+- `DragQueryFileW` 有同样的形状：先用一个空指针问长度，再用那个长度分配。
+  原来用 `MAX_PATH` 缓冲，路径一长就**整条消失**（调用失败，
+  `if` 体不执行，handler 收到的是一份更短的列表，且没有任何报错）。
+
+**凡是定长缓冲，容量必须是「最坏情况」而不是「典型情况」。**
+典型情况不会出错，所以这类缺陷在测试里根本看不见。
+
+### 15.1 截断是静默的
+
+截断不会报错——它只是让**模型里存的值和用户输入的值不一样**。这类缺陷
+有两个特征，使得它只能靠「边界值探针」发现：
+
+| 特征 | 后果 |
+|---|---|
+| 只在超过阈值时出现 | 用短名字测试永远看不到 |
+| 读回来的值**看起来是对的** | 前缀完全匹配，肉眼扫过去看不出问题 |
+
+所以凡是修「定长缓冲」这类缺陷，探针必须**贴着阈值**测：511 / 512 / 513，
+而不是只测一个「足够长」的值。`probe_treeview_long_label` 就是这么写的——
+它同时覆盖 800 字符（远超阈值）、511/512/513（阈值两侧）和 1024。
+
+还有一个反向陷阱：**空值不等于读取失败**。用户把标签清空时，提交的
+就是空字符串，那必须像别的编辑一样进模型。读回的辅助函数因此返回
+`bool`（读成功没有）而不是用空串表示失败——否则「清空」这个编辑会被
+当成「没读到」而丢掉。
