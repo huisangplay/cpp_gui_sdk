@@ -13,3 +13,4 @@ shots/*.png
 # Stray debug artifacts from ad-hoc probes
 tools/_*.exe
 tools/_*.txt
+tools/_*.log

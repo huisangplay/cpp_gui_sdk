@@ -3,10 +3,10 @@
 // `MenuBar::kindId` packs the menu index and the item index into one
 // command id:
 //
-//     int kindId(int mi, int ii) { return 5000 + mi * 100 + ii; }
+//     int kindId(int mi, int ii) { return IdBase + mi * IdStride + ii; }
 //
-// The stride of 100 means a menu with MORE THAN 100 ITEMS overflows into
-// the next menu's id range:
+// The stride used to be 100, so a menu with MORE THAN 100 ITEMS overflowed
+// into the next menu's id range:
 //
 //     kindId(0, 100) == 5000 + 0 + 100 == 5100
 //     kindId(1,   0) == 5000 + 100 + 0 == 5100   <- same id!
@@ -16,10 +16,12 @@
 // else happens.
 //
 // The ids are also sent to Win32 as the menu item's command id, which is
-// a UINT, so they must stay unique.
+// a UINT, so they must stay unique AND fit in the low word of a
+// WM_COMMAND's wParam.
 //
 // The probe checks that every (menu, item) pair in a menu with more than
-// 100 items gets a DISTINCT id.
+// 100 items gets a DISTINCT id. The word-boundary half of the id scheme
+// is covered by probe_menubar_id_range.
 #include "gui.hpp"
 #include <cstdio>
 #include <set>

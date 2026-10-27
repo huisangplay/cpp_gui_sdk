@@ -4749,12 +4749,45 @@ struct MenuBar_ : Widget {
     // the other.
     //
     // The whole id space has to stay inside a WORD: a WM_COMMAND carries
-    // the id in the low word of wParam, so an id above 0xFFFF would be
-    // truncated and would no longer match. The base plus the largest
-    // reachable id is well under that.
+    // the id in the low word of wParam, so an id above 0xFFFF is TRUNCATED
+    // on the way in and arrives as a different number.
+    //
+    // The old comment claimed "the base plus the largest reachable id is
+    // well under that" — which is only true for a modest number of
+    // top-level menus. With the 1000 stride, the 61st menu's first item
+    // already reached 65536, one past the limit:
+    //
+    //     kindId(60, 536) == 5000 + 60000 + 536 == 65536
+    //
+    // A truncated id does not just fail to match — it lands somewhere
+    // ELSE in the dispatch space. 65536 truncates to 0; 70000 truncates to
+    // 4464, which is INSIDE the toolbar's 3000+ range, so clicking a menu
+    // item would fire a toolbar button instead.
+    //
+    // So the id space is now sized to fit: the stride is 512, which holds
+    // 512 items per menu, and the number of top-level menus is capped so
+    // that the highest reachable id still fits in a WORD. The cap is
+    // enforced at menu-CREATION time, so an over-large menu is reported
+    // instead of silently mis-addressing its items.
     static constexpr int IdBase   = 5000;
-    static constexpr int IdStride = 1000;
-    int   kindId(int mi, int ii) { return IdBase + mi * IdStride + ii; }
+    static constexpr int IdStride = 512;
+    // The highest id the scheme may hand out. 0xFFFF is the WORD limit;
+    // the cap leaves a margin so the ids stay clear of the top of the
+    // range even if a future change adds an id range above the menus.
+    static constexpr int IdLimit  = 0xFF00;
+    // The number of top-level menus the id space can address.
+    static constexpr int MaxMenus = (IdLimit - IdBase) / IdStride;
+    // The number of items one menu may hold.
+    static constexpr int MaxItems = IdStride;
+    // The command id of the item at (menu index, item index), or -1 when
+    // the pair is outside the addressable space. A -1 id means "this item
+    // cannot be addressed" — the caller must not create it.
+    static int kindId(int mi, int ii) {
+        if (mi < 0 || ii < 0) return -1;
+        if (mi >= MaxMenus || ii >= MaxItems) return -1;
+        const int id = IdBase + mi * IdStride + ii;
+        return (id <= IdLimit) ? id : -1;
+    }
 };
 using MenuBar = MenuBar_;
 
@@ -6611,6 +6644,20 @@ inline Application::~Application() {
 }
 
 inline void Application::registerHWND(Widget* w, HWND h) {
+    if (!w || !h) return;
+    // Registering the SAME widget twice (a container that owns a window of
+    // its own and later registers a child) must not leave the first handle
+    // behind in `widgetOf`. The map is keyed by handle and holds a Widget*,
+    // so a stale entry is a live pointer to a widget that may already have
+    // dropped that handle — and the next message routed to the stale handle
+    // would be dispatched to it.
+    //
+    // Unregister the previous handle for this widget first, so exactly one
+    // handle maps to the widget at any time.
+    auto prev = hwnds.find(w);
+    if (prev != hwnds.end() && prev->second != h) {
+        widgetOf.erase(prev->second);
+    }
     hwnds[w] = h;
     widgetOf[h] = w;
     // Remember the owner so the widget can unregister itself when it is
@@ -6637,16 +6684,31 @@ inline void Application::registerHWND(Widget* w, HWND h) {
     auto it = widgetOf.find(h);
     if (it != widgetOf.end()) {
         Widget* w = it->second;
-        hwnds.erase(w);
+        // Only drop the widget's forward mapping if it still points at THIS
+        // handle. A widget that registered a second handle after this one
+        // (see registerHWND) now maps to that newer handle, and erasing
+        // `hwnds[w]` unconditionally would drop the live mapping too and
+        // leave the widget unroutable while its window is still on screen.
+        auto fwd = hwnds.find(w);
+        if (fwd != hwnds.end() && fwd->second == h) hwnds.erase(fwd);
         widgetOf.erase(it);
-        // The widget is no longer routable, so it must not try to
-        // unregister itself again when it is destroyed.
-        if (w) w->owner_ = nullptr;
-        if (w) w->registeredHwnd_ = nullptr;
-        // The HWND may be recycled by Windows for an unrelated window, so
-        // the recorded top-level handle must not outlive this registration:
-        // relayout would otherwise match some other Application::Win.
-        if (w) w->topHwnd_ = nullptr;
+        // The widget is no longer routable through THIS handle, so it must
+        // not try to unregister it again when it is destroyed. The widget's
+        // own back-pointers are only cleared when it has no other live
+        // registration — otherwise a widget that still owns a second window
+        // would forget it and leave that window registered forever.
+        if (w) {
+            auto live = hwnds.find(w);
+            if (live == hwnds.end()) {
+                w->owner_ = nullptr;
+                w->registeredHwnd_ = nullptr;
+            }
+            // The HWND may be recycled by Windows for an unrelated window, so
+            // the recorded top-level handle must not outlive this
+            // registration: relayout would otherwise match some other
+            // Application::Win.
+            w->topHwnd_ = nullptr;
+        }
         // Clear GWLP_USERDATA so a late WM_DRAWITEM or
         // WM_COMMAND that arrives during/after widget destruction
         // (e.g. queued messages on the message pump) won't find a
@@ -13719,22 +13781,39 @@ inline void Statusbar_::SyncParts() {
     const double s = detail::Scale();
     const int wPx = (int)std::lround(bounds_.w * s);
     std::vector<int> pp(n + 1);
+    // The right edge is built in DIPs and converted ONCE, instead of converting
+    // each part's width and adding up the results.
+    //
+    // SB_SETPARTS wants a cumulative boundary, so rounding per part carries
+    // every part's rounding residue into all the boundaries after it. A bar of
+    // five parts 72.5/88.5/64.5/96.5/55.5 DIPs wide is described by its author
+    // as ending at 378 DIPs, but adding up lround(w * s) puts the last boundary
+    // at 380 even at 100% DPI — the final part is 2 px narrower than declared
+    // and its text runs into the separator. Accumulating `edgeDip` and rounding
+    // the boundary keeps every part's error local to that one boundary, which
+    // is the same rule detail::ToPx applies to every other layout rectangle.
+    double edgeDip = 0.0;
     int edge = 0;
     for (int i = 0; i < n; ++i) {
         if (parts[i].width > 0) {
-            // A declared width in DIPs — advance the right edge by it.
-            edge += (int)std::lround(parts[i].width * s);
+            // A declared width in DIPs — advance the edge by it.
+            edgeDip += parts[i].width;
+            edge = detail::DipToPx(edgeDip);
         } else if (i == n - 1) {
             // The last part with no declared width takes the rest.
             edge = -1;
         } else {
             // A part with no declared width that is NOT the last one:
             // give it an equal share of what is left, so the remaining
-            // parts still have somewhere to go.
+            // parts still have somewhere to go. This happens entirely in
+            // pixels because it is a split of the leftover pixel budget.
             int rest = wPx - edge;
             int share = rest / (n - i);
             if (share < 1) share = 1;
             edge += share;
+            // Keep the DIP cursor in step so a later declared width is
+            // measured from where this share actually landed.
+            edgeDip = s > 0.0 ? (double)edge / s : (double)edge;
         }
         pp[i] = edge;
     }
@@ -13988,8 +14067,20 @@ inline void Pager_::SendPagerPos() {
     // the pager still has a sane extent.
     int cwContent = cw, chContent = ch;
     if (content) {
-        if (content->prefW_ > 0) cwContent = detail::DipToPx(content->prefW_);
-        if (content->prefH_ > 0) chContent = detail::DipToPx(content->prefH_);
+        // The content's own size, in the pager's scroll units.
+        //
+        // The pager compares these against the client size to decide whether
+        // it has to offer scrolling, so the number has to be the SAME number
+        // the layout used when it sized the content — otherwise the pager
+        // thinks the content is a pixel wider than the frame it was given and
+        // offers a scrollbar for a page that fits.
+        //
+        // detail::ToPx is the rule the layout uses (it rounds the edges, not
+        // the size), so the content's extent is measured the same way here.
+        // Falling back to the client size when the content has not been
+        // measured yet keeps the pager sane.
+        if (content->prefW_ > 0) cwContent = detail::ToPx(Rect{ 0, 0, content->prefW_, 1 }).w;
+        if (content->prefH_ > 0) chContent = detail::ToPx(Rect{ 0, 0, 1, content->prefH_ }).h;
     }
     PAGERPOS pos{};
     pos.cbSize   = sizeof(pos);
@@ -14214,7 +14305,21 @@ inline void MenuBar_::OnCreate(HWND parent, [[maybe_unused]] HINSTANCE hi) {
     for (size_t i = 0; i < menus.size(); ++i) {
         HMENU hSub = CreatePopupMenu();
         for (size_t j = 0; j < menus[i].items.size(); ++j) {
-            AppendMenuW(hSub, MF_STRING, kindId((int)i, (int)j), menus[i].items[j].text.c_str());
+            // kindId returns -1 for an item outside the addressable id
+            // space. Appending it with that id would create an item whose
+            // command never matches anything the dispatcher knows, so the
+            // item is skipped and reported instead of silently going dead.
+            const int id = kindId((int)i, (int)j);
+            if (id < 0) {
+                wchar_t b[160];
+                swprintf(b, 160,
+                         L"  MenuBar: item %zu of menu %zu is outside the "
+                         L"addressable id space and was not created",
+                         j, i);
+                DbgLog(b);
+                continue;
+            }
+            AppendMenuW(hSub, MF_STRING, (UINT)id, menus[i].items[j].text.c_str());
         }
         AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hSub, menus[i].text.c_str());
     }

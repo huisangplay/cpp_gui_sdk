@@ -479,7 +479,18 @@ The `probe_menubar_ids` probe covers the id scheme behind that dispatch.
 `MenuBar::kindId` packs the menu index and the item index into one
 command id, and the stride between menus used to be 100 — so a menu with
 more than 100 items overflowed into the next menu's range and two
-different items shared an id. The stride is 1000 now.
+different items shared an id.
+
+The stride is 512 now, and the whole id space is sized to fit inside the
+16 bits a `WM_COMMAND` can carry. The old scheme handed out
+`5000 + menu * 1000 + item`, which reached 65536 at the 61st menu — one
+past the limit. An id above `0xFFFF` is truncated by the `WM_COMMAND` low
+word and arrives as a different number, and a truncated menu id can land
+inside the toolbar's `3000+` range, so clicking a menu item would fire a
+toolbar button. `MenuBar::kindId` now returns `-1` for a pair outside the
+addressable space, and the item is reported instead of created.
+
+The `probe_menubar_id_range` probe covers that boundary directly.
 
 The `probe_listview_sort` probe covers a quieter bug. `ListView::SortRows`
 reorders the model, so the selected row's index changes — the selection
