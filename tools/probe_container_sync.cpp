@@ -36,7 +36,6 @@
 // native visibility.
 #include "gui.hpp"
 #include <cstdio>
-#include <map>
 
 using namespace gui;
 

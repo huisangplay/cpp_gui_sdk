@@ -30,7 +30,6 @@
 #include "gui.hpp"
 
 #include <cstdarg>
-#include <cstdio>
 
 namespace {
 

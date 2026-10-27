@@ -23,10 +23,16 @@
 // merely broken: 65536 truncates to 0 (the click does nothing), but 70000
 // truncates to 4464 — inside the toolbar's range — so clicking a menu item
 // fires a toolbar button.
+//
+// This probe also covers the id-scheme history: the stride used to be 100, so
+// a menu with more than 100 ITEMS overflowed into the next menu's range and
+// two different items shared one id. The 120-item case below is the one that
+// caught it.
 #include "gui.hpp"
 #include <windows.h>
 #include <algorithm>
 #include <cstdio>
+#include <set>
 #include <vector>
 
 using namespace gui;
@@ -109,6 +115,52 @@ int main() {
         const bool dup = std::adjacent_find(ids.begin(), ids.end()) != ids.end();
         check(!dup, "no two addressable pairs share a command id");
         std::printf("    (%d addressable pairs)\n", (int)ids.size());
+    }
+
+    std::printf("\na menu with more items than the old stride allowed\n");
+    {
+        // The stride used to be 100, so a menu with more than 100 ITEMS
+        // overflowed into the next menu's id range and two different items
+        // shared one id. 120 items is the case that caught it.
+        MenuBar mb;
+        MenuEntry& first = mb.menus.emplace_back();
+        first.text = L"Big";
+        for (int i = 0; i < 120; ++i) {
+            MenuItem& it = first.items.emplace_back();
+            it.text = L"Item " + std::to_wstring(i);
+        }
+        MenuEntry& second = mb.menus.emplace_back();
+        second.text = L"Small";
+        for (int i = 0; i < 5; ++i) {
+            MenuItem& it = second.items.emplace_back();
+            it.text = L"Other " + std::to_wstring(i);
+        }
+
+        std::set<int> ids;
+        size_t pairs = 0;
+        bool collided = false;
+        for (size_t i = 0; i < mb.menus.size(); ++i) {
+            for (size_t j = 0; j < mb.menus[i].items.size(); ++j) {
+                const int id = MenuBar_::kindId((int)i, (int)j);
+                if (!ids.insert(id).second) {
+                    collided = true;
+                    std::printf("  collision: menu %zu item %zu -> id %d\n", i, j, id);
+                }
+                ++pairs;
+            }
+        }
+        check(!collided, "a 120-item menu and a 5-item menu get distinct ids");
+        check(ids.size() == pairs, "the id count matches the item count");
+
+        // The dispatcher recognises a menu command as `lParam == 0 && id
+        // >= 100`, so every id has to be inside that range too.
+        int minId = 0x7FFFFFFF, maxId = 0;
+        for (int id : ids) {
+            if (id < minId) minId = id;
+            if (id > maxId) maxId = id;
+        }
+        check(minId >= 100, "the lowest id is in the dispatcher range");
+        check(maxId <= 0xFFFF, "the highest id fits in a WORD");
     }
 
     std::printf("\nthe SDK refuses to create a menu that cannot be addressed\n");

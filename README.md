@@ -319,7 +319,7 @@ directory.
 
 ### Samples
 
-`samples/` holds ten standalone sample programs, each focused on a
+`samples/` holds eleven standalone sample programs, each focused on a
 different part of the SDK:
 
 | Sample | Focus |
@@ -334,9 +334,10 @@ different part of the SDK:
 | `08_media` | `Image` (GDI+ raster) and `Animate` (AVI playback) |
 | `09_appfeatures` | application options, tooltips, file drop, hotkeys |
 | `10_dynamic` | mutating the collections and the toolbar at runtime |
+| `11_windows` | child windows, owned top-level windows, and modal dialogs |
 
 ```bat
-build_samples.bat          :: build all ten
+build_samples.bat          :: build all eleven
 build_samples.bat 01       :: build only the ones whose name starts with "01"
 ```
 
@@ -439,7 +440,7 @@ run_probes.bat
 | `probe_treeview_remove` | `TreeView::RemoveNode` removes exactly one model node, not the node's siblings too |
 | `probe_treeview_add` | `TreeView::AddNode` adds the child to the right parent |
 | `probe_menubar` | a `MenuBar` in the content tree receives its commands, and reports a real position and modifier set |
-| `probe_menubar_ids` | every menu item gets a distinct command id, even with 100+ items in one menu |
+| `probe_menubar_id_range` | every menu item gets a distinct command id, every id fits the 16 bits a `WM_COMMAND` carries, and none lands in the toolbar's range |
 
 The probes are built with `-D_GLIBCXX_ASSERTIONS`, so an out-of-bounds
 `std::vector` access aborts instead of silently corrupting the heap.
@@ -475,10 +476,10 @@ only in `Window::extras`, so a `MenuBar` placed in the content tree — a
 `VStack` holding one, which is a natural thing to write — never received
 its commands, and every item silently did nothing.
 
-The `probe_menubar_ids` probe covers the id scheme behind that dispatch.
-`MenuBar::kindId` packs the menu index and the item index into one
-command id, and the stride between menus used to be 100 — so a menu with
-more than 100 items overflowed into the next menu's range and two
+The `probe_menubar_id_range` probe covers the id scheme behind that
+dispatch. `MenuBar::kindId` packs the menu index and the item index into
+one command id, and the stride between menus used to be 100 — so a menu
+with more than 100 items overflowed into the next menu's range and two
 different items shared an id.
 
 The stride is 512 now, and the whole id space is sized to fit inside the

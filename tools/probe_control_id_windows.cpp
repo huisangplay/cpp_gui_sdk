@@ -14,7 +14,6 @@
 #include <cstdio>
 #include <memory>
 #include <set>
-#include <vector>
 
 using namespace gui;
 

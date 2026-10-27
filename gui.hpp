@@ -476,6 +476,35 @@ namespace detail {
         return ++g_nextControlId;
     }
 
+    // Keeping a model's selection index in step with an insertion or a
+    // removal. ComboBox, ListBox and ListView all keep the same shape of
+    // model — an index into a list of items — so the adjustment is the same
+    // for all three.
+    //
+    // Inserting at `at` shifts every item from `at` onwards down by one, so
+    // the selected item moves from `sel` to `sel + 1` when it sits at or
+    // after the insertion point. Leaving the index alone would silently
+    // re-point the model at a DIFFERENT item — and because OnSync pushes
+    // the model back into the native control, the visible selection would
+    // snap to that other item.
+    inline int ShiftSelectionAfterInsert(int sel, int at) {
+        return (sel >= at) ? sel + 1 : sel;
+    }
+
+    // Removing the item at `at` shifts every later item down by one, so a
+    // selection at `at + 1` becomes `at`. Leaving the index alone would
+    // silently re-point the model at a DIFFERENT item.
+    //
+    // When the SELECTED item itself is removed, the index stays put and now
+    // refers to the item that slid up into its place, so the selection
+    // follows its neighbour. If the removed item was the last one, the
+    // selection moves to the new last item.
+    inline int ShiftSelectionAfterRemove(int sel, int at, int countAfter) {
+        if (sel >= countAfter) return countAfter - 1;
+        if (sel > at)     return sel - 1;
+        return sel;
+    }
+
     // A DIP rectangle converted to physical pixels, ready to be handed to
     // CreateWindowExW (which takes x, y, w, h as four separate ints).
     //
@@ -535,6 +564,8 @@ namespace detail {
     // trouble to avoid that).
     //
     // The length is asked for first, so the buffer is always big enough.
+    // That also means the full text limit of the control is respected —
+    // Edit's ~30 KB and RichEdit's 64 KB both come back whole.
     inline std::wstring WindowCaption(HWND h) {
         if (!h) return {};
         const int len = ::GetWindowTextLengthW(h);
@@ -1408,6 +1439,26 @@ struct Widget {
     // This is a no-op when the widget is not in a live tree yet.
     void requestRelayout();
 
+    // Replace a caption-style widget's text: update the model, push the
+    // new caption to the native control, and re-run the layout.
+    //
+    // Button, Checkbox and Radio all measure their width from their
+    // caption, so a changed caption needs a layout pass — otherwise the
+    // control keeps the width the OLD caption needed and the new one is
+    // clipped. Label does the same, but pushes its caption in OnSync
+    // instead of here, so it does not use this helper.
+    //
+    // The model is the caller's own `text` field, passed by reference so
+    // the helper does not need to know which widget owns it.
+    void SetCaptionText(std::wstring& model, const std::wstring& s) {
+        if (model == s) return;
+        model = s;
+        if (hwnd) {
+            ::SetWindowTextW(hwnd, s.c_str());
+            requestRelayout();
+        }
+    }
+
     // Virtual hooks
     virtual const wchar_t* kind() const = 0;
     virtual Size OnMeasure(Size available);   // returns desired size for this widget
@@ -1874,18 +1925,7 @@ struct Button : Widget {
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
 
     // Set text + sync to HWND; safe to call before hwnd exists
-    //
-    // A Button's width is measured from its caption, so changing the
-    // caption needs a layout pass — otherwise the control keeps the
-    // width the old caption needed and the new caption is clipped.
-    void SetText(const std::wstring& s) {
-        if (text == s) return;
-        text = s;
-        if (hwnd) {
-            ::SetWindowTextW(hwnd, s.c_str());
-            requestRelayout();
-        }
-    }
+    void SetText(const std::wstring& s) { SetCaptionText(text, s); }
     Button& bind(Observable<std::wstring>* obs) {
         bindText = obs;
         return static_cast<Button&>(Widget::bind<std::wstring>(obs,
@@ -2189,23 +2229,22 @@ struct Label : Widget {
     void SetText(const std::wstring& s) {
         if (text == s) return;
         text = s;
-        if (hwnd) {
-            // A Label's width is MEASURED from its text, so the control
-            // still has the width the previous text needed. Without a
-            // layout pass the new text is clipped — a Label that grew
-            // from "" to "selected: Gamma" kept its 8-DIP width and
-            // showed only the first two characters.
-            //
-            // The text itself is pushed to the native control by OnSync(),
-            // which is the single place that owns the native caption. Doing
-            // it here as well meant TWO SetWindowTextW calls per change —
-            // each one invalidating the old ink rectangle — which is what
-            // produced the "hole in the middle of the label" artefact: the
-            // invalidation from the text change and the one from the
-            // resulting resize landed on two offset rectangles, and the
-            // characters in the gap between them were never drawn.
-            requestRelayout();
-        }
+        if (!hwnd) return;
+        // A Label's width is MEASURED from its text, so the control still
+        // has the width the previous text needed. Without a layout pass the
+        // new text is clipped — a Label that grew from "" to "selected:
+        // Gamma" kept its 8-DIP width and showed only the first two
+        // characters.
+        //
+        // The text itself is pushed to the native control by OnSync(),
+        // which is the single place that owns the native caption. Doing it
+        // here as well meant TWO SetWindowTextW calls per change — each one
+        // invalidating the old ink rectangle — which is what produced the
+        // "hole in the middle of the label" artefact: the invalidation from
+        // the text change and the one from the resulting resize landed on
+        // two offset rectangles, and the characters in the gap between them
+        // were never drawn.
+        requestRelayout();
     }
     Label& bind(Observable<std::wstring>* obs) {
         return static_cast<Label&>(Widget::bind<std::wstring>(obs,
@@ -2336,17 +2375,7 @@ struct Checkbox : Widget {
                 : BST_UNCHECKED);
         ::SendMessageW(hwnd, BM_SETCHECK, v, 0);
     }
-    // A Checkbox's width is measured from its caption, so changing the
-    // caption needs a layout pass — otherwise the control keeps the
-    // width the old caption needed and the new caption is clipped.
-    void SetText(const std::wstring& s) {
-        if (text == s) return;
-        text = s;
-        if (hwnd) {
-            ::SetWindowTextW(hwnd, s.c_str());
-            requestRelayout();
-        }
-    }
+    void SetText(const std::wstring& s) { SetCaptionText(text, s); }
     Checkbox& bind(Observable<bool>* obs) {
         bindValue = obs;
         return static_cast<Checkbox&>(Widget::bind<bool>(obs,
@@ -2390,17 +2419,7 @@ struct Radio : Widget {
         checked = v;
         if (hwnd) ::SendMessageW(hwnd, BM_SETCHECK, v ? BST_CHECKED : BST_UNCHECKED, 0);
     }
-    // A Radio's width is measured from its caption, so changing the
-    // caption needs a layout pass — otherwise the control keeps the
-    // width the old caption needed and the new caption is clipped.
-    void SetText(const std::wstring& s) {
-        if (text == s) return;
-        text = s;
-        if (hwnd) {
-            ::SetWindowTextW(hwnd, s.c_str());
-            requestRelayout();
-        }
-    }
+    void SetText(const std::wstring& s) { SetCaptionText(text, s); }
     Radio& bind(Observable<bool>* obs) {
         bindValue = obs;
         return static_cast<Radio&>(Widget::bind<bool>(obs,
@@ -2475,38 +2494,12 @@ struct ComboBox_ : Widget {
         if (i > (int)items.size()) i = (int)items.size();
         items.insert(items.begin() + i, s);
         if (hwnd) ::SendMessageW(hwnd, CB_INSERTSTRING, (WPARAM)i, (LPARAM)s.c_str());
-        // Keep `selectedIndex` pointing at the SAME ITEM after the
-        // insertion.
-        //
-        // Inserting at i shifts every item from i onwards down by one, so
-        // the selected item moves from `selectedIndex` to
-        // `selectedIndex + 1` when it sits at or after the insertion
-        // point. Leaving the index alone would silently re-point the
-        // model at a DIFFERENT item — and because OnSync pushes the model
-        // back into the native control, the visible selection would snap
-        // to that other item.
-        if (selectedIndex >= i) ++selectedIndex;
+        selectedIndex = detail::ShiftSelectionAfterInsert(selectedIndex, i);
     }
     void RemoveItem(int i) {
         if (i < 0 || i >= (int)items.size()) return;
         items.erase(items.begin() + i);
-        // Keep `selectedIndex` pointing at the SAME ITEM after the removal.
-        //
-        // Removing item i shifts every later item down by one, so a
-        // selection at i+1 becomes i. Leaving selectedIndex alone would
-        // silently re-point the model at a DIFFERENT item — which is what
-        // made "remove the selected row" report the wrong row afterwards.
-        if (selectedIndex >= (int)items.size()) {
-            // The selected item was the last one and is now gone.
-            selectedIndex = (int)items.size() - 1;
-        } else if (selectedIndex > i) {
-            // A later item was selected — its index shifted down by one.
-            --selectedIndex;
-        } else if (selectedIndex == i) {
-            // The selected item itself was removed. The item that took its
-            // place now occupies this index, so the selection follows it.
-            // (For the last item, the branch above already handled it.)
-        }
+        selectedIndex = detail::ShiftSelectionAfterRemove(selectedIndex, i, (int)items.size());
         if (hwnd) {
             ::SendMessageW(hwnd, CB_DELETESTRING, (WPARAM)i, 0);
             // Push the corrected selection back into the native control.
@@ -2627,33 +2620,12 @@ struct ListBox_ : Widget {
         if (i > (int)items.size()) i = (int)items.size();
         items.insert(items.begin() + i, s);
         if (hwnd) ::SendMessageW(hwnd, LB_INSERTSTRING, (WPARAM)i, (LPARAM)s.c_str());
-        // Keep `selectedIndex` pointing at the SAME ITEM after the
-        // insertion.
-        //
-        // Inserting at i shifts every item from i onwards down by one, so
-        // the selected item moves from `selectedIndex` to
-        // `selectedIndex + 1` when it sits at or after the insertion
-        // point. Leaving the index alone would silently re-point the
-        // model at a DIFFERENT item — and because OnSync pushes the model
-        // back into the native control, the visible selection would snap
-        // to that other item.
-        if (selectedIndex >= i) ++selectedIndex;
+        selectedIndex = detail::ShiftSelectionAfterInsert(selectedIndex, i);
     }
     void RemoveItem(int i) {
         if (i < 0 || i >= (int)items.size()) return;
         items.erase(items.begin() + i);
-        // Keep `selectedIndex` pointing at the SAME ITEM after the removal.
-        //
-        // Removing item i shifts every later item down by one, so a
-        // selection at i+1 becomes i. Leaving selectedIndex alone would
-        // silently re-point the model at a DIFFERENT item.
-        if (selectedIndex >= (int)items.size()) {
-            // The selected item was the last one and is now gone.
-            selectedIndex = (int)items.size() - 1;
-        } else if (selectedIndex > i) {
-            // A later item was selected — its index shifted down by one.
-            --selectedIndex;
-        }
+        selectedIndex = detail::ShiftSelectionAfterRemove(selectedIndex, i, (int)items.size());
         if (hwnd) {
             ::SendMessageW(hwnd, LB_DELETESTRING, (WPARAM)i, 0);
             // LB_DELETESTRING does not touch the selection, so push the
@@ -2887,17 +2859,7 @@ struct ListView_ : Widget {
         if (i > (int)items.size()) i = (int)items.size();
         items.insert(items.begin() + i, r);
         pushRowToHwnd(i, r);
-        // Keep `selectedIndex` pointing at the SAME ROW after the
-        // insertion.
-        //
-        // Inserting at i shifts every row from i onwards down by one, so
-        // the selected row moves from `selectedIndex` to
-        // `selectedIndex + 1` when it sits at or after the insertion
-        // point. Leaving the index alone would silently re-point the
-        // model at a DIFFERENT row — and because OnSync pushes the model
-        // back into the native control, the visible selection would snap
-        // to that other row.
-        if (selectedIndex >= i) ++selectedIndex;
+        selectedIndex = detail::ShiftSelectionAfterInsert(selectedIndex, i);
     }
     void SetCell(int row, int col, const std::wstring& s) {
         if (row < 0 || row >= (int)items.size()) return;
@@ -2912,24 +2874,7 @@ struct ListView_ : Widget {
     void RemoveRow(int i) {
         if (i < 0 || i >= (int)items.size()) return;
         items.erase(items.begin() + i);
-        // Keep `selectedIndex` pointing at the SAME ROW after the removal.
-        //
-        // Removing row i shifts every later row down by one, so a selection
-        // at i+1 becomes i. Leaving selectedIndex alone would silently
-        // re-point the model at a DIFFERENT row — which is what made
-        // "remove the selected row" report the wrong row afterwards.
-        //
-        // When the SELECTED row itself is removed, the index stays put and
-        // now refers to the row that slid up into its place, so the
-        // selection follows its neighbour. That mirrors ComboBox and
-        // ListBox, which behave the same way.
-        if (selectedIndex >= (int)items.size()) {
-            // The selected row was the last one and is now gone.
-            selectedIndex = (int)items.size() - 1;
-        } else if (selectedIndex > i) {
-            // A later row was selected — its index shifted down by one.
-            --selectedIndex;
-        }
+        selectedIndex = detail::ShiftSelectionAfterRemove(selectedIndex, i, (int)items.size());
         if (hwnd) {
             // LVM_DELETEITEM sends LVN_ITEMCHANGED, and the notification
             // handler mirrors the native selection back into the model.
@@ -5280,6 +5225,31 @@ inline int  gDpi() { // current process DPI
 // The DPI scale factor (detail::g_dpiScale) and the DipToPx / PxToDip
 // helpers live next to the widget declarations that use them.
 
+// The primary display.
+//
+// EnumDisplayMonitors reports the monitors in the order the system
+// enumerates them, and MONITORINFOF_PRIMARY marks the one the shell
+// considers primary — which is NOT necessarily the first one reported.
+// The fallback covers a headless / RDP session where no monitor claims
+// the primary flag.
+inline HMONITOR PrimaryMonitor() {
+    HMONITOR mon = nullptr;
+    EnumDisplayMonitors(nullptr, nullptr,
+        [](HMONITOR m, HDC, LPRECT, LPARAM data) -> BOOL {
+            MONITORINFO mi; mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(m, &mi) && (mi.dwFlags & MONITORINFOF_PRIMARY)) {
+                *reinterpret_cast<HMONITOR*>(data) = m;
+                return FALSE;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&mon));
+    if (!mon) {
+        const POINT ptZero{ 0, 0 };
+        mon = MonitorFromPoint(ptZero, MONITOR_DEFAULTTOPRIMARY);
+    }
+    return mon;
+}
+
 // RichEdit platform shims come from the #include <richedit.h> at the top of
 // this file (outside any namespace): the SDK relies on MSFTEDIT_CLASS /
 // CHARFORMAT2W being defined by the system header.
@@ -6092,6 +6062,20 @@ namespace detail {
                                         double& paddingRight, double& paddingBottom) {
         const DensityMetrics& m = ActiveMetrics();
         spacing     = ResolveMetric(spacing,     m.spacing);
+        paddingLeft = ResolveMetric(paddingLeft, m.padding);
+        paddingTop  = ResolveMetric(paddingTop,  m.padding);
+        paddingRight= ResolveMetric(paddingRight,m.padding);
+        paddingBottom=ResolveMetric(paddingBottom,m.padding);
+    }
+
+    // The same, for a container that keeps a separate horizontal and
+    // vertical gap (Grid).
+    inline void ResolveContainerMetrics(double& spacingX, double& spacingY,
+                                        double& paddingLeft, double& paddingTop,
+                                        double& paddingRight, double& paddingBottom) {
+        const DensityMetrics& m = ActiveMetrics();
+        spacingX    = ResolveMetric(spacingX,    m.spacing);
+        spacingY    = ResolveMetric(spacingY,    m.spacing);
         paddingLeft = ResolveMetric(paddingLeft, m.padding);
         paddingTop  = ResolveMetric(paddingTop,  m.padding);
         paddingRight= ResolveMetric(paddingRight,m.padding);
@@ -8510,20 +8494,7 @@ inline int Window::showImpl(Application& app, HWND owner, bool modal) {
     // GetDpiForMonitor on the target monitor to figure out dpiScale.
     // Hoist monDpiX out of the inner block so we can use it to
     // create a per-window font at the monitor's actual DPI below.
-    HMONITOR dpiMon = nullptr;
-    {
-        POINT ptZero{ 0, 0 };
-        EnumDisplayMonitors(nullptr, nullptr,
-            [](HMONITOR m, HDC, LPRECT, LPARAM data) -> BOOL {
-                MONITORINFO mi; mi.cbSize = sizeof(mi);
-                if (GetMonitorInfoW(m, &mi) && (mi.dwFlags & MONITORINFOF_PRIMARY)) {
-                    *reinterpret_cast<HMONITOR*>(data) = m;
-                    return FALSE;
-                }
-                return TRUE;
-            }, reinterpret_cast<LPARAM>(&dpiMon));
-        if (!dpiMon) dpiMon = MonitorFromPoint(ptZero, MONITOR_DEFAULTTOPRIMARY);
-    }
+    HMONITOR dpiMon = detail::PrimaryMonitor();
     UINT monDpiX = 96, monDpiY = 96;
     {
         typedef HRESULT (WINAPI *GDFM)(HMONITOR, int, UINT*, UINT*);
@@ -8544,18 +8515,7 @@ inline int Window::showImpl(Application& app, HWND owner, bool modal) {
     // never clipped by the monitor frame — the size is clamped to the
     // primary monitor's work area with a 40-px margin regardless of
     // positioning mode (centered or fixed).
-    HMONITOR mon = nullptr;
-    POINT ptZero{ 0, 0 };
-    EnumDisplayMonitors(nullptr, nullptr,
-        [](HMONITOR m, HDC, LPRECT, LPARAM data) -> BOOL {
-            MONITORINFO mi; mi.cbSize = sizeof(mi);
-            if (GetMonitorInfoW(m, &mi) && (mi.dwFlags & MONITORINFOF_PRIMARY)) {
-                *reinterpret_cast<HMONITOR*>(data) = m;
-                return FALSE;
-            }
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&mon));
-    if (!mon) mon = MonitorFromPoint(ptZero, MONITOR_DEFAULTTOPRIMARY);
+    HMONITOR mon = detail::PrimaryMonitor();
     MONITORINFO mi; mi.cbSize = sizeof(mi);
     GetMonitorInfoW(mon, &mi);
     RECT wa = mi.rcWork;
@@ -9154,15 +9114,9 @@ struct GridSizer {
 inline Size Grid::OnMeasure(Size available) {
     // Resolve the `kInherit` sentinels of the spacing / padding against
     // the application's density (see VStack::OnMeasure).
-    {
-        const DensityMetrics& m = ActiveMetrics();
-        spacingX = ResolveMetric(spacingX, m.spacing);
-        spacingY = ResolveMetric(spacingY, m.spacing);
-        paddingLeft = ResolveMetric(paddingLeft, m.padding);
-        paddingTop = ResolveMetric(paddingTop, m.padding);
-        paddingRight = ResolveMetric(paddingRight, m.padding);
-        paddingBottom = ResolveMetric(paddingBottom, m.padding);
-    }
+    detail::ResolveContainerMetrics(spacingX, spacingY,
+                                    paddingLeft, paddingTop,
+                                    paddingRight, paddingBottom);
     if (columns.empty()) columns.push_back({});
     if (rows.empty()) rows.push_back({});
 
@@ -10739,9 +10693,6 @@ inline void Edit::OnSync() {
     // every sync would make the caret jump back to the start of the
     // field after each keystroke.
     if (!applyingModel) {
-        // detail::WindowCaption reads the control's text with a buffer
-        // sized from the control's own length, so it handles Edit's full
-        // ~30 KB limit (and RichEdit's 64 KB) without truncating.
         if (detail::WindowCaption(hwnd) != text) SetWindowTextW(hwnd, text.c_str());
     }
     // Re-assert the cue banner whenever the model says "empty". OnCreate
@@ -10759,9 +10710,6 @@ inline void Edit::OnSync() {
 }
 inline LRESULT Edit::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_COMMAND && HIWORD(w) == EN_CHANGE && (HWND)l == hwnd) {
-        // detail::WindowCaption reads the control's text with a buffer
-        // sized from the control's own length, so it supports up to
-        // Edit's 32 KB text limit (EM_LIMITTEXT, default ~30000).
         std::wstring cur = detail::WindowCaption(hwnd);
         if (cur == text) return 0;   // no change → no event spam
         text = std::move(cur);
@@ -14281,9 +14229,6 @@ inline LRESULT RichEdit_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM
         }
     }
     if (m == WM_COMMAND && HIWORD(w) == EN_CHANGE && (HWND)l == hwnd) {
-        // detail::WindowCaption reads the control's text with a buffer
-        // sized from the control's own length, so it supports up to
-        // RichEdit's 64KB limit.
         std::wstring buf = detail::WindowCaption(hwnd);
         if (buf != text) {
             text = std::move(buf);

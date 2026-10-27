@@ -14,7 +14,6 @@
 // The getter now uses the returned character count.
 #include "gui.hpp"
 #include <cstdio>
-#include <string>
 
 using namespace gui;
 

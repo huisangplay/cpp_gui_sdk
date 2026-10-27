@@ -1,6 +1,6 @@
 # Samples
 
-Ten standalone Win32 GUI programs, each focused on one part of the SDK.
+Eleven standalone Win32 GUI programs, each focused on one part of the SDK.
 Every one of them builds to a `.exe` next to its source, carries the
 `gui.manifest` (ComCtl32 v6 + Per-Monitor-V2 DPI), and reports what happens
 in a status bar at the bottom of its window.
@@ -41,6 +41,7 @@ you do not have to guess what a given control is supposed to do.
 | `08_media` | `Image` (GDI+ raster) and `Animate` (AVI playback) |
 | `09_appfeatures` | application options, tooltips, file drop, hotkeys |
 | `10_dynamic` | mutating the collections and the toolbar at runtime |
+| `11_windows` | child windows, owned top-level windows, and modal dialogs |
 
 ### 01_controls — the catalog
 
@@ -171,6 +172,19 @@ The toolbar is the interesting one: a toolbar button's command id is
 `3000 + position`, so inserting a button in the middle shifts every
 following id. The SDK rebuilds the native buttons whenever the model
 changes, so the ids and the model always agree.
+
+### 11_windows — child, owned and modal windows
+
+The three kinds of window the SDK can open, side by side:
+
+* a **child window** — a `GroupBox` or `TabControl` owns a real HWND and
+  parents its body to it. That HWND is clipped by the container and moves
+  with it; it is not a separate window on screen.
+* an **owned top-level window** — `show(app, owner)` opens a second window
+  that belongs to the main one: it floats above it, minimises with it and
+  has no taskbar button.
+* a **modal dialog** — `showModal(app, owner)` disables the main window
+  until the dialog is closed, and does not return until then.
 
 ## Assets
 

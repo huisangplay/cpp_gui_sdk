@@ -20,7 +20,6 @@
 #include "gui.hpp"
 #include <windows.h>
 #include <cstdio>
-#include <cmath>
 #include <memory>
 
 using namespace gui;

@@ -10,7 +10,6 @@
 #include <windowsx.h>
 #include <cstdio>
 #include <cstdint>
-#include <cstring>
 #include <cwchar>
 #include <vector>
 

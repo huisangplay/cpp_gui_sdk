@@ -18,7 +18,6 @@
 // decoding) and checks the decoded PIXELS, not merely that a handle exists.
 #include "gui.hpp"
 #include <cstdio>
-#include <vector>
 
 using namespace gui;
 

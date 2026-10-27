@@ -15,7 +15,6 @@
 
 #include <cstdio>
 #include <string>
-#include <vector>
 
 static std::wstring widen(const char* s) {
     if (!s) return {};

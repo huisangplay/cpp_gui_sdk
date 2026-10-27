@@ -20,7 +20,6 @@
 // window would be caught: each has its own ScrollView, at different depths.
 #include "gui.hpp"
 #include <cstdio>
-#include <vector>
 
 using namespace gui;
 
