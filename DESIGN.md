@@ -369,6 +369,34 @@ inline int NextControlId() {
 回绕造成复用是安全的：Win32 只要求 ID 在**兄弟之间**唯一，而在同一个窗口里
 凑满 32k 个活着的 owner-draw 控件才会绕回来一次。
 
+### 2.15 `Window` 析构必须把它的 `Win` 记录一起带走
+
+`Application::Win::root` 是个**裸指针**，指向 `Window::content` 那棵树 —— 树归
+`Window` 所有，`Win` 只是指着它。而 `Window` 从不在 `app.windows` 里登记自己，
+`~Window` 原来是编译器生成的：既不拆原生窗口，也不动记录。
+
+于是在内部作用域里创建的对话框（最常见的写法）销毁后：
+
+```cpp
+{ Window dlg; dlg.show(app, main.hwnd()); }   // dlg 出作用域，content 被释放
+app.layoutRoot(...);                           // 遍历 app.windows → 解引用悬空 root
+```
+
+`windows` 里那条记录的 `root` 已经悬空，而 `layoutRoot` 会遍历**所有**记录。实测
+表现是**间歇性**访问冲突：只有在下一次 relayout 恰好发生在对话框销毁之后才崩，
+所以它看起来像随机故障，而不是一处明确的悬空指针。
+
+修法：`Win::owner` 反向指向创建它的 `Window`，`~Window` 调 `detach()` 找到那条
+记录、销毁原生窗口、置空 `root`、从 `windows` 里 `erase`。`~Application` 则把每个
+`Win::owner->app_` 清空，这样 `Window` 比 `Application` 活得久时 `detach()` 什么
+都不做，不会去解引用已释放的 `Application`。
+
+`detach()` 里销毁窗口会走 `WM_DESTROY`，而那里面有一条「最后一个窗口没了就
+`PostQuitMessage`」的规则。可这是普通 C++ 作用域退出，不是应用要退出 —— 多余的
+`WM_QUIT` 会留在线程队列里，毒害下一个 `Application::Run()` 或嵌套模态循环。
+所以 `Application::detaching` 是个深度计数，`detach()` 期间抑制这条 `PostQuitMessage`
+（和 `shuttingDown` 抑制 `~Application` 的那条是同一个道理，只是换了个触发路径）。
+
 ---
 
 ---

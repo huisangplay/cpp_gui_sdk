@@ -361,6 +361,8 @@ struct ApplicationOptions {
 
 struct Widget;        // fwd
 struct Application;   // fwd — Widget keeps a back-pointer to its owner
+struct Window;        // fwd — Application::Win points back at the Window that
+                      // created it, so its record can be removed on teardown
 
 namespace detail {
     // DPI scale factor. User code specifies all sizes in 96-DPI DIPs
@@ -4844,6 +4846,18 @@ struct Application {
         // The state is owned by the Window (a shared_ptr) and merely
         // referenced here, so it outlives the Application.
         std::shared_ptr<WindowState> state;
+
+        // The Window object that created this record, or nullptr.
+        //
+        // `root` is a BARE pointer into that Window's `content` — the Window
+        // owns the tree, the Win only points at it. So when the Window is
+        // destroyed (a dialog that went out of scope, the common case) this
+        // record must go with it; otherwise the next layoutRoot on ANY window
+        // walks a freed tree through this one.
+        //
+        // Comparing `state` would work too, but a direct pointer is cheaper
+        // and says what it means.
+        Window* owner = nullptr;
     };
     std::vector<std::unique_ptr<Win>> windows;
     Application();
@@ -4927,6 +4941,18 @@ struct Application {
     // Application and immediately end the message loop of the NEXT one
     // built on this thread.
     bool shuttingDown = false;
+    // Depth of Window::detach() calls in progress.
+    //
+    // detach() destroys a caller-owned Window's native window. If that happens
+    // to be the last top-level window, WM_DESTROY would post WM_QUIT — but the
+    // Window is being destroyed by ordinary C++ scope exit, not because the
+    // application is ending. A stray WM_QUIT left in the thread's queue then
+    // poisons whatever runs next (the next Application's Run() returns
+    // immediately; a nested modal loop exits before it is visible).
+    //
+    // This is the same hazard `shuttingDown` guards, just for the per-Window
+    // teardown path instead of ~Application.
+    int detaching = 0;
 };
 
 // The mutable runtime state of ONE shown top-level window.
@@ -4973,6 +4999,17 @@ struct Window {
     Window(Window&&) noexcept = default;
     Window& operator=(Window&&) noexcept = default;
 
+    // A shown Window owns its widget tree, but the Application's Win record
+    // only POINTS at it (Win::root is a bare Widget*). So when this object
+    // dies, the record must die with it.
+    //
+    // Without this, a dialog created in an inner scope left a record behind
+    // whose `root` pointed at the freed content tree. The next layoutRoot —
+    // on any window, since the pass iterates app.windows — dereferenced it.
+    // The crash was intermittent because it only fires once something
+    // re-lays-out after the dialog is gone.
+    ~Window() { detach(); }
+
     template<class W> Window& setContent(W&& w) {
         content = std::make_unique<std::decay_t<W>>(std::forward<W>(w));
         return *this;
@@ -5011,6 +5048,23 @@ struct Window {
     // Shared body of show()/showModal(). `owner` may be nullptr; `modal`
     // selects the dialog style.
     int  showImpl(Application& app, HWND owner, bool modal);
+
+    // Remove this Window's record from the Application it was shown in, and
+    // tear down its native window.
+    //
+    // Called from the destructor. It is safe to call on a Window that was
+    // never shown (nothing to do), and it is idempotent.
+    void detach();
+
+    // The Application this Window was shown in, or nullptr. Set by showImpl
+    // and cleared by ~Application, so a Window that outlives its Application
+    // never dereferences a freed one.
+    //
+    // Application is a friend because ~Application has to clear it: the
+    // Window object may outlive the Application, and a stale pointer there
+    // would make ~Window call detach() on freed memory.
+    friend struct Application;
+    Application* app_ = nullptr;
 
     // The mutable runtime state of the shown window, shared with the
     // WndProc. See WindowState for why it is behind a shared_ptr.
@@ -6531,6 +6585,12 @@ inline Application::~Application() {
         if (w->tooltip) { DestroyWindow(w->tooltip); w->tooltip = nullptr; }
         if (w->hwnd && IsWindow(w->hwnd)) DestroyWindow(w->hwnd);
         if (w->windowFont) { DeleteObject(w->windowFont); w->windowFont = nullptr; }
+        // The Window object may outlive us. Clear its back-pointer so its
+        // destructor does not call detach() on a freed Application.
+        if (w->owner) { w->owner->app_ = nullptr; w->owner = nullptr; }
+        // `root` points into a tree this Application does not own; it is
+        // about to become meaningless.
+        w->root = nullptr;
     }
     if (defaultFont) DeleteObject(defaultFont);
     if (backgroundBrush) { DeleteObject(backgroundBrush); backgroundBrush = nullptr; }
@@ -8058,7 +8118,8 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
             owningWin->state->hwnd = nullptr;
             owningWin->state->closing = true;
         }
-        if (!anotherAlive && !app->shuttingDown) PostQuitMessage(0);
+        if (!anotherAlive && !app->shuttingDown && app->detaching == 0)
+            PostQuitMessage(0);
         return 0;
     }
     case WM_SETCURSOR: {
@@ -8219,6 +8280,49 @@ namespace detail {
     }
 }
 
+inline void Window::detach() {
+    Application* app = app_;
+    app_ = nullptr;
+    if (!app) return;
+
+    // Find our record. `windows` holds at most a handful of entries, and this
+    // runs once per Window, so a linear scan is the right cost.
+    for (size_t i = 0; i < app->windows.size(); ++i) {
+        Application::Win* win = app->windows[i].get();
+        if (!win || win->owner != this) continue;
+
+        // Tear the native window down now rather than leaving it to
+        // ~Application: the caller's Window is going away, and a window still
+        // on screen after its content tree was freed would paint garbage.
+        //
+        // This is the same sequence ~Application performs, minus the
+        // Application-wide bookkeeping.
+        // Destroying a caller-owned window is NOT the application quitting, so
+        // suppress the WM_QUIT that WM_DESTROY would otherwise post for the
+        // "last window gone" case. See Application::detaching.
+        ++app->detaching;
+        if (win->tooltip && IsWindow(win->tooltip)) {
+            DestroyWindow(win->tooltip);
+            win->tooltip = nullptr;
+        }
+        if (win->hwnd && IsWindow(win->hwnd)) DestroyWindow(win->hwnd);
+        --app->detaching;
+        win->hwnd = nullptr;
+        if (win->windowFont) {
+            DeleteObject(win->windowFont);
+            win->windowFont = nullptr;
+        }
+        // The record's `root` is about to dangle, so it must not survive.
+        win->root = nullptr;
+        if (win->state) {
+            win->state->hwnd = nullptr;
+            win->state->closing = true;
+        }
+        app->windows.erase(app->windows.begin() + (ptrdiff_t)i);
+        return;
+    }
+}
+
 inline int Window::showImpl(Application& app, HWND owner, bool modal) {
     // ── DPI awareness must be established BEFORE any DPI query ──────────
     //
@@ -8249,6 +8353,11 @@ inline int Window::showImpl(Application& app, HWND owner, bool modal) {
     if (stdac) guard.prev = stdac((DPI_AWARENESS_CONTEXT)-4);  // PerMonitorV2
 
     auto win = std::make_unique<Application::Win>();
+    win->owner = this;
+    // Remember which Application we were shown in, so the destructor can pull
+    // the record back out. Cleared by ~Application (see below) so a Window
+    // that outlives the Application never dereferences it.
+    app_ = &app;
     win->title = title;
     win->size  = size;
     win->centerScreen = centerScreen;
@@ -13897,16 +14006,15 @@ inline void Pager_::SendPagerPos() {
 // (0,0) might be outside the client area) or stacked at the top-left.
 inline void Pager_::OnArrange(Rect final) {
     bounds_ = final;
-    if (content) {
-        // Give the content a "fits inside Pager" rect. We don't try to
-        // emulate the full PagerControl scrollable-coord model here —
-        // that's a much larger feature. Instead we treat Pager like
-        // a simple frame: content fills the Pager's client area, may
-        // overflow, and the user can wrap in ScrollView if they need
-        // real scrolling.
-        content->OnMeasure({ final.w, final.h });
-        content->OnArrange({ 0, 0, final.w, final.h });
-    }
+    // The content is laid out by Application::layoutRoot's container-body pass,
+    // which owns the content rect for every body-owning container.
+    //
+    // This function used to ALSO measure and arrange `content` here, and the
+    // comment above the Pager branch in layoutRoot claimed it did not — so both
+    // passes ran, the second overwriting the first. The rects happened to be
+    // identical, which is why nothing looked wrong, but it meant every Pager
+    // content subtree was measured twice per frame. Keeping ONE authority (the
+    // body pass) makes the invariant the comment states actually true.
 }
 inline void Pager_::OnSync() {
     if (!hwnd) return;
