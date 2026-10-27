@@ -7153,10 +7153,21 @@ inline void Application::createRuntimeWidget(Widget* w, HWND host) {
     // received had they been present when the window was first shown.
     for (auto& win : windows) {
         // Only touch widgets that live under THIS window.
+        //
+        // The widget records its top-level HWND at registration time, so
+        // the window can be found by comparing that handle instead of
+        // walking every window's whole tree looking for a matching HWND.
+        // The tree walk is the fallback for a widget whose handle was
+        // never recorded (one created outside an Application, or before
+        // the field existed) — correctness is never traded for speed.
         bool inThisWindow = false;
-        detail::WalkDeep(win->root, [&](Widget& cw) {
-            if (cw.hwnd == w->hwnd && w->hwnd) inThisWindow = true;
-        });
+        if (w->topHwnd_ && w->hwnd) {
+            inThisWindow = (win->hwnd == w->topHwnd_);
+        } else {
+            detail::WalkDeep(win->root, [&](Widget& cw) {
+                if (cw.hwnd == w->hwnd && w->hwnd) inThisWindow = true;
+            });
+        }
         if (!inThisWindow) continue;
 
         HFONT fontToUse = win->windowFont ? win->windowFont : defaultFont;
@@ -7884,6 +7895,12 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
     }
     case WM_NOTIFY: {
         NMHDR* nm = (NMHDR*)lParam;
+        // A WM_NOTIFY always carries a notification header, but the message
+        // is forwarded up the parent chain by the NotifyForwarder subclass,
+        // and a handler that posts one itself could get it with a null
+        // lParam. Dereferencing that would be a null-pointer crash inside
+        // the message pump.
+        if (!nm) return DefWindowProcW(hWnd, msg, wParam, lParam);
         Widget* sender = app->findByHwnd(nm->hwndFrom);
         if (sender && sender->OnWin32Message(hWnd, msg, wParam, lParam) == 0) return 0;
         return DefWindowProcW(hWnd, msg, wParam, lParam);
