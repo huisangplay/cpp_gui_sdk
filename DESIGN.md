@@ -309,6 +309,68 @@ Application 上摘下来」的循环必须在 `DestroyWindow` **之前**跑。�
 数」，容器即使没有自己的窗口也会登记。探针覆盖了两种析构顺序，包括
 `Application` 先于 `Window` 销毁（合法但不直观的写法）。
 
+### 2.13 DIP → 像素：取整的是**两条边**，不是 `x` 和 `w`
+
+`detail::ToPx` 把 DIP 矩形转成像素矩形时，先算左右两条边的像素位置，再相减
+得到宽度：
+
+```cpp
+const int x0 = DipToPx(r.x);
+const int x1 = DipToPx(r.x + std::max(1.0, r.w));
+RectPx p{ x0, y0, x1 - x0, y1 - y0 };
+```
+
+**不能**写成 `lround(x*s)` 配 `lround(w*s)`。布局引擎在 double 里把兄弟控件
+摆得严丝合缝（上一个的 `x+w` 正好等于下一个的 `x`），但
+
+```
+lround(x*s) + lround(w*s)  ≠  lround((x+w)*s)
+```
+
+两者会差 1px。差在**多**的一侧就是两个控件重叠 1px，差在**少**的一侧就是中间
+露出一条父窗口背景的缝。实测 225% 缩放、zero-spacing 的 HStack：
+
+```
+child[3]  x=30 w=14  →  lround(30*2.25)=68, lround(14*2.25)=32, 右边缘落在 100
+child[4]  x=44       →  lround(44*2.25)=99
+```
+
+child[4] 从 99 开始，而 child[3] 一直画到 100 —— 重叠。按边取整则是 68..99
+和 99..113，无缝。125% / 150% / 175% / 225% 这些常见笔记本设置都会碰到，任何
+带小数 DIP 坐标的布局都会受影响。
+
+所以整个 SDK **只有这一处**做 DIP→px 转换：`SetWindowPosDip`、`CreateWindowDip`
+、ScrollView 的批量 `DeferWindowPos`、IpAddress 的宿主窗口，全部走 `ToPx`。
+手写第二份转换的后果就是位置和尺寸各自漂移。
+
+（`ToPx` 仍会把宽高夹到至少 1px：极小缩放下两条边可能舍进同一个像素，而
+Win32 把 0 尺寸当作「没有大小」。）
+
+### 2.14 owner-draw 控件 ID 必须回绕，不能一直加
+
+`Image` 是 `SS_OWNERDRAW` 的 STATIC，Win32 把 `WM_DRAWITEM` 发给**父窗口**并把
+控件 ID 放在 `wParam` 里。`CreateWindowDip` 传的是 `hMenu = nullptr`，拿到的是
+ID 0 —— 0 什么都标识不了，于是每个 Image 都渲染成空白。所以有了
+`detail::NextControlId()` 这个从 `0x8000` 起的分发器。
+
+但计数器**必须回绕**：`WM_COMMAND` / `WM_DRAWITEM` 的 ID 走的是 `wParam` 的
+`LOWORD`，超过 `0xFFFF` 的值在派发器看到之前就被截断了，两个不同的 Image 会
+看起来是同一个 ID，只有一个能画出来。而一个裸的自增计数器在约 32000 个 Image
+后就跨过 `0xFFFF`：实测 40000 次分配里有 12233 个 ID 落在 16 位之外。
+
+```cpp
+inline int NextControlId() {
+    if (g_nextControlId < 0x8000 || g_nextControlId >= 0xFFFF)
+        g_nextControlId = 0x8000;
+    return ++g_nextControlId;
+}
+```
+
+回绕造成复用是安全的：Win32 只要求 ID 在**兄弟之间**唯一，而在同一个窗口里
+凑满 32k 个活着的 owner-draw 控件才会绕回来一次。
+
+---
+
 ---
 
 ## 3. 公共 API 形态

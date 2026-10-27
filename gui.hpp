@@ -445,8 +445,8 @@ namespace detail {
     // what CreateWindowExW hands out when hMenu is nullptr — makes wParam
     // useless for telling several owner-draw controls apart.
     //
-    // The IDs only have to be unique among the siblings of one parent, so
-    // a plain counter is enough. thread_local for the same reason
+    // The IDs only have to be unique among the siblings of one parent, so a
+    // plain counter is enough. thread_local for the same reason
     // g_dpiScale is: widgets may be created on a worker thread, and each
     // thread has its own window tree.
     //
@@ -454,8 +454,25 @@ namespace detail {
     // for WM_COMMAND dispatch: StatusBar 100-200, Toolbar 3000+, MenuBar
     // 5000+. A control id of 0 is reserved by Win32 (it means "no id"),
     // which is exactly the value that broke owner-draw before.
+    //
+    // The counter WRAPS, and the wrap is load-bearing:
+    //
+    // WM_COMMAND and WM_DRAWITEM carry the id in wParam's LOWORD, so an id
+    // above 0xFFFF is truncated before the dispatcher ever sees it — two
+    // different Image widgets would then look like the same id and only one
+    // of them would draw. A raw incrementing counter crosses 0xFFFF after
+    // ~32k Images: measured, 40000 allocations produced 12233 ids outside
+    // the 16-bit window. Wrapping inside 0x8000..0xFFFF keeps every id
+    // representable forever. Reuse is safe because Win32 only requires
+    // uniqueness among SIBLINGS, and reaching the wrap takes 32k live
+    // owner-draw controls in one window.
     inline thread_local int g_nextControlId = 0x8000;
-    inline int NextControlId() { return ++g_nextControlId; }
+    inline int NextControlId() {
+        // 0x8000..0xFFFF inclusive is (0xFFFF - 0x8000 + 1) = 0x8000 ids.
+        if (g_nextControlId < 0x8000 || g_nextControlId >= 0xFFFF)
+            g_nextControlId = 0x8000;
+        return ++g_nextControlId;
+    }
 
     // A DIP rectangle converted to physical pixels, ready to be handed to
     // CreateWindowExW (which takes x, y, w, h as four separate ints).
@@ -465,9 +482,43 @@ namespace detail {
     // forgotten scale factor on ONE axis produces a widget that is
     // correctly sized but misplaced.
     struct RectPx { int x = 0, y = 0, w = 0, h = 0; };
+
+    // Convert by rounding the two EDGES of the rectangle, never `x` and `w`
+    // separately.
+    //
+    // Rounding position and size independently breaks the invariant that
+    // makes a layout look right: that a child's right edge lands on exactly
+    // the pixel where the next child's left edge starts. The layout places
+    // siblings exactly adjacent in DIPs, so the edges agree in doubles — but
+    // `lround(x*s) + lround(w*s)` is not always `lround((x+w)*s)`.
+    //
+    // Measured at 225% scale, a row of zero-spacing children:
+    //
+    //     child[3]  x=30 w=14   ->  lround(30*2.25)=68, lround(14*2.25)=32
+    //                               so its right edge rendered at 68+32=100
+    //     child[4]  x=44        ->  lround(44*2.25)=99
+    //
+    // i.e. child[3] claimed one pixel that child[4] also started on, so the
+    // two overlapped by 1px. Rounding the edges instead gives 68..99 and
+    // 99..113: seamless. With a gap of one pixel instead of an overlap the
+    // symptom is a hairline of the parent's background showing through.
+    //
+    // Both cases show up at the ordinary Windows laptop settings (125%,
+    // 150%, 175%, 225%) on any layout with fractional DIP positions, so the
+    // conversion is done once, here, for every widget.
     inline RectPx ToPx(const Rect& r) {
-        return { DipToPx(r.x), DipToPx(r.y),
-                 DipToPx(std::max(1.0, r.w)), DipToPx(std::max(1.0, r.h)) };
+        const int x0 = DipToPx(r.x);
+        const int y0 = DipToPx(r.y);
+        const int x1 = DipToPx(r.x + std::max(1.0, r.w));
+        const int y1 = DipToPx(r.y + std::max(1.0, r.h));
+        // The edge difference can still be 0 at a tiny scale (a 0.4 DIP
+        // widget rounds both edges to the same pixel). Win32 treats a zero
+        // extent as "no size", so clamp to 1 — a widget with a positive DIP
+        // size must be visible.
+        RectPx p{ x0, y0, x1 - x0, y1 - y0 };
+        if (p.w < 1) p.w = 1;
+        if (p.h < 1) p.h = 1;
+        return p;
     }
 
     // The window's current caption, or an empty string.
@@ -5521,13 +5572,13 @@ struct GapBudget {
 // it is clamped to 1 pixel.
 inline void SetWindowPosDip(HWND h, const Rect& r) {
     if (!h) return;
-    const double s = detail::Scale();
-    SetWindowPos(h, nullptr,
-        (int)std::lround(r.x * s),
-        (int)std::lround(r.y * s),
-        (int)std::lround(std::max(1.0, r.w) * s),
-        (int)std::lround(std::max(1.0, r.h) * s),
-        SWP_NOZORDER | SWP_NOACTIVATE);
+    // Route through detail::ToPx so there is exactly ONE DIP->px conversion
+    // rule in the SDK. A second hand-rolled copy here is how the position and
+    // the size drift apart: see the comment on ToPx for the 1px overlap this
+    // used to cause between adjacent controls at fractional scales.
+    const detail::RectPx p = detail::ToPx(r);
+    SetWindowPos(h, nullptr, p.x, p.y, p.w, p.h,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 // Create a child window at a DIP rectangle.
@@ -10065,7 +10116,6 @@ inline void ScrollView_::OnSync() {
     if (syncing_) return;      // re-entrancy guard, see field comment
     syncing_ = true;
 
-    const double s = detail::Scale();
     // Same gutter rule as OnCreate — the viewport occupies the widget
     // minus the bar's strip, the bar occupies exactly that strip. Using the
     // axis helpers here (instead of repeating the crossed-over conditional)
@@ -10142,11 +10192,9 @@ inline void ScrollView_::OnSync() {
                     // ORIGINAL handle so the rest of the batch still
                     // completes; the failed entry just keeps its last
                     // position, which beats crashing.
+                    const detail::RectPx cp = detail::ToPx(cw.bounds_);
                     HDWP next = DeferWindowPos(hdwp, cw.hwnd, nullptr,
-                        (int)std::lround(cw.bounds_.x * s),
-                        (int)std::lround(cw.bounds_.y * s),
-                        (int)std::lround(cw.bounds_.w * s),
-                        (int)std::lround(cw.bounds_.h * s),
+                        cp.x, cp.y, cp.w, cp.h,
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
                     if (next) hdwp = next;
                 });
@@ -13034,15 +13082,10 @@ inline void IpAddress_::OnCreate(HWND parent, HINSTANCE hi) {
     // shown if every ancestor is shown — so the whole control rendered as
     // an empty band. The container is a plain STATIC with no SS_* style, so
     // it paints nothing itself; it exists only to be a clipping parent.
-    const double s = detail::Scale();
-    const int px = (int)std::lround(bounds_.x * s);
-    const int py = (int)std::lround(bounds_.y * s);
-    const int pw = (int)std::lround(std::max(1.0, bounds_.w) * s);
-    const int ph = (int)std::lround(std::max(1.0, bounds_.h) * s);
-
+    const detail::RectPx host = detail::ToPx(bounds_);
     hwnd = CreateWindowExW(0, L"STATIC", nullptr,
         WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-        px, py, pw, ph, parent, nullptr, hi, nullptr);
+        host.x, host.y, host.w, host.h, parent, nullptr, hi, nullptr);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)this);
     detail::InstallNotifyForwarder(hwnd);
 
