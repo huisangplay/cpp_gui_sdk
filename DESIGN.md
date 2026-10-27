@@ -397,6 +397,27 @@ app.layoutRoot(...);                           // 遍历 app.windows → 解引�
 所以 `Application::detaching` 是个深度计数，`detach()` 期间抑制这条 `PostQuitMessage`
 （和 `shuttingDown` 抑制 `~Application` 的那条是同一个道理，只是换了个触发路径）。
 
+### 2.16 Rebar 需要 comctl32 v6，v5 下没有任何办法让它工作
+
+`Rebar` 用原生 `REBARCLASSNAME` 控件。这条路在 comctl32 **v6** 下正常，在 v5.x
+下**根本走不通**，而且失败是静默的：
+
+- `RB_INSERTBAND` 在 v5 下拒绝**每一条** band（返回 -1，`RB_GETBANDCOUNT` 始终
+  为 0），包括最小的 `RBBIM_SIZE`-only 形式。
+- rebar 的高度由它自己的 band 决定。没有 band 就是 0 高。
+- 更麻烦的是 `SetWindowPos` **改不动**它的尺寸：实测无论是否带 `CCS_TOP`，对
+  rebar 发 `SetWindowPos(h, 0, 0, 0, 400, 120)` 之后 `GetWindowRect` 仍然是
+  「父宽 × 0」。也就是说「先给个高度、再插 band」这条补救路径也不存在。
+
+结果是 v5 下 rebar 恒为一条 0 高的空带，band 子控件被 sync 塌到 rebar 原点的
+2x2。这**不是 SDK 的布局 bug**，而是构建配置问题 —— 进程没有链接 v6 manifest。
+`probe_rebar_band` 因此在这种环境里显式 SKIP 而不是报失败，`probe_dip_px_roundtrip`
+的 band 部分同样 SKIP。
+
+要让 rebar 真正工作，应用必须用 v6 manifest（本仓库的 `embed_manifest` 工具就是
+干这个的，`probe_manifest_inject` 覆盖了注入结果）。真要支持 v5，唯一的办法是
+不用 `REBARCLASSNAME`，改用普通容器自己画 band —— 那是另一套实现，不是修 bug。
+
 ---
 
 ---
