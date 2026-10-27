@@ -10,6 +10,9 @@ tools/*_res.o
 # Sample screenshots (regenerate with tools\snap.ps1)
 shots/*.png
 
+# Output of tools\verify_manifest.exe
+probe_manifest.out.log
+
 # Stray debug artifacts from ad-hoc probes
 tools/_*.exe
 tools/_*.txt

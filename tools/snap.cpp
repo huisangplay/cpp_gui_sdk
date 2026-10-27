@@ -13,8 +13,17 @@
 #include <cwchar>
 #include <vector>
 
+// MSVC accepts `#pragma comment(lib, ...)`. GCC and Clang both warn about
+// unknown pragmas, so the diagnostic is suppressed there.
+#ifdef __GNUC__
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wunknown-pragmas"
+#endif
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
+#ifdef __GNUC__
+#  pragma GCC diagnostic pop
+#endif
 
 namespace {
 

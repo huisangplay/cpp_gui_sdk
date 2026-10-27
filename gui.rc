@@ -12,7 +12,8 @@
 //   g++ ... gui_res.o -o app.exe
 //
 // See embed_manifest.bat for embedding the manifest into an ALREADY-built
-// exe (post-link), and build_all.bat / build_all.ps1 for the build-time path.
+// exe (post-link) — that is the path build_samples.bat and run_probes.bat
+// use.
 
 #define RT_MANIFEST 24
 

@@ -366,6 +366,7 @@ powershell -ExecutionPolicy Bypass -File tools\make_assets.ps1
 | `tools/avinfo.cpp` | dumps an AVI's headers (frame rate, geometry, codec) |
 | `tools/smoke.cpp` | launches a sample and reports whether its window and controls exist |
 | `tools/snap.cpp` | launches a sample and writes a PNG of its window |
+| `tools/snap.ps1` | the same, as a PowerShell script that can also crop and scale the capture |
 | `tools/make_assets.ps1` | generates `samples/assets/checker.png` and `spinner.avi` |
 
 `embed_manifest.bat` drives the first one. To rebuild them by hand:

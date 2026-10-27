@@ -5591,25 +5591,19 @@ constexpr double kMenuStripHeight = 20.0;
 
 // ── Shared stack-space accounting ──
 //
-// VStack/HStack/Grid all need the same two quantities — "how much total gap
-// do I owe" and "how much gap do I advance per child".
-//
-// Callers MUST use GapBudget::Total for budget arithmetic (fitting children
-// into a box) and GapBudget::PerChild for cursor advancement (placing them).
-// Keeping the two derivations adjacent makes the "total vs per-child"
-// distinction impossible to miss.
+// VStack/HStack/Grid all need the same quantity: "how much total gap do I
+// owe". The per-child gap is just `spacing` itself, so the budget only has
+// to carry the total.
 
 struct GapBudget {
-    double total    = 0.0;  // space consumed by ALL gaps
-    double perChild = 0.0;  // space consumed between two adjacent children
+    double total = 0.0;  // space consumed by ALL gaps
 
     // `visibleCount` counts only children that will actually be placed;
     // hidden children must not contribute a gap or the row ends up with a
     // phantom gap the cursor then walks through.
     static GapBudget Make(int visibleCount, double spacing) {
-        if (visibleCount < 2) return { 0.0, 0.0 };
-        double total = spacing * (double)(visibleCount - 1);
-        return { total, total / (double)(visibleCount - 1) };
+        if (visibleCount < 2) return { 0.0 };
+        return { spacing * (double)(visibleCount - 1) };
     }
 };
 

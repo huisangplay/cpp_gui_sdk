@@ -43,7 +43,7 @@ int wmain(int argc, wchar_t** argv) {
     if (hwnd) {
         int n = 0;
         struct Ctx { int count; } ctx{ 0 };
-        EnumChildWindows(hwnd, [](HWND c, LPARAM p) -> BOOL {
+        EnumChildWindows(hwnd, [](HWND, LPARAM p) -> BOOL {
             ((Ctx*)p)->count++;
             return TRUE;
         }, (LPARAM)&ctx);
