@@ -933,9 +933,11 @@ public:
         if constexpr (std::is_copy_constructible_v<T>) {
             T v = value_;
             for (size_t i = 0; i < snap.size(); ++i) {
-                // `alive` may have shrunk if the Observable was destroyed
-                // mid-dispatch (the destructor clears it), so the index is
-                // range-checked before every access.
+                // `alive` is range-checked before every access: a watcher
+                // is allowed to disconnect itself (or another slot) during
+                // this same notify(), and the slot table is only guaranteed
+                // to be in range for the indices that existed when the
+                // snapshot was taken.
                 if (i >= map->alive.size()) break;
                 if (map->alive[i] && snap[i]) snap[i](v);
             }
