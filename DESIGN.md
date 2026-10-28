@@ -1441,6 +1441,11 @@ PE 头是否仍然完整。
 |---|---|---|
 | `DateTimePicker` | `if (value.wYear) SetSystemtime(...)` | 判断条件正是被清空的字段，`value = SYSTEMTIME{}` 永远推不下去；`Clear()` 只给控件发 `GDT_NONE` 却不改模型，下一次 sync 把旧日期写回来 |
 | `MonthCalendar_` | `OnSync` 只调 `SyncPosAndEnable()`；`OnCreate` 只应用 range | `value` 从未进入控件，`Options{ .value = ... }` 是空操作，日历停在今天 |
+| `Slider` / `Progress` | `OnSync` 只推位置，不推 range | `minValue` / `maxValue` 是只写字段：赋值后原生轨道还是旧范围。另外 `TBM_SETRANGE` / `PBM_SETRANGE` 是 **16 位**形式，范围超过 65535 会绕成负数——要用 `TBM_SETRANGEMIN`/`MAX` 和 `PBM_SETRANGE32` |
+| `Checkbox` / `Radio` | `OnSync` 不推勾选状态 | `checked` / `checkState` 是只写字段：赋值后原生按钮不变。`Checkbox` 更糟——旧代码**先读回**再比较，那次赋值不是被忽略而是被**覆盖**掉 |
+| `Image` | `OnSync` 只调 `SyncPosAndEnable()` | `filePath` / `resourceName` 是只写字段：赋值并 sync 之后画面还是空的 |
+| `TabControl_` | `OnSync` 不推选中项 | `selectedIndex` 是只写字段：赋值后原生标签条不动，旧页的正文也还留在屏幕上 |
+| `Animate_` | `OnCreate` 读一次 `filePath` | 换路径后控件还在放**旧**动画 |
 
 正确的形态是**读回再比**：
 
@@ -1455,10 +1460,50 @@ SendMessageW(hwnd, MCM_SETCURSEL, 0, (LPARAM)&value);
 
 1. **幂等**。无条件重推会让每次 layout 都滚回选中月、重建日期文本，
    和 `Hotkey` / `Slider` / `Progress` 里已经写明的那条代价一样。
+   `Image` 的重推尤其贵——那是一次 PNG 解码。
 2. **两个方向都覆盖**。清空（`SYSTEMTIME{}` / `-1`）和设置同样重要，
    守卫条件不能依赖「被清空的恰好是那个字段」。
 3. **setter 要同步模型**。`Clear()` 这种只发原生消息不改字段的写法，
    在「`OnSync` 会重推模型」的前提下必然被回滚。
+
+### 12.1 互斥的控件：推模型时要把整个组一起推
+
+`Radio` 组的互斥是**原生控件的行为**，而且只在**用户点击**时发生：
+
+| 动作 | 同组的另一个 radio |
+|---|---|
+| 用户点击 | 原生自动取消选中（实测） |
+| `BM_SETCHECK(BST_CHECKED)` | **不会**取消（实测）——两个按钮同时显示选中 |
+
+所以「模型说 B 选中」要变成「屏幕上只有 B 选中」，SDK 得自己把同组的
+其他 radio 的**原生状态**和**模型**一起清掉。`BM_SETCHECK` 不发
+`BN_CLICKED`，因此这一步是静默的（§3.6：程序改动不发信号）。
+
+反过来，**只有真正接管了选择权的那个 radio** 才能清同组。清除动作必须
+跟着「这次真的推送了」走，否则会出现这样的死循环：
+
+```
+A 已选中；程序改选 B
+  同步 A：模型和原生都是选中 → 什么也没推 → 但若此时清同组，就把 B 的模型清了
+  同步 B：模型已经是 false → 什么也不推 → B 永远选不上
+```
+
+实测（修复前）：`ra->checked = true; sync;` 然后
+`rb->checked = true; sync;` —— B 没有被选中。
+
+### 12.2 「模型说选中」和「用户点了」是两回事
+
+`Checkbox` 的 `OnSync` 既有推送（模型 → 控件）又有读回（控件 → 模型），
+读回的那一步会把模型**归一到屏幕**。这意味着：
+
+- 程序改了模型，sync 之后模型仍然是程序改的那个值（推送先把它写进控件，
+  读回再读出同一个值）；
+- 用户点了控件，`BN_CLICKED` 先把新状态写进模型，随后的 sync 读回同一个
+  值，模型不变。
+
+两种情况都不产生反馈回路，因为 `BM_SETCHECK` 不发 `BN_CLICKED`，而读回
+只在状态**真的**变了时才回写绑定目标。
+
 
 
 ## 13. 原生控件的「寻址方式」

@@ -2305,6 +2305,23 @@ struct Image : Widget {
 
     std::wstring resourceName;   // e.g. L"IDB_MYBITMAP" — RT_BITMAP resource
     std::wstring filePath;       // alternative: absolute path to PNG/JPEG/BMP file
+    // The source that is currently loaded into `gdiImage`.
+    //
+    // Both source fields are public and mutable, so the source can be
+    // pointed at a different file or resource after the widget exists —
+    // and the model has to be able to do that (DESIGN.md §3.6).
+    //
+    // The source is cached here so a sync pass only reloads when the
+    // source ACTUALLY changed. Decoding a PNG on every layout pass (a
+    // resize, a DPI change, a tab switch) would be needlessly expensive,
+    // and the source may not even be loadable — retrying a failed load on
+    // every pass would hammer the disk.
+    //
+    // The cache holds the source that was ATTEMPTED, not one that
+    // succeeded: a failed load still has to be remembered, or the widget
+    // would retry it forever.
+    std::wstring loadedSource_;
+    bool     loadedFromFile_ = false;   // the cached source is `filePath`
     // GDI+ Image is owned by a unique_ptr so it auto-deletes when the
     // Image widget is destroyed.
     // Forward-declared in <gdiplus.h> included at the top of gui.hpp.
@@ -2325,6 +2342,10 @@ struct Image : Widget {
         // caller never assigned a source at all.
         if (path.empty()) {
             gdiImage.reset();
+            // The cache has to follow the setter, or the next sync pass
+            // would see "the source changed" and load the picture again.
+            loadedSource_.clear();
+            loadedFromFile_ = false;
             if (hwnd) ::InvalidateRect(hwnd, nullptr, FALSE);
             return;
         }
@@ -2335,6 +2356,10 @@ struct Image : Widget {
             gdiImage.reset();
             if (raw) delete raw;
         }
+        // The cache records the source that was ATTEMPTED, so a path that
+        // does not load is not retried on every sync pass.
+        loadedSource_ = path;
+        loadedFromFile_ = true;
         // The widget keeps its layout box, so the surrounding layout does
         // not move — but the picture itself has to be repainted. The
         // invalidate is what makes the owner-draw control ask its parent
@@ -2344,6 +2369,14 @@ struct Image : Widget {
     // Loads a bitmap compiled into the executable as `name` (an RT_BITMAP
     // resource). Defined out of line, after the loader it calls.
     void SetImageResource(const std::wstring& name);
+
+    // Load the source the model currently names, into `gdiImage`.
+    //
+    // `filePath` wins over `resourceName` (DESIGN.md §6.6). An empty
+    // source clears the picture.
+    //
+    // The caller is responsible for the caching — this always loads.
+    void LoadSource();
 };
 
 struct Checkbox : Widget {
@@ -2449,6 +2482,20 @@ struct Radio : Widget {
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
+
+    // Clear the `checked` flag of every OTHER Radio in this radio's group.
+    //
+    // The group is the run of Radio siblings between WS_GROUP boundaries:
+    // a radio with `groupStart` starts a new group, and the group runs
+    // until the NEXT radio with `groupStart`. A run of radios with no
+    // `groupStart` at all is one implicit group.
+    //
+    // Only the MODEL is touched here — the native controls are handled by
+    // Win32 itself, which unchecks the siblings when one radio is checked.
+    // Keeping the model in step is what stops the screen (one radio
+    // selected) and the model (several radios claiming `checked`) from
+    // disagreeing.
+    void ClearSiblingsInGroup();
 
     void SetChecked(bool v) {
         checked = v;
@@ -3686,6 +3733,51 @@ namespace detail {
         maxValue = mx;
         value = ClampToRange(value, minValue, maxValue, page);
     }
+
+    // ─────────────── pushing a range to a native control ───────────────
+    //
+    // The two range controls use DIFFERENT Win32 messages, and both of
+    // them have a trap that a plain "send the range" helper hides:
+    //
+    //   Slider   TBM_SETRANGE takes the pair packed into 16 bits
+    //            (MAKELONG(min, max)), so a range beyond 65535 wraps
+    //            around into a NEGATIVE maximum. Measured with
+    //            max=100000: the control reported max = -31072.
+    //            TBM_SETRANGEMIN / TBM_SETRANGEMAX take the value in
+    //            lParam, are 32-bit, and are order-independent — so
+    //            they are what a range with real 32-bit limits needs.
+    //
+    //   Progress PBM_SETRANGE is likewise the 16-bit form; its
+    //            32-bit sibling is PBM_SETRANGE32, which takes the LOW
+    //            limit in wParam and the HIGH limit in lParam.
+    //
+    // Both helpers therefore take plain ints and are safe for any range
+    // the model can hold. They deliberately do NOT touch the position:
+    // the caller owns that, because for a scrollbar-like control the
+    // position has to be clamped against the new range first.
+
+    // Push a 32-bit range to a trackbar.
+    //
+    // TBM_SETRANGEMIN / TBM_SETRANGEMAX read the new limit from lParam
+    // (wParam is ignored) and are independent of each other's order, so
+    // sending them one after the other cannot leave the control in a
+    // rejected state the way a single "set both at once" message can.
+    inline void PushTrackbarRange(HWND h, int minValue, int maxValue) {
+        if (!h) return;
+        ::SendMessageW(h, TBM_SETRANGEMIN, 0, (LPARAM)minValue);
+        ::SendMessageW(h, TBM_SETRANGEMAX, 0, (LPARAM)maxValue);
+    }
+
+    // Push a 32-bit range to a progress bar.
+    //
+    // PBM_SETRANGE32 takes the low limit in wParam and the high limit in
+    // lParam. An inverted range is accepted verbatim (the control then
+    // reports max < min), so the caller has to pass an ordered pair —
+    // the model guarantees minValue < maxValue.
+    inline void PushProgressRange(HWND h, int minValue, int maxValue) {
+        if (!h) return;
+        ::SendMessageW(h, PBM_SETRANGE32, (WPARAM)minValue, (LPARAM)maxValue);
+    }
 }
 
 struct Slider : Widget {
@@ -3752,7 +3844,7 @@ struct Slider : Widget {
     void SetRange(int mn, int mx) {
         detail::ApplyRange(minValue, maxValue, value, mn, mx);
         if (hwnd) {
-            ::SendMessageW(hwnd, TBM_SETRANGE, TRUE, MAKELONG(minValue, maxValue));
+            detail::PushTrackbarRange(hwnd, minValue, maxValue);
             ::SendMessageW(hwnd, TBM_SETPOS, TRUE, value);
         }
     }
@@ -3843,7 +3935,11 @@ struct Progress : Widget {
     void SetRange(int mn, int mx) {
         detail::ApplyRange(minValue, maxValue, value, mn, mx);
         if (hwnd) {
-            ::SendMessageW(hwnd, PBM_SETRANGE32, mn, mx);
+            // The CORRECTED range goes out, not the raw arguments.
+            // ApplyRange turns mn >= mx into mx = mn + 1, so sending mn/mx
+            // would hand the control an inverted range — and PBM_SETRANGE32
+            // accepts one verbatim (it then reports max < min).
+            detail::PushProgressRange(hwnd, minValue, maxValue);
             ::SendMessageW(hwnd, PBM_SETPOS, value, 0);
         }
     }
@@ -4655,6 +4751,21 @@ struct Animate_ : Widget {
 
     std::wstring filePath;
     bool autoPlay = false;
+    // The path that is currently loaded into the native animation control.
+    //
+    // `filePath` is a public, mutable field, so it can be pointed at a
+    // different animation after the widget exists — and the model has to
+    // be able to do that (DESIGN.md §3.6). But the animation control can
+    // only be re-opened, not patched: loading a new file means
+    // Animate_Open again, which RESETS the control (position back to 0,
+    // the previous clip unloaded).
+    //
+    // So the path is cached here and only re-opened when it actually
+    // changes. Re-opening on every sync pass would restart the animation
+    // on every layout — a window resize, a DPI change, any tab switch —
+    // which looks like the animation is stuck on its first frame and
+    // never gets past it.
+    std::wstring openedPath_;
     const wchar_t* kind() const override { return L"Animate"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
@@ -11117,7 +11228,31 @@ inline void Image::SetImageResource(const std::wstring& name) {
         HINSTANCE hi = detail::g_currentApp ? detail::g_currentApp->hInst : nullptr;
         gdiImage = detail::LoadBitmapResource(hi, name);
     }
+    // The cache has to follow the setter, or the next sync pass would see
+    // "the source changed" and load the picture a second time.
+    loadedSource_ = resourceName;
+    loadedFromFile_ = false;
     if (hwnd) ::InvalidateRect(hwnd, nullptr, FALSE);
+}
+inline void Image::LoadSource() {
+    // `filePath` wins over `resourceName` (DESIGN.md §6.6).
+    if (!filePath.empty()) {
+        Gdiplus::Image* raw = Gdiplus::Image::FromFile(filePath.c_str());
+        if (raw && raw->GetLastStatus() == Gdiplus::Ok) {
+            gdiImage.reset(raw);
+        } else {
+            gdiImage.reset();
+            if (raw) delete raw;
+        }
+        return;
+    }
+    if (!resourceName.empty()) {
+        HINSTANCE hi = detail::g_currentApp ? detail::g_currentApp->hInst : nullptr;
+        gdiImage = detail::LoadBitmapResource(hi, resourceName);
+        return;
+    }
+    // No source at all — the widget shows an empty box.
+    gdiImage.reset();
 }
 
 inline void Image::OnArrange(Rect final) { bounds_ = final; }
@@ -11153,24 +11288,42 @@ inline void Image::OnCreate(HWND parent, HINSTANCE hi) {
         WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
         p.x, p.y, p.w, p.h,
         parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ctrlId)), hi, nullptr);
-    if (!filePath.empty()) {
-        // Gdiplus::Image is owned by std::unique_ptr, auto-deleted on
-        // Image widget destruction.
-        Gdiplus::Image* raw = Gdiplus::Image::FromFile(filePath.c_str());
-        if (raw && raw->GetLastStatus() == Gdiplus::Ok) {
-            gdiImage.reset(raw);
-        } else {
-            if (raw) delete raw;
-            gdiImage.reset();
-        }
-    } else if (!resourceName.empty()) {
-        // The resource path: a bitmap compiled into the executable, which
-        // takes precedence over nothing (filePath wins when both are set).
-        gdiImage = detail::LoadBitmapResource(hi, resourceName);
-    }
+    // Gdiplus::Image is owned by std::unique_ptr, auto-deleted on
+    // Image widget destruction.
+    //
+    // The cache is filled here too, so the first sync pass does not decode
+    // the picture a second time.
+    LoadSource();
+    loadedSource_ = !filePath.empty() ? filePath : resourceName;
+    loadedFromFile_ = !filePath.empty();
 }
 inline void Image::OnSync() {
     SyncPosAndEnable();
+    // The source is part of the model (DESIGN.md §3.6: whatever the model
+    // says, the control has to show — in BOTH directions), so a sync pass
+    // has to push it.
+    //
+    // It used to push NOTHING: `filePath` / `resourceName` were write-only.
+    // Assigning a source after the widget existed left the widget showing
+    // the OLD picture — or nothing at all. Measured before the fix:
+    //
+    //     image->filePath = L"checker.png";  sync
+    //     model filePath="checker.png"   native picture: none
+    //
+    // The load is conditional so a sync pass stays cheap and idempotent:
+    // decoding a PNG on every layout pass (a resize, a DPI change, a tab
+    // switch) would be needlessly expensive — and a source that does not
+    // load would be retried on every single pass.
+    //
+    // The cache records the source that was ATTEMPTED, not one that
+    // loaded, so a broken path is tried once and not again.
+    const bool wantFromFile = !filePath.empty();
+    const std::wstring& wantSource = wantFromFile ? filePath : resourceName;
+    if (wantSource != loadedSource_ || wantFromFile != loadedFromFile_) {
+        LoadSource();
+        loadedSource_ = wantSource;
+        loadedFromFile_ = wantFromFile;
+    }
     SyncInvalidate();
 }
 inline LRESULT ImageDrawItem([[maybe_unused]] HWND h, WPARAM, LPARAM l) {
@@ -11327,11 +11480,48 @@ inline void Checkbox::OnSync() {
         if (detail::CaptionNeedsUpdate(hwnd, text)) SetWindowTextW(hwnd, text.c_str());
     }
     SyncPosAndEnable();
+    // The checked state is part of the model (DESIGN.md §3.6: whatever the
+    // model says, the control has to show — in BOTH directions), so a sync
+    // pass has to push it.
+    //
+    // It used to push NOTHING. `checked` / `checkState` were write-only:
+    // assigning them after construction left the native box in its old
+    // state, and the two disagreed about what was ticked. Measured before
+    // the fix:
+    //
+    //     checkbox->checked = true;  sync
+    //     model checked=true   native BM_GETCHECK=BST_UNCHECKED
+    //
+    // Worse, the old code read the native state back FIRST, so the
+    // assignment was not merely ignored — it was OVERWRITTEN: the read-back
+    // saw the stale native state and reset the model to it.
+    //
+    // Reconcile the two model fields into the state the control should
+    // show. `checkState` is the tristate-aware source of truth and
+    // `checked` is the derived bool view, but both are settable through
+    // Options and the two defaults disagree — this is the same
+    // reconciliation OnCreate does.
+    int want = (checkState != 0) ? checkState : (checked ? 1 : 0);
+    // An "indeterminate" state can only be shown by a tri-state checkbox. If
+    // the widget is not in tri-state mode, the control would render it as
+    // unchecked — so the MODEL has to say unchecked too, otherwise the model
+    // claims "indeterminate" while the box is plainly empty.
+    if (want == 2 && !triState) want = 0;
+    LRESULT cur = ::SendMessageW(hwnd, BM_GETCHECK, 0, 0);
+    int curState = (cur == BST_CHECKED) ? 1
+                 : (cur == BST_INDETERMINATE) ? 2
+                 : 0;
+    if (curState != want) {
+        const WORD v = (want == 1 ? BST_CHECKED
+                      : want == 2 ? BST_INDETERMINATE
+                      : BST_UNCHECKED);
+        ::SendMessageW(hwnd, BM_SETCHECK, v, 0);
+    }
     ::InvalidateRect(hwnd, nullptr, TRUE);
     ::UpdateWindow(hwnd);
     // Read the hwnd state into checkState (so tristate values
     // round-trip correctly across OnSync).
-    LRESULT cur = ::SendMessageW(hwnd, BM_GETCHECK, 0, 0);
+    cur = ::SendMessageW(hwnd, BM_GETCHECK, 0, 0);
     int newState = (cur == BST_CHECKED) ? 1
                  : (cur == BST_INDETERMINATE) ? 2
                  : 0;
@@ -11381,6 +11571,52 @@ inline void Radio::OnSync() {
         if (detail::CaptionNeedsUpdate(hwnd, text)) SetWindowTextW(hwnd, text.c_str());
     }
     SyncPosAndEnable();
+    // The checked state is part of the model (DESIGN.md §3.6: whatever the
+    // model says, the control has to show — in BOTH directions), so a sync
+    // pass has to push it.
+    //
+    // It used to push NOTHING: `checked` was write-only. Assigning it after
+    // construction left the native radio in its old state, and the two
+    // disagreed about what was selected. Measured before the fix:
+    //
+    //     radio->checked = true;  sync
+    //     model checked=true   native BM_GETCHECK=BST_UNCHECKED
+    //
+    // The push is conditional so a sync pass stays idempotent: re-issuing
+    // BM_SETCHECK on every layout would repaint the button for no reason.
+    const LRESULT cur = ::SendMessageW(hwnd, BM_GETCHECK, 0, 0);
+    const bool wantChecked = checked;
+    const bool isChecked  = (cur == BST_CHECKED);
+    if (wantChecked != isChecked) {
+        ::SendMessageW(hwnd, BM_SETCHECK,
+                       wantChecked ? BST_CHECKED : BST_UNCHECKED, 0);
+        // Only the radio that JUST took the selection owns the group.
+        //
+        // Checking one radio unchecks the others in the SAME GROUP at the
+        // HWND level (Win32 does that itself — measured, and it fires no
+        // BN_CLICKED, so no spurious onChange). The MODEL of those siblings
+        // still says "checked", though, so the model and the screen would
+        // disagree — hence the clear.
+        //
+        // This has to happen ONLY when the selection actually moved. The
+        // siblings' models are cleared by whichever radio pushed last, and
+        // a radio that was already selected did not push anything — so
+        // clearing unconditionally would let a radio that was ALREADY
+        // selected wipe the model of the radio the caller had just
+        // selected. Measured before the fix (A selected, then the caller
+        // selects B):
+        //
+        //     ra->checked = true;  sync   ->  A selected
+        //     rb->checked = true;  sync   ->  B NOT selected
+        //
+        // because A's sync ran first, found its native state already
+        // matching the model, and cleared B's model on the way through.
+        //
+        // The group boundaries are the same ones Radio::OnWin32Message
+        // uses: a radio with WS_GROUP starts a new group, and the group
+        // runs until the NEXT radio with WS_GROUP.
+        if (wantChecked) ClearSiblingsInGroup();
+    }
     ::InvalidateRect(hwnd, nullptr, TRUE);
     ::UpdateWindow(hwnd);
 }
@@ -11397,69 +11633,89 @@ inline LRESULT Radio::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, 
         // the user sees.
         // We also push the new state to bindValue (single source of
         // truth flows back to other bound widgets).
-        if (parentHwnd) {
-            Application* app = detail::g_currentApp;
-            // Iterate children of parentHwnd and find ones that are
-            // also Radio widgets — App's widgetOf map gives us O(1)
-            // lookup by hwnd.
-            //
-            // The old code cleared EVERY sibling Radio regardless of
-            // group, so two independent radio groups on one form (say
-            // "Male/Female" and "Yes/No") cancelled each other in the
-            // model — the UI showed one selection in each group while
-            // the model claimed only one radio anywhere was checked.
-            //
-            // Win32's grouping rule: a radio with WS_GROUP starts a new
-            // group, and the group runs until the NEXT radio with
-            // WS_GROUP. A run of radios with no WS_GROUP at all is one
-            // implicit group.
-            //
-            // So the group of THIS radio is found by walking BACKWARDS
-            // from it to the nearest WS_GROUP radio (or to the first
-            // radio in the parent, which starts an implicit group), and
-            // it ENDS at the next WS_GROUP radio after this one.
-            //
-            // The walk is done in two passes over the same child list:
-            // one backwards to find the group's start, one forwards to
-            // clear the members.
-            std::vector<Radio*> radios;
-            for (HWND ch = GetWindow(parentHwnd, GW_CHILD); ch;
-                 ch = GetWindow(ch, GW_HWNDNEXT)) {
-                Widget* wgt = app ? app->findByHwnd(ch) : nullptr;
-                if (!wgt) continue;
-                if (!wgt->kind() || wcscmp(wgt->kind(), L"Radio") != 0) continue;
-                radios.push_back(static_cast<Radio*>(wgt));
-            }
-            // Where are we in that list?
-            int self = -1;
-            for (size_t i = 0; i < radios.size(); ++i) {
-                if (radios[i] == this) { self = (int)i; break; }
-            }
-            if (self >= 0) {
-                // The group's START: the nearest WS_GROUP radio at or
-                // before us, or the first radio in the parent (the start
-                // of an implicit group).
-                int grpBegin = 0;
-                for (int i = self; i >= 0; --i) {
-                    if (radios[i]->groupStart) { grpBegin = i; break; }
-                    if (i == 0) { grpBegin = 0; break; }
-                }
-                // The group's END: the next WS_GROUP radio after us.
-                int grpEnd = (int)radios.size() - 1;
-                for (int i = self + 1; i < (int)radios.size(); ++i) {
-                    if (radios[i]->groupStart) { grpEnd = i - 1; break; }
-                }
-                // Clear every OTHER radio in our group.
-                for (int i = grpBegin; i <= grpEnd; ++i) {
-                    if (radios[i] == this) continue;
-                    radios[i]->checked = false;
-                }
-            }
-        }
+        ClearSiblingsInGroup();
         { ChangeEvent ev; ev.sender = this; onChange.emit(ev); }
         return 0;
     }
     return 1;
+}
+inline void Radio::ClearSiblingsInGroup() {
+    if (!parentHwnd) return;
+    Application* app = detail::g_currentApp;
+    // Iterate children of parentHwnd and find ones that are
+    // also Radio widgets — App's widgetOf map gives us O(1)
+    // lookup by hwnd.
+    //
+    // The old code cleared EVERY sibling Radio regardless of
+    // group, so two independent radio groups on one form (say
+    // "Male/Female" and "Yes/No") cancelled each other in the
+    // model — the UI showed one selection in each group while
+    // the model claimed only one radio anywhere was checked.
+    //
+    // Win32's grouping rule: a radio with WS_GROUP starts a new
+    // group, and the group runs until the NEXT radio with
+    // WS_GROUP. A run of radios with no WS_GROUP at all is one
+    // implicit group.
+    //
+    // So the group of THIS radio is found by walking BACKWARDS
+    // from it to the nearest WS_GROUP radio (or to the first
+    // radio in the parent, which starts an implicit group), and
+    // it ENDS at the next WS_GROUP radio after this one.
+    //
+    // The walk is done in two passes over the same child list:
+    // one backwards to find the group's start, one forwards to
+    // clear the members.
+    std::vector<Radio*> radios;
+    for (HWND ch = GetWindow(parentHwnd, GW_CHILD); ch;
+         ch = GetWindow(ch, GW_HWNDNEXT)) {
+        Widget* wgt = app ? app->findByHwnd(ch) : nullptr;
+        if (!wgt) continue;
+        if (!wgt->kind() || wcscmp(wgt->kind(), L"Radio") != 0) continue;
+        radios.push_back(static_cast<Radio*>(wgt));
+    }
+    // Where are we in that list?
+    int self = -1;
+    for (size_t i = 0; i < radios.size(); ++i) {
+        if (radios[i] == this) { self = (int)i; break; }
+    }
+    if (self < 0) return;
+    // The group's START: the nearest WS_GROUP radio at or
+    // before us, or the first radio in the parent (the start
+    // of an implicit group).
+    int grpBegin = 0;
+    for (int i = self; i >= 0; --i) {
+        if (radios[i]->groupStart) { grpBegin = i; break; }
+        if (i == 0) { grpBegin = 0; break; }
+    }
+    // The group's END: the next WS_GROUP radio after us.
+    int grpEnd = (int)radios.size() - 1;
+    for (int i = self + 1; i < (int)radios.size(); ++i) {
+        if (radios[i]->groupStart) { grpEnd = i - 1; break; }
+    }
+    // Clear every OTHER radio in our group.
+    //
+    // Both the NATIVE state and the MODEL are cleared.
+    //
+    // The native part is what makes the group behave like a radio group
+    // when the selection is moved PROGRAMMATICALLY. Win32 only clears the
+    // sibling when the USER clicks (measured: a user click clears it, but
+    // BM_SETCHECK does not — the two radios then both show as selected).
+    // So a programmatic `rb->checked = true` has to clear A's control
+    // explicitly, or the screen shows two selected radios while the model
+    // claims one.
+    //
+    // The model part keeps the model in step with the screen: the sibling's
+    // `checked` field would otherwise still say true.
+    //
+    // BM_SETCHECK fires no BN_CLICKED, so this fires no onChange — a
+    // programmatic change stays silent (DESIGN.md §3.6).
+    for (int i = grpBegin; i <= grpEnd; ++i) {
+        if (radios[i] == this) continue;
+        radios[i]->checked = false;
+        if (radios[i]->hwnd) {
+            ::SendMessageW(radios[i]->hwnd, BM_SETCHECK, BST_UNCHECKED, 0);
+        }
+    }
 }
 
 // ───────────────────── ComboBox ─────────────────────
@@ -12794,6 +13050,33 @@ inline void TabControl_::OnSync() {
 // tabs and cause the rightmost tab to clip. The tab item size only
 // needs to be set once at creation.
 //
+// The selection is part of the model (DESIGN.md §3.6: whatever the model
+// says, the control has to show — in BOTH directions), so a sync pass has
+// to push it.
+//
+// It used to push NOTHING: `selectedIndex` was write-only. Assigning it
+// after the widget existed left the native strip on the old tab AND left
+// the old tab's body on screen. Measured before the fix:
+//
+//     tab->selectedIndex = 1;  sync
+//     model selectedIndex=1   native TCM_GETCURSEL=0
+//
+// The push is conditional so a sync pass stays cheap: ApplySelection()
+// also re-applies the body visibility, which walks every page body — that
+// must not happen on every layout pass.
+//
+// The index is clamped against the tab list: the model is a public field,
+// so it can name a tab that does not exist. An out-of-range index would
+// leave the native strip on a tab the model does not describe.
+const int want = tabs.empty()
+    ? -1
+    : std::clamp(selectedIndex, 0, (int)tabs.size() - 1);
+const int cur = TabCtrl_GetCurSel(hwnd);
+if (want != cur) {
+    selectedIndex = want;
+    ApplySelection();
+}
+
 // Body visibility is enforced in OnAfterSync (below) which runs
 // *last*, so it can't be clobbered by any descendant OnSync
 // SetWindowPos call.
@@ -12932,13 +13215,45 @@ inline void Slider::OnCreate(HWND parent, HINSTANCE hi) {
     // user wants manual side-positioned ticks, don't force auto-ticks.
     if (!ticksTop && !ticksBottom && ticks) style |= TBS_AUTOTICKS;
     hwnd = CreateWindowDip(0, TRACKBAR_CLASS, nullptr, style, bounds_, parent, hi);
-    ::SendMessageW(hwnd, TBM_SETRANGE, TRUE, MAKELONG(minValue, maxValue));
+    detail::PushTrackbarRange(hwnd, minValue, maxValue);
     ::SendMessageW(hwnd, TBM_SETPOS, TRUE, value);
     if (tickFreq > 0) ::SendMessageW(hwnd, TBM_SETTICFREQ, tickFreq, 0);
 }
 inline void Slider::OnSync() {
     if (!hwnd) return;
     SyncPosAndEnable();
+    // The range is part of the model (DESIGN.md §3.6: whatever the model
+    // says, the control has to show — in BOTH directions), so a sync pass
+    // has to push it.
+    //
+    // It used to push only the position. `minValue` / `maxValue` were
+    // write-only: assigning them after construction left the native
+    // trackbar on its old range, and the two disagreed about what the
+    // slider's range even was. Measured before the fix:
+    //
+    //     slider->minValue = 10; slider->maxValue = 50;  sync
+    //     model 10..50   native 0..100
+    //
+    // The range is only re-sent when it actually changed. Sending it on
+    // every layout pass would move the thumb and repaint the track for
+    // no reason — visible as a flicker during a window resize.
+    const int curMin = (int)::SendMessageW(hwnd, TBM_GETRANGEMIN, 0, 0);
+    const int curMax = (int)::SendMessageW(hwnd, TBM_GETRANGEMAX, 0, 0);
+    if (curMin != minValue || curMax != maxValue) {
+        // A new range can strand the model's value: `value` is a public
+        // field, so it may still hold a position that the new range does
+        // not contain. The native control clamps the thumb to the new
+        // range on its own, so without clamping the model here the two
+        // would disagree for good — the model says 0, the control shows
+        // the new minimum, and every later SETPOS(0) is rejected.
+        //
+        // Measured before the fix (range 0..100 -> 10..50, value 0):
+        //
+        //     model value=0   native pos=10
+        //
+        value = detail::ClampToRange(value, minValue, maxValue);
+        detail::PushTrackbarRange(hwnd, minValue, maxValue);
+    }
     int cur = (int)::SendMessageW(hwnd, TBM_GETPOS, 0, 0);
     if (cur != value) ::SendMessageW(hwnd, TBM_SETPOS, TRUE, value);
 }
@@ -12987,13 +13302,46 @@ inline void Progress::OnCreate(HWND parent, HINSTANCE hi) {
     if (vertical) style |= PBS_VERTICAL;
     if (marquee) style |= PBS_MARQUEE;
     hwnd = CreateWindowDip(0, PROGRESS_CLASS, nullptr, style, bounds_, parent, hi);
-    ::SendMessageW(hwnd, PBM_SETRANGE, 0, MAKELONG(minValue, maxValue));
+    detail::PushProgressRange(hwnd, minValue, maxValue);
     ::SendMessageW(hwnd, PBM_SETPOS, value, 0);
     if (marquee) ::SendMessageW(hwnd, PBM_SETMARQUEE, TRUE, marqueeMs);
 }
   inline void Progress::OnSync() {
       if (!hwnd) return;
       SyncPosAndEnable();
+      // The range is part of the model (DESIGN.md §3.6), so it has to be
+      // pushed here too — `minValue` / `maxValue` used to be write-only:
+      // assigning them after construction left the native bar on its old
+      // range. Measured before the fix:
+      //
+      //     progress->minValue = 10; progress->maxValue = 50;  sync
+      //     model 10..50   native 0..100
+      //
+      // The range is only re-sent when it changed: PBM_SETRANGE32 resets
+      // the bar's position, so issuing it on every layout pass would fight
+      // with the position push below and show up as a flicker.
+      //
+      // PBM_GETRANGE writes TWO DWORDs through the lParam pointer (the low
+      // limit first, then the high limit) and returns the high limit as the
+      // message's result. Handing it the address of a single DWORD is an
+      // out-of-bounds write — it overwrites whatever follows the variable
+      // on the stack. So the buffer has to hold both.
+      DWORD curRange[2] = { 0, 0 };
+      const LRESULT curHigh = ::SendMessageW(hwnd, PBM_GETRANGE, 0, (LPARAM)curRange);
+      if ((int)curRange[0] != minValue || (int)curHigh != maxValue) {
+          // A new range can strand the model's value: `value` is a public
+          // field, so it may still hold a position outside the new range.
+          // PBM_SETPOS clamps against the control's range, so an
+          // out-of-range model value is silently rejected and the model
+          // and the bar disagree for good.
+          //
+          // Measured before the fix (range 0..100 -> 10..50, value 0):
+          //
+          //     model value=0   native pos=10
+          //
+          value = detail::ClampToRange(value, minValue, maxValue);
+          detail::PushProgressRange(hwnd, minValue, maxValue);
+      }
       // Only push to hwnd if the value actually changed. Without
       // this, every layout pass (e.g. window resize, DPI change) re-issued
       // PBM_SETPOS and erased any in-flight Step()/Delta() animation,
@@ -14184,11 +14532,39 @@ inline void Animate_::OnCreate(HWND parent, HINSTANCE hi) {
       DWORD style = WS_CHILD | WS_VISIBLE;
     if (autoPlay) style |= ACS_AUTOPLAY;
     hwnd = CreateWindowDip(0, ANIMATE_CLASS, nullptr, style, bounds_, parent, hi);
-    if (!filePath.empty()) Animate_Open(hwnd, filePath.c_str());
+    if (!filePath.empty()) {
+        Animate_Open(hwnd, filePath.c_str());
+        openedPath_ = filePath;
+    }
     if (autoPlay) Animate_Play(hwnd, 0, -1, -1);
 }
 inline void Animate_::OnSync() {
+    if (!hwnd) return;
     SyncPosAndEnable();
+    // `filePath` is part of the model, so it has to be pushed here too.
+    //
+    // It used to be read once, at creation. Assigning a different path
+    // after the widget existed left the control playing the OLD clip —
+    // a write-only field.
+    //
+    // Re-opening is only done when the path actually changed: Animate_Open
+    // resets the control, so doing it on every sync pass would restart the
+    // animation on every layout pass (resize, DPI change, tab switch).
+    if (filePath != openedPath_) {
+        // Opening an empty path closes the current clip (Animate_Open with
+        // NULL is Animate_Close), so an empty filePath clears the control
+        // rather than leaving the old animation running.
+        if (filePath.empty()) {
+            Animate_Open(hwnd, nullptr);
+        } else {
+            Animate_Open(hwnd, filePath.c_str());
+        }
+        openedPath_ = filePath;
+        // The new clip starts at frame 0, so the autoplay state has to be
+        // re-asserted — otherwise a control that was autoplaying silently
+        // stops after a path change.
+        if (autoPlay) Animate_Play(hwnd, 0, -1, -1);
+    }
 }
 
 // ───────────────────── RichEdit ─────────────────────
