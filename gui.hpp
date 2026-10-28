@@ -1531,6 +1531,42 @@ inline HFONT MakeFont(const FontOptions& f, int dpi) {
         quality, DEFAULT_PITCH | FF_SWISS, face);
 }
 
+namespace detail {
+    // The gap / inset / alignment settings shared by every stack container.
+    //
+    // VStack and HStack both expose the same set, and both used to copy the
+    // fields out of their Options struct one at a time — a block of six
+    // assignments duplicated in two places. The values are gathered here
+    // once so the two containers cannot drift apart.
+    //
+    // The Options structs themselves stay FLAT on purpose: GCC's designated
+    // initialisers cannot name a base-class member, so sharing the fields
+    // through inheritance would break `VStack::Options{ .spacing = 4 }` for
+    // every existing caller.
+    struct StackOptions {
+        double spacing = 0;
+        double paddingLeft = 0;
+        double paddingTop = 0;
+        double paddingRight = 0;
+        double paddingBottom = 0;
+        Align align = Align::Stretch;
+    };
+
+    // Copy the shared stack settings onto a container.
+    //
+    // `T` is anything with the six matching members — VStack and HStack
+    // both qualify.
+    template<class T>
+    void ApplyStackOptions(T& target, const StackOptions& o) {
+        target.spacing      = o.spacing;
+        target.paddingLeft  = o.paddingLeft;
+        target.paddingTop   = o.paddingTop;
+        target.paddingRight = o.paddingRight;
+        target.paddingBottom= o.paddingBottom;
+        target.align        = o.align;
+    }
+}
+
 // ───────────────────── concrete widget structs ─────────────────────
 //
 // IMPORTANT: these structs are public-data aggregates (no user-declared ctor).
@@ -1554,12 +1590,9 @@ struct VStack : Widget {
     VStack() = default;
     explicit VStack(const Options& o) {
         applyCommon(o.common);
-        spacing = o.spacing;
-        paddingLeft = o.paddingLeft;
-        paddingTop = o.paddingTop;
-        paddingRight = o.paddingRight;
-        paddingBottom = o.paddingBottom;
-        align = o.align;
+        detail::ApplyStackOptions(*this, detail::StackOptions{
+            o.spacing, o.paddingLeft, o.paddingTop,
+            o.paddingRight, o.paddingBottom, o.align });
     }
 
     double spacing = 0;
@@ -1583,18 +1616,20 @@ struct HStack : Widget {
         double paddingBottom = 0;
         Align align = Align::Stretch;
         bool wrap = false;
-        double wrapSpacing = 0;
+        // Must match the `wrapSpacing` default on the widget itself (8).
+        // The two used to disagree — this said 0 while the field said 8 —
+        // so `HStack{ Options{} }` came out with a zero gap between
+        // wrapped rows while a default-constructed `HStack` had an 8 DIP
+        // one. "Not specified" has to mean the same thing either way.
+        double wrapSpacing = 8;
     };
 
     HStack() = default;
     explicit HStack(const Options& o) {
         applyCommon(o.common);
-        spacing = o.spacing;
-        paddingLeft = o.paddingLeft;
-        paddingTop = o.paddingTop;
-        paddingRight = o.paddingRight;
-        paddingBottom = o.paddingBottom;
-        align = o.align;
+        detail::ApplyStackOptions(*this, detail::StackOptions{
+            o.spacing, o.paddingLeft, o.paddingTop,
+            o.paddingRight, o.paddingBottom, o.align });
         wrap = o.wrap;
         wrapSpacing = o.wrapSpacing;
     }
@@ -3342,7 +3377,27 @@ struct TreeView_ : Widget {
     //
     // Collapsing a node that is already collapsed is a no-op in Win32, so
     // the walk does not need to check IsExpanded first.
-    void CollapseAll() {
+    void CollapseAll() { walkAllNodes(/*expand=*/false); }
+
+    // Expand every node in the tree, at every depth.
+    //
+    // The mirror image of CollapseAll: the children are collected first and
+    // the node is expanded afterwards, so the whole tree ends up visible.
+    void ExpandAll() { walkAllNodes(/*expand=*/true); }
+
+    // The single depth-first walk behind CollapseAll and ExpandAll.
+    //
+    // The two used to be two near-identical copies of the same stack
+    // traversal, differing only in the leaf action (collapse vs. expand).
+    // Keeping one traversal means the two cannot drift apart: the
+    // ordering subtleties below (children collected BEFORE the node is
+    // acted on) are then guaranteed for both.
+    //
+    // `expand` selects the leaf action. The ordering is the same either
+    // way — children are collected first — because collapsing a node
+    // hides them, and expanding one has to happen before its own
+    // children are visited.
+    void walkAllNodes(bool expand) {
         if (!hwnd) return;
         // An explicit stack instead of recursion: the tree can be deeper
         // than we want to recurse, and the sibling links make a stack walk
@@ -3353,32 +3408,13 @@ struct TreeView_ : Widget {
         while (!stack.empty()) {
             HTREEITEM h = stack.back();
             stack.pop_back();
-            // Collect the children FIRST — collapsing the parent hides
+            // Collect the children FIRST — acting on the parent hides
             // them, and the walk still needs to reach every one of them.
             std::vector<HTREEITEM> kids;
             for (HTREEITEM c = GetChild(h); c; c = GetNextSiblingNode(c))
                 kids.push_back(c);
-            Collapse(h);
-            for (HTREEITEM c : kids)
-                stack.push_back(c);
-        }
-    }
-    // Expand every node in the tree, at every depth.
-    //
-    // The mirror image of CollapseAll: the children are collected first and
-    // the node is expanded afterwards, so the whole tree ends up visible.
-    void ExpandAll() {
-        if (!hwnd) return;
-        std::vector<HTREEITEM> stack;
-        for (HTREEITEM root = GetRoot(); root; root = GetNextSiblingNode(root))
-            stack.push_back(root);
-        while (!stack.empty()) {
-            HTREEITEM h = stack.back();
-            stack.pop_back();
-            std::vector<HTREEITEM> kids;
-            for (HTREEITEM c = GetChild(h); c; c = GetNextSiblingNode(c))
-                kids.push_back(c);
-            Expand(h);
+            if (expand) Expand(h);
+            else        Collapse(h);
             for (HTREEITEM c : kids)
                 stack.push_back(c);
         }
@@ -3606,6 +3642,52 @@ using TabControl = TabControl_;
 
 // ===== Sliders & progress =====
 
+namespace detail {
+    // The range model shared by the three range-based controls: Slider,
+    // Progress and Scrollbar.
+    //
+    // All three used to open-code the same sequence —
+    //
+    //     if (mn >= mx) mx = mn + 1;
+    //     minValue = mn; maxValue = mx;
+    //     if (value < mn) value = mn;
+    //     if (value > mx) value = mx;
+    //
+    // — and the copies had already drifted apart: Scrollbar's upper
+    // clamp ignored the visible page size, so its model value could sit
+    // on a position the native scrollbar can never reach.
+    //
+    // `page` is the visible-page size, 0 for controls that have no such
+    // notion (Slider, Progress). It matters because the reachable range
+    // of a scrollbar stops short of `maxValue` by the size of that page
+    // (Win32: nMin .. nMax - nPage) — the last "full page" of content
+    // is already on screen when the thumb sits at the bottom.
+    //
+    // The widget's own `minValue` / `maxValue` / `value` fields stay
+    // where they are (they are public API); these helpers just take
+    // them by reference.
+
+    // The largest position the control can actually be at.
+    inline int ReachableMax(int minValue, int maxValue, int page) {
+        int top = maxValue - (page > 0 ? page : 0);
+        return top < minValue ? minValue : top;
+    }
+
+    // Clamp a candidate value into the reachable range.
+    inline int ClampToRange(int v, int minValue, int maxValue, int page = 0) {
+        return std::clamp(v, minValue, ReachableMax(minValue, maxValue, page));
+    }
+
+    // Apply a new range, keeping `value` inside the reachable range.
+    inline void ApplyRange(int& minValue, int& maxValue, int& value,
+                           int mn, int mx, int page = 0) {
+        if (mn >= mx) mx = mn + 1;
+        minValue = mn;
+        maxValue = mx;
+        value = ClampToRange(value, minValue, maxValue, page);
+    }
+}
+
 struct Slider : Widget {
     struct Options {
         using WidgetType = Slider;
@@ -3663,16 +3745,12 @@ struct Slider : Widget {
         // would keep the out-of-range value while the control shows the
         // clamped one — and the two would disagree about what the slider
         // is set to.
-        if (v < minValue) v = minValue;
-        if (v > maxValue) v = maxValue;
+        v = detail::ClampToRange(v, minValue, maxValue);
         value = v;
         if (hwnd) ::SendMessageW(hwnd, TBM_SETPOS, TRUE, v);
     }
-      void SetRange(int mn, int mx) {
-        if (mn >= mx) mx = mn + 1;
-        minValue = mn; maxValue = mx;
-        if (value < mn) value = mn;
-        if (value > mx) value = mx;
+    void SetRange(int mn, int mx) {
+        detail::ApplyRange(minValue, maxValue, value, mn, mx);
         if (hwnd) {
             ::SendMessageW(hwnd, TBM_SETRANGE, TRUE, MAKELONG(minValue, maxValue));
             ::SendMessageW(hwnd, TBM_SETPOS, TRUE, value);
@@ -3757,17 +3835,13 @@ struct Progress : Widget {
         // Clamp to the range BEFORE storing it — PBM_SETPOS clamps the
         // bar itself, so an unclamped model value would disagree with
         // what the control actually shows.
-        if (v < minValue) v = minValue;
-        if (v > maxValue) v = maxValue;
+        v = detail::ClampToRange(v, minValue, maxValue);
         value = v;
         if (hwnd) ::SendMessageW(hwnd, PBM_SETPOS, v, 0);
     }
     // Programmatic range change for progress.
     void SetRange(int mn, int mx) {
-        if (mn >= mx) mx = mn + 1;
-        minValue = mn; maxValue = mx;
-        if (value < mn) value = mn;
-        if (value > mx) value = mx;
+        detail::ApplyRange(minValue, maxValue, value, mn, mx);
         if (hwnd) {
             ::SendMessageW(hwnd, PBM_SETRANGE32, mn, mx);
             ::SendMessageW(hwnd, PBM_SETPOS, value, 0);
@@ -3877,20 +3951,32 @@ struct Scrollbar_ : Widget {
         // SetScrollPos clamps the position to the scrollbar's own range
         // (nMin .. nMax - nPage), so an unclamped model value would
         // disagree with the thumb's real position.
-        if (v < minValue) v = minValue;
-        int top = maxValue - page;
-        if (top < minValue) top = minValue;
-        if (v > top) v = top;
+        v = detail::ClampToRange(v, minValue, maxValue, page);
         value = v;
         if (hwnd) ::SetScrollPos(hwnd, SB_CTL, v, TRUE);
     }
     // Programmatic range change for scrollbar.
+    //
+    // The range, the page size and the position have to reach the
+    // control TOGETHER, through SBM_SETSCROLLINFO. SetScrollRange cannot
+    // express nPage, and with nPage left at 0 Win32 draws a thumb as
+    // long as the whole track and gives it no travel at all — the
+    // scrollbar then looks present but cannot be moved.
+    //
+    // (The same trap is why OnSync re-issues the whole triple whenever
+    // any of the three changed.)
+    //
+    // The value is clamped to the REACHABLE range — nMin .. nMax - nPage
+    // — and not to nMax, so the model never holds a position the thumb
+    // cannot actually reach. SetValue and SetScrollInfo use the same
+    // bound.
     void SetRange(int mn, int mx) {
-        if (mn >= mx) mx = mn + 1;
-        minValue = mn; maxValue = mx;
-        if (value < mn) value = mn;
-        if (value > mx) value = mx;
-        if (hwnd) ::SetScrollRange(hwnd, SB_CTL, mn, mx, FALSE);
+        detail::ApplyRange(minValue, maxValue, value, mn, mx, page);
+        if (!hwnd) return;
+        SCROLLINFO si{}; si.cbSize = sizeof(si);
+        si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+        si.nMin = minValue; si.nMax = maxValue; si.nPage = page; si.nPos = value;
+        ::SendMessageW(hwnd, SBM_SETSCROLLINFO, TRUE, (LPARAM)&si);
     }
     // Set the visible page size together with the range, in one
     // shot. The Win32 scrollbar control only accepts a range/page/position
@@ -3901,7 +3987,7 @@ struct Scrollbar_ : Widget {
         if (pg < 1) pg = 1;
         if (pg > mx - mn) pg = mx - mn;
         minValue = mn; maxValue = mx; page = pg;
-        value = std::clamp(pos, mn, std::max(mn, mx - pg));
+        value = detail::ClampToRange(pos, minValue, maxValue, page);
         if (!hwnd) return;
         SCROLLINFO si{}; si.cbSize = sizeof(si);
         si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
