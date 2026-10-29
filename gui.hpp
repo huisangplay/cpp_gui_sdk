@@ -1,4 +1,4 @@
-// gui.hpp — header-only modern C++ Win32 GUI SDK.
+﻿// gui.hpp — header-only modern C++ Win32 GUI SDK.
 //
 // A single header containing both the public API and its implementation.
 //
@@ -1011,6 +1011,43 @@ struct Binding {
     }
 };
 
+namespace detail {
+
+// The native windows a container's body owns.
+//
+// A container's content lives in a dedicated field (GroupBox::body, a
+// TabControl's page bodies, ScrollView::body, Pager::content) rather than
+// in `children`, so a body REPLACED at runtime needs its windows handled
+// explicitly. Two things have to happen, and the SDK can only find out
+// that they are needed by COMPARING the body against the last one seen:
+//
+//   1. the OLD body's windows must be destroyed. They are children of the
+//      container's own window, and the Application only destroys them at
+//      teardown — so they survive as orphans: still in the window tree,
+//      still on screen, never routed again.
+//   2. the NEW body's windows must be CREATED. The creation pass runs at
+//      WM_CREATE time, which is long over, so a body assigned later has no
+//      native window at all and never appears.
+//
+// Measured before the fix (a GroupBox whose body was replaced at runtime):
+//
+//     children of the group box: 1 -> 1
+//     the surviving window still said "FIRST"
+//     the model label's hwnd was null
+//
+// — the old page was still on screen and the new one was never shown.
+struct BodyWindowRecord {
+    // The body the recorded windows belong to. A different pointer means
+    // the body was replaced and the old windows have to go.
+    Widget* body = nullptr;
+    // The windows the body owns.
+    std::vector<HWND> wins;
+    // The native window the body's windows are parented to.
+    HWND host = nullptr;
+};
+
+} // namespace detail
+
 // ───────────────────── Widget base ─────────────────────
 //
 // All widgets are public-data aggregates for designated-initializer syntax,
@@ -1028,7 +1065,30 @@ struct Widget {
     Rect bounds_{};
     double minW_ = 0, minH_ = 0;
     double prefW_ = 0, prefH_ = 0;
+    // The flex-grow HINT the caller asked for.
+    //
+    // This is the CALLER's value, not the widget's own opinion. Every
+    // widget's OnMeasure used to start with `growX_ = 0; growY_ = 0;` —
+    // which silently DISCARDED a caller's `setFlexGrow(2)`. The hint was
+    // gone by the time the parent stack's arrange pass read it, so the
+    // widget never got any of the leftover space, and the caller's request
+    // vanished without a trace.
+    //
+    // The widget's own default (a Button that wants to expand, a stack
+    // that wants all the width) lives in `defaultGrowX_` /
+    // `defaultGrowY_`, and the effective hint is the LARGER of the two:
+    // the caller asked for at least this much, and the widget wants at
+    // least that much.
+    //
+    // `growX_` / `growY_` remain the EFFECTIVE values the layout engine
+    // reads, so no reader has to know about the distinction.
     double growX_ = 0, growY_ = 0;
+    // The widget's own default hint, set by its OnMeasure. Never
+    // overwrites a caller-set value.
+    double defaultGrowX_ = 0, defaultGrowY_ = 0;
+    // The hint the CALLER asked for. `setFlexGrow` writes here, and the
+    // widget's OnMeasure can never overwrite it — that was the bug.
+    double callerGrowX_ = 0, callerGrowY_ = 0;
 
     // Hard size constraints, in user-DIPs (96-DPI units). 0 = size to content.
     //
@@ -1126,8 +1186,33 @@ struct Widget {
     //   extra = freeSpace * (c->growX_ / totalGrow);
     //
     // `flexGrowY` is the same hint for the vertical axis.
-    void setFlexGrow(double v)  { growX_ = (v < 0) ? 0 : v; }
-    void setFlexGrowY(double v) { growY_ = (v < 0) ? 0 : v; }
+    //
+    // The hint is stored separately from the widget's own default (see
+    // `defaultGrowX_`), so the widget's OnMeasure cannot overwrite it.
+    // The EFFECTIVE hint — what the layout engine reads — is the larger of
+    // the two.
+    void setFlexGrow(double v) {
+        if (v < 0) v = 0;
+        callerGrowX_ = v;
+        growX_ = std::max(v, defaultGrowX_);
+    }
+    void setFlexGrowY(double v) {
+        if (v < 0) v = 0;
+        callerGrowY_ = v;
+        growY_ = std::max(v, defaultGrowY_);
+    }
+
+    // Called by a widget's OnMeasure to publish its OWN default hint.
+    //
+    // The caller's hint wins when it is larger; the widget's default is
+    // used when the caller said nothing. So a Button that wants to expand
+    // still expands, and a Label the caller told to grow still grows.
+    void applyDefaultGrow(double x, double y) {
+        defaultGrowX_ = x < 0 ? 0 : x;
+        defaultGrowY_ = y < 0 ? 0 : y;
+        growX_ = std::max(callerGrowX_, defaultGrowX_);
+        growY_ = std::max(callerGrowY_, defaultGrowY_);
+    }
 
     // Apply the properties every widget understands.
     //
@@ -1144,8 +1229,8 @@ struct Widget {
         if (o.fixedHeight > 0) fixedHeight = o.fixedHeight;
         visible  = o.visible;
         enabled  = o.enabled;
-        if (o.flexGrow  > 0) growX_ = o.flexGrow;
-        if (o.flexGrowY > 0) growY_ = o.flexGrowY;
+        if (o.flexGrow  > 0) setFlexGrow(o.flexGrow);
+        if (o.flexGrowY > 0) setFlexGrowY(o.flexGrowY);
         if (!o.tooltip.empty()) tooltip = o.tooltip;
         acceptFiles = o.acceptFiles;
         physicalSize = o.physicalSize;
@@ -1203,6 +1288,30 @@ struct Widget {
     // cannot be named here; HWND is the stable identity across the two, and
     // the Win objects are found by that handle.
     HWND  topHwnd_ = nullptr;
+
+    // The box this widget was LAST measured against, when it is the BODY
+    // of a container.
+    //
+    // A container's body is measured twice per layout pass: once in the
+    // container's own OnMeasure (against the box the parent OFFERED), and
+    // once in the arrange pass (against the box the body is actually
+    // PLACED in). The second measurement is the one that has to win — see
+    // §4.8.2 — but it is only needed when the two boxes DIFFER.
+    //
+    // Without this record, a body whose container is at its natural size
+    // (a Pager at the top level of a window, say) was measured twice
+    // against the SAME box, which is exactly the duplicate measurement
+    // §4.8.1 forbids.
+    //
+    // The record is scoped to ONE layout pass (`measuredBoxPass_`), because
+    // a body has to be re-measured on every pass: its CONTENT can change
+    // without its box changing at all.
+    //
+    // `measuredBoxValid_` distinguishes "never measured" from "measured
+    // against a zero-sized box".
+    Rect  measuredBox_{};
+    unsigned measuredBoxPass_ = 0;
+    bool  measuredBoxValid_ = false;
 
     // The HWND this widget was registered under, or nullptr if it was never
     // registered.
@@ -1567,6 +1676,103 @@ namespace detail {
     }
 }
 
+// The child sizes a container measured in its MEASURE pass, kept so the
+// ARRANGE pass can reuse them.
+//
+// A container has two phases: Measure asks each child how big it wants to
+// be, Arrange gives each child its final rect. The arrange pass needs
+// the children's sizes (to compute the shrink budget), and the obvious
+// way to get them is to measure the children AGAIN.
+//
+// But the two passes offer DIFFERENT available sizes:
+//
+//     measure:  { availW, availH - totalFixedH }   <- what is left AFTER
+//                                                      the children before
+//     arrange:  { innerW, remaining }                <- the FULL box
+//
+// So a child that sizes itself relative to the box it is offered (one
+// that reports a fraction of its height, one that wraps) gets TWO
+// different answers — and the arrange answer wins, because that is the
+// one that positions the child. The measure answer is what the container
+// used to compute its OWN preferred size, so the two can disagree.
+//
+// Measured (a VStack with two children that report half the height they
+// are offered):
+//
+//     child 0: offered 365.0 in the measure pass, 365.0 in the arrange pass
+//     child 1: offered 182.5 in the measure pass, 365.0 in the arrange pass
+//
+// So the sizes are cached here, and the arrange pass reuses them — the
+// same trick the Grid uses for its cell resolution (see
+// detail::ResolveGridCells) and for its track sizing (GridSizer::Resolve):
+// ONE resolution, read by both passes, so the two passes cannot describe
+// two different layouts.
+//
+// The cache records the CHILD POINTERS as well as the sizes, so it is
+// discarded when the child list changed under it — a child added, removed
+// or replaced between the two passes must not be answered with a stale
+// size.
+namespace detail {
+
+struct ChildSizeCache {
+    // The children the sizes belong to, in child order. A hidden child
+    // gets a {0,0} size.
+    std::vector<Widget*> widgets;
+    std::vector<Size> sizes;
+    // False before the first measure pass, and after the cache has been
+    // found to describe a different child list.
+    bool valid = false;
+
+    // The cache describes `children` exactly when it was filled from the
+    // same children in the same order. Comparing the POINTERS (not just
+    // the count) catches a replace-in-place, which keeps the count the
+    // same but changes the child.
+    bool Matches(const std::vector<std::unique_ptr<Widget>>& children) const {
+        if (!valid || widgets.size() != children.size()) return false;
+        for (size_t i = 0; i < widgets.size(); ++i)
+            if (widgets[i] != children[i].get()) return false;
+        return true;
+    }
+};
+
+// Record the sizes the measure pass computed for `children`.
+//
+// `sizes` must have one entry per child, in child order.
+inline void CacheChildSizes(const std::vector<std::unique_ptr<Widget>>& children,
+                            const std::vector<Size>& sizes,
+                            ChildSizeCache& cache) {
+    cache.widgets.clear();
+    cache.widgets.reserve(children.size());
+    for (auto& c : children) cache.widgets.push_back(c.get());
+    cache.sizes = sizes;
+    cache.valid = true;
+}
+
+// The sizes the arrange pass should use.
+//
+// The cached sizes are reused when the measure pass filled them for the
+// CURRENT child list; otherwise the children are measured again against
+// `avail` — the box the container was actually given (the tree changed
+// under us, or the container was arranged without ever being measured).
+inline const std::vector<Size>& ArrangeChildSizes(
+        const std::vector<std::unique_ptr<Widget>>& children,
+        Size avail,
+        std::vector<Size>& scratch,
+        ChildSizeCache& cache) {
+    if (!cache.Matches(children)) {
+        scratch.clear();
+        scratch.reserve(children.size());
+        for (auto& c : children) {
+            if (!c || !c->visible) { scratch.push_back(Size{ 0.0, 0.0 }); continue; }
+            scratch.push_back(c->OnMeasure(avail));
+        }
+        CacheChildSizes(children, scratch, cache);
+    }
+    return cache.sizes;
+}
+
+} // namespace detail
+
 // ───────────────────── concrete widget structs ─────────────────────
 //
 // IMPORTANT: these structs are public-data aggregates (no user-declared ctor).
@@ -1598,6 +1804,10 @@ struct VStack : Widget {
     double spacing = 0;
     double paddingLeft = 0, paddingTop = 0, paddingRight = 0, paddingBottom = 0;
     Align  align = Align::Stretch;
+    // The child sizes measured in the MEASURE pass, reused by the ARRANGE
+    // pass so a child is not measured twice against two different available
+    // sizes. See detail::ChildSizeCache.
+    detail::ChildSizeCache childSizes_;
     const wchar_t* kind() const override { return L"VStack"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
@@ -1642,6 +1852,59 @@ struct HStack : Widget {
     // The wrapSpacing field controls the gap between wrapped lines.
     bool  wrap = false;
     double wrapSpacing = 8;   // gap between wrapped rows
+    // The child sizes measured in the MEASURE pass, reused by the ARRANGE
+    // pass so a child is not measured twice against two different available
+    // sizes. See detail::ChildSizeCache.
+    detail::ChildSizeCache childSizes_;
+    // The wrap ROWS computed in the MEASURE pass, reused by the ARRANGE
+    // pass.
+    //
+    // The row break points are a function of the available width and the
+    // child widths. If the arrange pass recomputed them it would use the
+    // ARRANGED width — a different number — and could break the rows at
+    // different places than the measure pass did. The container's own
+    // preferred height (sum of the row heights) would then describe a
+    // layout it is not actually showing.
+    //
+    // Same principle as the Grid's shared cell resolution: ONE answer,
+    // read by both passes.
+    struct WrapRow {
+        double width = 0;      // the row's content width
+        double height = 0;     // the tallest child in the row
+        std::vector<size_t> indices;   // the children in the row
+    };
+    std::vector<WrapRow> wrapRows_;
+    // The CONTENT width the cached `wrapRows_` were broken at.
+    //
+    // The rows are a function of the width the stack's CONTENT box has, so
+    // the two passes have to agree on that number. The measure pass broke
+    // the rows at the width the stack was OFFERED, while the arrange pass
+    // places the rows in the PADDED content box — two different numbers
+    // whenever the stack has any horizontal padding. The row the measure
+    // pass built therefore described a wider box than the one the arrange
+    // pass filled, and its last child was laid out PAST the padding.
+    //
+    // Measured: a 200-DIP wrap stack with 10 DIPs of padding on each side
+    // and four 50-DIP children measured one row of 200 DIPs (4 * 50 = 200
+    // fits the offered width) — but the content box is only 180 DIPs wide,
+    // so the arrange pass put the fourth child at x=160..210, i.e. 20
+    // DIPs outside the padded box.
+    //
+    // The arrange pass now re-breaks the rows when the width it was given
+    // differs from the one they were broken at, using the SAME cached child
+    // sizes — so the children are still measured exactly once, but the row
+    // grouping follows the box the stack actually got.
+    double wrapBreakWidth_ = 0.0;
+    // The one greedy line-breaking algorithm, shared by the measure and
+    // arrange passes.
+    //
+    // Both passes have to break the rows the SAME way; two copies of this
+    // loop are two chances to drift apart. The width and the child sizes
+    // are the only inputs, and the arrange pass feeds it the CACHED sizes.
+    static std::vector<WrapRow> BreakRows(
+        const std::vector<std::unique_ptr<Widget>>& children,
+        const std::vector<Size>& sizes,
+        double availW, double spacing);
     const wchar_t* kind() const override { return L"HStack"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
@@ -1722,6 +1985,29 @@ struct Grid : Widget {
     };
     std::vector<Placement> placements;
 
+    // The child sizes measured in the MEASURE pass, reused by the ARRANGE
+    // pass.
+    //
+    // The Grid has the same problem the stacks have: the arrange pass
+    // needs each child's size (to seed the track minimums), and the
+    // obvious way to get it is to measure the children AGAIN. But the two
+    // passes are offered different available sizes — the measure pass
+    // offers the grid's whole box, the arrange pass offers the box it was
+    // actually given — so a child that sizes itself relative to its box
+    // gets two different answers, and the two passes describe two
+    // different grids.
+    //
+    // Worse, the two passes seeded the sizer from DIFFERENT numbers: the
+    // measure pass used the child's measured PREFERRED size, the arrange
+    // pass used the child's declared MINIMUM (`minW_` / `minH_`). For a
+    // stack child — whose `minH_` is deliberately 0 so it can be
+    // squeezed — that minimum is 0, so the arrange pass sized the track
+    // for ZERO content and the child came out 0 pixels tall.
+    //
+    // So the sizes are measured ONCE and cached, and BOTH passes seed the
+    // sizer from the SAME numbers. See detail::ChildSizeCache.
+    detail::ChildSizeCache childSizes_;
+
     // Attach a child to a grid cell. Call after Add(child).
     // col, row: 0-based index. colSpan/rowSpan: how many cells to span.
     void attach(Widget& child, int col, int row, int colSpan = 1, int rowSpan = 1) {
@@ -1784,6 +2070,13 @@ struct GroupBox_ : Widget {  // conflict with BS_GROUPBOX control; we name as Gr
 
     std::wstring title;
     std::unique_ptr<Widget> body;
+    // The native windows `body` owns — see detail::RefreshBodyWindows.
+    //
+    // `body` is a PUBLIC field, so it can be replaced at runtime. The
+    // creation pass only runs once, at WM_CREATE time, so a body assigned
+    // later has no native window at all and never appears; and the OLD
+    // body's windows survive the replacement as orphans, still on screen.
+    detail::BodyWindowRecord bodyWindows_;
     const wchar_t* kind() const override { return L"GroupBox"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
@@ -1807,6 +2100,8 @@ struct ScrollView_ : Widget {
     }
 
     std::unique_ptr<Widget> body;
+    // The native windows `body` owns — see detail::RefreshBodyWindows.
+    detail::BodyWindowRecord bodyWindows_;
     bool horizontal = false;
     // The viewport height can be pinned the same way as for any other
     // widget, e.g.:
@@ -2166,6 +2461,11 @@ struct Edit : TextEditBase {
     int  minValue = 0, maxValue = 100;  // for spin (UDM_SETRANGE32)
     bool expandWidth = false;   // take the leftover horizontal space
     HWND updownHwnd = nullptr;
+    // The spinner's range as it was last pushed. UDM_SETRANGE32 has no
+    // getter, so the applied value is cached here to keep a sync pass
+    // idempotent — the same reason Slider caches `appliedTickFreq_`.
+    int  spinRangeMin_ = 0, spinRangeMax_ = 0;
+    bool spinRangeSet_ = false;
     const wchar_t* kind() const override { return L"Edit"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
@@ -2534,6 +2834,22 @@ struct ComboBox_ : Widget {
     int selectedIndex = -1;
     bool dropListOnly = false;     // CBS_DROPDOWNLIST
     bool simple = false;           // CBS_SIMPLE
+    // A snapshot of `items` as they were when the native list was last
+    // pushed.
+    //
+    // The native drop list is NOT a mirror of the model, and the two are
+    // allowed to differ: `Dir()` fills the native list from the disk and
+    // deliberately leaves `items` alone. So OnSync cannot rebuild the
+    // native list from the model on EVERY pass — that would wipe a Dir()
+    // listing on the next layout, and undo a native sort.
+    //
+    // The trigger is therefore "did the MODEL change", not "do the two
+    // differ". Comparing against this snapshot answers exactly that.
+    // The SDK's own mutators (AddItem / InsertItem / RemoveItem / Clear)
+    // update the model and the native control together, so they change
+    // the snapshot's value and the next pass re-checks the two — which
+    // then agree, and nothing is rebuilt.
+    std::vector<std::wstring> itemsPushed_;
     Signal<SelectEvent> onSelect;
     Observable<std::wstring>* bindText = nullptr;
     const wchar_t* kind() const override { return L"ComboBox"; }
@@ -2663,6 +2979,10 @@ struct ListBox_ : Widget {
     std::vector<std::wstring> items;
     int selectedIndex = -1;
     bool multiSelect = false;
+    // A snapshot of `items` as they were when the native list was last
+    // pushed — see the same field on ComboBox_ for why the native list is
+    // not simply rebuilt from the model on every pass.
+    std::vector<std::wstring> itemsPushed_;
     Signal<SelectEvent> onSelect;
     const wchar_t* kind() const override { return L"ListBox"; }
     Size OnMeasure(Size available) override;
@@ -2825,6 +3145,33 @@ struct ListViewColumn {
     bool   autoSize = false;   // size to the widest cell
 };
 struct ListViewRow   { std::vector<std::wstring> cells; };
+inline bool operator==(const ListViewRow& a, const ListViewRow& b) {
+    return a.cells == b.cells;
+}
+inline bool operator!=(const ListViewRow& a, const ListViewRow& b) {
+    return !(a == b);
+}
+
+// Two columns are the same when they would lay out the same way.
+//
+// The comparison is what lets the sync pass tell "the model changed"
+// from "the model is the same as last time" — the same role the
+// `itemsPushed_` snapshot plays for the rows.
+//
+// `text` is part of the identity: a renamed column has to reach the
+// native header, and a comparison that ignored the text would never
+// notice the rename.
+inline bool operator==(const ListViewColumn& a, const ListViewColumn& b) {
+    return a.text == b.text &&
+           a.width == b.width &&
+           a.align == b.align &&
+           a.weight == b.weight &&
+           a.minWidth == b.minWidth &&
+           a.autoSize == b.autoSize;
+}
+inline bool operator!=(const ListViewColumn& a, const ListViewColumn& b) {
+    return !(a == b);
+}
 struct ListView_ : Widget {
     struct Options {
         using WidgetType = ListView_;
@@ -2850,7 +3197,19 @@ struct ListView_ : Widget {
     std::vector<ListViewRow> items;
     bool checkboxes = false;
       bool editable = false;        // LVS_EDITLABELS — let user rename rows in-place
-    int  selectedIndex = -1;
+  int  selectedIndex = -1;
+    // A snapshot of `items` as they were when the native rows were last
+    // pushed — see the same field on ComboBox_ for why the native rows are
+    // not simply rebuilt from the model on every pass.
+    std::vector<ListViewRow> itemsPushed_;
+    // A snapshot of `columns` as they were when the native columns were
+    // last pushed — the same idea as `itemsPushed_`.
+    //
+    // `columns` is a PUBLIC vector, so it can be replaced wholesale, and
+    // the sync pass has to notice: without this snapshot the list view
+    // was write-only in that direction — the model said three columns,
+    // the native header still showed the one from OnCreate.
+    std::vector<ListViewColumn> columnsPushed_;
     Signal<SelectEvent> onItemSelect;
     // True while the SDK itself is changing the native selection.
     //
@@ -2911,8 +3270,43 @@ struct ListView_ : Widget {
     int  GetColumnWidth(int col) const;
     void SetColumnWidth(int col, int width);
 
+    // Read one cell's text back from the native control.
+    //
+    // Centralised so the OnSync row-diff and its head/tail probes all
+    // read the same way: the buffer is grown until the text fits (a fixed
+    // 512-wchar buffer silently truncated a long cell, exactly the defect
+    // FindRowInColumn used to have). LVM_GETITEMTEXTW returns the number
+    // of characters copied, so a full buffer means the text may have been
+    // cut — grow and read again.
+    std::wstring readCellText(int row, int col) const {
+        if (!hwnd) return {};
+        std::wstring buf;
+        size_t cap = (size_t)std::max(1, SubItemTextLength(row, col)) + 1;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            buf.assign(cap, L'\0');
+            LVITEMW it{};
+            it.iSubItem = col;
+            it.cchTextMax = (int)cap;
+            it.pszText = &buf[0];
+            const LRESULT copied =
+                ::SendMessageW(hwnd, LVM_GETITEMTEXTW, row, (LPARAM)&it);
+            if (copied < 0) return {};
+            if ((size_t)copied < cap - 1) {
+                buf.resize((size_t)copied);
+                return buf;
+            }
+            buf.resize((size_t)copied);
+            cap = cap * 2 + 16;
+        }
+        return buf;
+    }
+
       void AddColumn(const ListViewColumn& c) {
         columns.push_back(c);
+        // The model and the native control are updated together here, so
+        // the snapshot has to follow — otherwise the next sync would see
+        // a "change" and rebuild every column for nothing.
+        columnsPushed_ = columns;
         if (hwnd) {
             LVCOLUMNW lc{};
             // LVCF_WIDTH is deliberately NOT set: LVCOLUMNW::cx is in
@@ -3331,6 +3725,27 @@ struct TreeNode {
           checked(isChecked), state(explicitState), expanded(startExpanded) {}
 };
 
+// Two nodes are the same when they would render the same way.
+//
+// The comparison is what lets the sync pass tell "the model changed"
+// from "the model is the same as last time" — the same role the
+// `itemsPushed_` snapshot plays for the other list-like controls.
+//
+// `children` is compared recursively, so a change deep in a subtree
+// still counts as a change to the root that owns it.
+inline bool operator==(const TreeNode& a, const TreeNode& b) {
+    return a.text == b.text &&
+           a.checked == b.checked &&
+           a.state == b.state &&
+           a.expanded == b.expanded &&
+           a.bold == b.bold &&
+           a.enabled == b.enabled &&
+           a.children == b.children;
+}
+inline bool operator!=(const TreeNode& a, const TreeNode& b) {
+    return !(a == b);
+}
+
 // Finds the model node at DFS index `index`, or nullptr.
 //
 // Declared here (rather than next to its definition further down) because
@@ -3378,6 +3793,16 @@ struct TreeView_ : Widget {
     // re-walk after removal.
     std::vector<HTREEITEM>              nodeHandles;  // parallel to roots DFS walk
     std::unordered_map<HTREEITEM, size_t> handleIndex; // 1:1 with nodeHandles
+    // A snapshot of `roots` as they were when the native tree was last
+    // pushed — the same idea as `itemsPushed_` on ComboBox_ / ListBox_ /
+    // ListView_.
+    //
+    // `roots` is a PUBLIC vector, so a caller can replace it wholesale
+    // (that is the only way to rebuild a tree from a new set of nodes),
+    // and the sync pass has to notice. Without this snapshot the tree
+    // was write-only in that direction: the model said one node, the
+    // screen showed another, and nothing reconciled them.
+    std::vector<TreeNode> rootsPushed_;
     // Set while the SDK itself changes the native selection (Select(),
     // RemoveNode()), so the resulting TVN_SELCHANGED does not get
     // reported as a user action. Same mechanism as ListView_.
@@ -3594,6 +4019,38 @@ struct TabControl_ : Widget {
 
     std::vector<TabPage> tabs;
     int selectedIndex = 0;
+    // A snapshot of the tab TITLES as they were when the native strip was
+    // last pushed — the same idea as `itemsPushed_` on the other
+    // list-like controls.
+    //
+    // `tabs` is a PUBLIC vector, so it can be replaced wholesale, and the
+    // sync pass has to notice. Without this snapshot the tab strip was
+    // write-only in that direction: the model said three tabs, the
+    // native strip still showed the one from OnCreate.
+    //
+    // Only the TITLES are snapshotted, not the bodies. A body is a widget
+    // tree, and a tree has no cheap equality test — comparing the
+    // pointers would report a change every time a body was replaced,
+    // which is handled by SetTabBody() rather than by this pass.
+    std::vector<std::wstring> tabsPushed_;
+    // The native windows each tab's body owned at the last push.
+    //
+    // A tab body is a widget tree whose windows live UNDER the tab
+    // control's own hwnd. The Application owns those windows and destroys
+    // them at teardown, so a body that is DISCARDED leaves its windows
+    // behind: they stay in the window tree and stay VISIBLE, floating over
+    // whatever replaced them.
+    //
+    // Replacing `tabs` wholesale is exactly that case — the old TabPage
+    // objects (and their bodies) are destroyed by the vector assignment,
+    // but their windows survived. Measured: after replacing one tab with
+    // three, the tab control had FOUR visible child windows instead of
+    // three, and the old page's label was still on screen.
+    //
+    // So the windows are recorded when the body is created and destroyed
+    // when the body goes away. One record per tab, so a single tab's body
+    // can be replaced without disturbing the others.
+    std::vector<detail::BodyWindowRecord> bodyWindows_;
     // Tab visual styles. Set these at construction; they become
     // part of the hwnd style and cannot be toggled afterwards.
     bool vertical = false;       // TCS_VERTICAL
@@ -3818,6 +4275,11 @@ struct Slider : Widget {
     bool ticksTop = false;        // TBS_TOP — manually placed ticks at top
     bool ticksBottom = false;     // TBS_BOTTOM — manually placed ticks at bottom
     int  tickFreq = 1;            // TBM_SETTICFREQ
+    // The tick frequency last pushed to the native trackbar. There is no
+    // TBM_GETTICFREQ, so the applied value is cached here to keep a sync
+    // pass idempotent (re-issuing TBM_SETTICFREQ on every layout repaints
+    // the track for no reason).
+    int  appliedTickFreq_ = -1;
     // Trackbar behavior styles
     bool noThumb = false;         // TBS_NOTHUMB — render as bare track, no draggable thumb
     bool selectionRange = false;  // TBS_ENABLESELRANGE — show a selection bar, see SetSel()
@@ -3916,6 +4378,10 @@ struct Progress : Widget {
     bool vertical = false;
     bool marquee = false;
     int  marqueeMs = 30;
+    // The marquee state last pushed to the native bar: whether
+    // PBS_MARQUEE was installed and which interval is running.
+    bool marqueeApplied_ = false;
+    int  marqueeMsApplied_ = 0;
     const wchar_t* kind() const override { return L"Progress"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
@@ -4160,6 +4626,12 @@ struct DateTimePicker : Widget {
     bool showNone = false;         // DTS_SHOWNONE (allow "no date" / GDT_NONE state)
       bool rightAlign = false;      // DTS_RIGHTALIGN (right-align the calendar popup)
       std::wstring customFormat;     // DTM_SETFORMAT (e.g. L"yyyy-MM-dd")
+    // The format string that is currently applied to the native control.
+    //
+    // DTM_SETFORMAT has no getter, so the applied value is cached here to
+    // keep a sync pass idempotent — re-issuing it on every layout would
+    // rebuild the field's text for no reason.
+    std::wstring formatApplied_;
     Signal<ChangeEvent> onChange;
     const wchar_t* kind() const override { return L"DateTime"; }
     Size OnMeasure(Size available) override;
@@ -4283,6 +4755,7 @@ struct MonthCalendar_ : Widget {
         using WidgetType = MonthCalendar_;
         WidgetOptions common{};
         SYSTEMTIME value = {};
+        SYSTEMTIME valueEnd = {};
         SYSTEMTIME rangeMin = {};
         SYSTEMTIME rangeMax = {};
         bool multiSelect = false;
@@ -4292,12 +4765,22 @@ struct MonthCalendar_ : Widget {
     explicit MonthCalendar_(const Options& o) {
         applyCommon(o.common);
         value = o.value;
+        valueEnd = o.valueEnd;
         rangeMin = o.rangeMin;
         rangeMax = o.rangeMax;
         multiSelect = o.multiSelect;
     }
 
     SYSTEMTIME value{};
+    // The end of a multi-day selection. Only meaningful when
+    // `multiSelect` is on; in single-select mode it mirrors `value`.
+    //
+    // A multi-select calendar cannot be addressed with MCM_SETCURSEL at
+    // all (measured: the message is silently ignored and MCM_GETCURSEL
+    // always fails), so the selection has to be carried by the
+    // MCM_SETSELRANGE / MCM_GETSELRANGE pair. `value` is the start of
+    // that range and `valueEnd` its end.
+    SYSTEMTIME valueEnd{};
     SYSTEMTIME rangeMin{};
     SYSTEMTIME rangeMax{};
     bool multiSelect = false;     // MCS_MULTISELECT
@@ -4310,19 +4793,56 @@ struct MonthCalendar_ : Widget {
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
 
     // Programmatic selection
+    //
+    // A single date is a one-day range, so the same code path serves
+    // both modes: in single-select mode the range collapses to
+    // MCM_SETCURSEL, in multi-select mode it becomes MCM_SETSELRANGE.
     void SetSelection(const SYSTEMTIME& date) {
         value = date;
-        if (hwnd) ::SendMessageW(hwnd, MCM_SETCURSEL, 0, (LPARAM)&date);
+        valueEnd = date;
+        if (!hwnd) return;
+        if (multiSelect) {
+            SYSTEMTIME r[2] = { date, date };
+            ::SendMessageW(hwnd, MCM_SETSELRANGE, 0, (LPARAM)r);
+        } else {
+            ::SendMessageW(hwnd, MCM_SETCURSEL, 0, (LPARAM)&date);
+        }
     }
+    // The currently selected date(s). In single-select mode `from` and
+    // `to` are the same day; in multi-select mode they are the ends of
+    // the selected range.
+    //
+    // The two modes need different messages: MCM_GETCURSEL fails on a
+    // multi-select calendar, and MCM_GETSELRANGE fails on a single-select
+    // one. Asking the wrong one returns zeroed data, which would silently
+    // blank the model.
     void GetSelection(SYSTEMTIME& from, SYSTEMTIME& to) const {
-        if (hwnd) ::SendMessageW(hwnd, MCM_GETCURSEL, 0, (LPARAM)&from);
+        if (!hwnd) { from = value; to = multiSelect ? valueEnd : value; return; }
         if (multiSelect) {
             SYSTEMTIME st[2] = {};
-            if (hwnd) ::SendMessageW(hwnd, MCM_GETSELRANGE, 0, (LPARAM)st);
-            to = st[1];
+            if (::SendMessageW(hwnd, MCM_GETSELRANGE, 0, (LPARAM)st)) {
+                from = st[0];
+                to = st[1];
+            } else {
+                from = value;
+                to = valueEnd;
+            }
         } else {
+            SYSTEMTIME st{};
+            if (::SendMessageW(hwnd, MCM_GETCURSEL, 0, (LPARAM)&st)) from = st;
+            else from = value;
             to = from;
         }
+    }
+    // The date the user last clicked, in multi-select mode.
+    //
+    // A multi-select calendar has no single "current" selection — the
+    // control answers MCM_GETCURSEL with a failure — so the anchor of
+    // the range is the closest thing to a caret position.
+    SYSTEMTIME GetSelectedDate() const {
+        SYSTEMTIME from{}, to{};
+        GetSelection(from, to);
+        return from;
     }
     // First day of week (0=Monday locale, 1=Sunday, ...)
     void SetFirstDayOfWeek(int day) { if (hwnd) { ::SendMessageW(hwnd, MCM_SETFIRSTDAYOFWEEK, 0, (LPARAM)day); ::InvalidateRect(hwnd, nullptr, FALSE); } }
@@ -4342,13 +4862,28 @@ struct MonthCalendar_ : Widget {
         }
         ::SendMessageW(hwnd, MCM_SETDAYSTATE, 12, (LPARAM)mds);
     }
-    // Range re-set
+    // Range re-set.
+    //
+    // A zeroed bound means "this end is unbounded". Win32's month calendar
+    // treats the range as one unit, so the flags have to say exactly which
+    // ends are bounded: MCM_SETRANGE with only GDTR_MIN clears the
+    // maximum, and flags == 0 clears the range entirely (measured).
+    // Sending GDTR_MIN | GDTR_MAX with a zeroed SYSTEMTIME asks the
+    // control to clamp to year 0, which it cannot express — measured:
+    // SetRange(min, {}) left the OLD maximum in place instead of clearing
+    // it.
     void SetRange(const SYSTEMTIME& minD, const SYSTEMTIME& maxD) {
         rangeMin = minD; rangeMax = maxD;
-        if (hwnd) {
-            SYSTEMTIME st[2] = { minD, maxD };
-            ::SendMessageW(hwnd, MCM_SETRANGE, GDTR_MIN | GDTR_MAX, (LPARAM)st);
-        }
+        ApplyRange();
+    }
+    // Push the model's range into the control.
+    void ApplyRange() {
+        if (!hwnd) return;
+        DWORD flags = 0;
+        SYSTEMTIME st[2] = {};
+        if (rangeMin.wYear) { st[0] = rangeMin; flags |= GDTR_MIN; }
+        if (rangeMax.wYear) { st[1] = rangeMax; flags |= GDTR_MAX; }
+        ::SendMessageW(hwnd, MCM_SETRANGE, flags, (LPARAM)st);
     }
 };
 using MonthCalendar = MonthCalendar_;
@@ -4411,6 +4946,35 @@ struct Toolbar_ : Widget {
     Toolbar_& operator=(const Toolbar_&) = delete;
 
     std::vector<ToolbarButton> buttons;
+    // A snapshot of the buttons as they were when the native row was last
+    // pushed — the same idea as `itemsPushed_` on the other list-like
+    // controls.
+    //
+    // `buttons` is a PUBLIC vector, so it can be replaced wholesale, and
+    // the sync pass has to notice. Without this snapshot the toolbar was
+    // write-only in that direction: the model said three buttons, the
+    // native row still showed the one from OnCreate.
+    //
+    // The snapshot holds the COMPARABLE fields only — a ToolbarButton
+    // carries a Signal, which has no meaningful equality, so the
+    // signature below is what decides whether the row has to be rebuilt.
+    struct ButtonSignature {
+        StockIcon icon = StockIcon::None;
+        std::wstring text;
+        int  bitmapIndex = -1;
+        bool dropdown = false;
+        bool enabled = true;
+        bool hidden = false;
+        bool checked = false;
+        bool pressed = false;
+        bool operator==(const ButtonSignature& o) const {
+            return icon == o.icon && text == o.text &&
+                   bitmapIndex == o.bitmapIndex && dropdown == o.dropdown &&
+                   enabled == o.enabled && hidden == o.hidden &&
+                   checked == o.checked && pressed == o.pressed;
+        }
+    };
+    std::vector<ButtonSignature> buttonsPushed_;
     // TBSTYLE_LIST — render button text to the RIGHT of the icon
     // (Word-style look) instead of below. Applies at creation only.
     bool textRightOfIcon = false;
@@ -4464,11 +5028,16 @@ struct Toolbar_ : Widget {
         // by its position in the list. Passing the position made this a no-op
         // for every button, because the ids live in the 3000 range.
         if (hwnd) ::SendMessageW(hwnd, TB_ENABLEBUTTON, (WPARAM)CmdId(index), on ? TRUE : FALSE);
+        // The model and the native row were updated together, so the
+        // snapshot has to follow — otherwise the next sync would see a
+        // "change" and rebuild the whole row.
+        buttonsPushed_ = Signature();
     }
     void HideButton(int index, bool on) {
         if (index < 0 || index >= (int)buttons.size()) return;
         buttons[index].hidden = on;
         if (hwnd) ::SendMessageW(hwnd, TB_HIDEBUTTON, (WPARAM)CmdId(index), on ? TRUE : FALSE);
+        buttonsPushed_ = Signature();
     }
     void CheckButton(int index, bool on) {
         if (index < 0 || index >= (int)buttons.size()) return;
@@ -4476,11 +5045,13 @@ struct Toolbar_ : Widget {
         // inserted or removed) silently un-checks the button.
         buttons[index].checked = on;
         if (hwnd) ::SendMessageW(hwnd, TB_CHECKBUTTON, (WPARAM)CmdId(index), on ? TRUE : FALSE);
+        buttonsPushed_ = Signature();
     }
     void PressButton(int index, bool on) {
         if (index < 0 || index >= (int)buttons.size()) return;
         buttons[index].pressed = on;
         if (hwnd) ::SendMessageW(hwnd, TB_PRESSBUTTON, (WPARAM)CmdId(index), on ? TRUE : FALSE);
+        buttonsPushed_ = Signature();
     }
     // Row count / button size
     //
@@ -4509,6 +5080,28 @@ struct Toolbar_ : Widget {
     // the model, and the only way to guarantee that is to rebuild the
     // native buttons whenever the model changes.
     void RebuildButtons();
+    // The comparable signature of the current button set.
+    //
+    // A ToolbarButton carries a Signal, which has no meaningful
+    // equality — so the sync pass compares these signatures to decide
+    // whether the native row has to be rebuilt.
+    std::vector<ButtonSignature> Signature() const {
+        std::vector<ButtonSignature> sig;
+        sig.reserve(buttons.size());
+        for (const auto& b : buttons) {
+            ButtonSignature s;
+            s.icon = b.icon;
+            s.text = b.text;
+            s.bitmapIndex = b.bitmapIndex;
+            s.dropdown = b.dropdown;
+            s.enabled = b.enabled;
+            s.hidden = b.hidden;
+            s.checked = b.checked;
+            s.pressed = b.pressed;
+            sig.push_back(std::move(s));
+        }
+        return sig;
+    }
     // (Re)build the image list the buttons draw their pictures from, and
     // attach it to the toolbar.
     //
@@ -4640,16 +5233,59 @@ struct Rebar_ : Widget {
     // The same rule applies to GroupBox_::body, ScrollView_::body and
     // Pager_::content: an owned child is assigned after construction.
     std::vector<RebarBand> bands;
-    // How many of the bands have already been handed to the native rebar.
+    // The signature of each band as it was last pushed to the native
+    // control.
     //
-    // The native bands are inserted in OnSync (not in OnCreate) because
-    // RB_INSERTBAND refuses to insert into a rebar that still has no
-    // size — and during the creation pass the rebar is 0x0. See
-    // Rebar_::OnCreate.
-    int inserted_ = 0;
-    // Inserts the native bands that do not have one yet. Called from
-    // OnSync, and from AddBand when the rebar is already on screen.
-    void InsertPendingBands();
+    // `bands` is a PUBLIC vector, so a caller can replace it wholesale —
+    // and the sync pass has to notice. It used to be a write-only field:
+    // the "how many bands have been inserted" counter only ever counted
+    // FORWARD, so a replaced band list left the native rebar showing the
+    // OLD bands, and the new ones were never inserted at all.
+    //
+    // A band is identified by its TITLE and its CHILD, because those are
+    // what the native band shows. The sizes are not part of the identity:
+    // they can be changed on an existing band without re-inserting it.
+    struct BandSignature {
+        std::wstring title;
+        const void*  child = nullptr;   // the band's child widget
+        bool operator==(const BandSignature& o) const {
+            return title == o.title && child == o.child;
+        }
+        bool operator!=(const BandSignature& o) const { return !(*this == o); }
+    };
+    std::vector<BandSignature> bandsPushed_;
+    // The native windows each band's child owned at the last push.
+    //
+    // RB_DELETEBAND removes the BAND but does NOT destroy the band's child
+    // window — the child is parented to the rebar, not to the band. So a
+    // band that is removed leaves its child's window behind: still in the
+    // window tree, still on screen, floating over whatever replaced it.
+    //
+    // Measured: replacing a rebar's two bands left THREE child windows
+    // under the rebar (one orphan), and replacing them again left five.
+    //
+    // So the windows are recorded when the band is inserted and destroyed
+    // when the band is deleted.
+    std::vector<std::vector<HWND>> bandChildWindows_;
+    // The signature of the current band list.
+    std::vector<BandSignature> Signature() const {
+        std::vector<BandSignature> sig;
+        sig.reserve(bands.size());
+        for (const auto& b : bands) {
+            BandSignature s;
+            s.title = b.title;
+            s.child = b.child.get();
+            sig.push_back(std::move(s));
+        }
+        return sig;
+    }
+    // Brings the native bands in line with the model.
+    //
+    // The native rebar can insert and delete bands, but it cannot REORDER
+    // them and cannot change a band's child. So a model change is applied
+    // by deleting the bands that are gone and inserting the ones that are
+    // new — everything in between keeps its native band.
+    void SyncBands();
     // Copies each band child's NATIVE rectangle back into its `bounds_`, so
     // the sync pass cannot collapse it to (0,0,1x1). See the definition.
     void SyncBandChildBounds();
@@ -4713,6 +5349,16 @@ struct Pager_ : Widget {
     }
 
     std::unique_ptr<Widget> content;
+    // The native windows `content` owns — see detail::RefreshBodyWindows.
+    detail::BodyWindowRecord contentWindows_;
+    // The content's measured size, in DIPs.
+    //
+    // The content is measured in Pager_::OnMeasure — it used to never be
+    // measured at all, which left the pager with no idea how big the
+    // content it scrolls over is. The size is recorded here so the scroll
+    // position report (SendPagerPos) and any caller that asks "how big is
+    // the content?" get the same number.
+    Size contentSize_{ 0, 0 };
     bool horizontal = true;
     // fixedWidth / fixedHeight (inherited from Widget) let a caller pin the
     // viewport size. Without them the on-screen size is always whatever
@@ -4766,6 +5412,18 @@ struct Animate_ : Widget {
     // which looks like the animation is stuck on its first frame and
     // never gets past it.
     std::wstring openedPath_;
+    // Whether the animation is currently PLAYING.
+    //
+    // `autoPlay` is the model's wish; this is the control's state. The
+    // two can differ because the user can stop the animation, and because
+    // Animate_Play / Animate_Stop are separate from the ACS_AUTOPLAY
+    // style bit.
+    //
+    // It exists so a sync pass can tell "the caller wants autoplay and it
+    // is already on" from "the caller wants autoplay and it is off" —
+    // without it, ACS_AUTOPLAY would have to be re-applied on every pass,
+    // and ACS_AUTOPLAY does NOT restart a stopped animation anyway.
+    bool playingApplied_ = false;
     const wchar_t* kind() const override { return L"Animate"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
@@ -4788,6 +5446,17 @@ struct RichEdit_ : TextEditBase {
         bool underline = false;
         std::wstring fontName;   // empty = default
         int fontSize = 0;        // 0 = default; else half-points (e.g. 24 = 12pt)
+        // Two runs are the same when they format the same range the same
+        // way. The sync pass compares the model's runs against the ones it
+        // last pushed, and a `CharRun` has to have a meaningful equality for
+        // that comparison to work.
+        bool operator==(const CharRun& o) const {
+            return start == o.start && end == o.end &&
+                   bold == o.bold && italic == o.italic &&
+                   underline == o.underline &&
+                   fontName == o.fontName && fontSize == o.fontSize;
+        }
+        bool operator!=(const CharRun& o) const { return !(*this == o); }
     };
     std::vector<CharRun> runs;
     struct Options {
@@ -4811,13 +5480,24 @@ struct RichEdit_ : TextEditBase {
     // so no global map is needed. Mutable because `OnSync` flips it during
     // the first non-empty layout.
     mutable bool readyEmitted_ = false;
-    // True once the current `runs` have been applied to the underlying HWND.
-    // Used by OnSync to skip re-issuing `EM_SETSEL`/`EM_SETCHARFORMAT`
-    // round-trips when the runs and the text length have not changed.
-    // `runsAppliedForTextLen_` caches the text size that was current the
-    // last time runs were pushed; if `text` grows or shrinks in between
-    // (e.g. an EN_CHANGE landed and the caller updated `text`), the
-    // cached length becomes stale and runs must be re-applied.
+    // The runs as they were last pushed to the native control.
+    //
+    // The re-apply condition used to be keyed on the TEXT LENGTH alone:
+    //
+    //     mustApplyRuns = ... && (!runsApplied_ || runsAppliedForTextLen_ != text.size());
+    //
+    // That made `runs` a write-only field. Changing the FORMATTING while the
+    // text stayed the same length — turning bold off, adding an underline,
+    // changing the font — never re-applied the character format, so the
+    // control kept the old formatting. Measured: a bold run stayed bold
+    // after the model said it was not, and an underline run never appeared.
+    //
+    // The runs are now compared against a snapshot of what was pushed, so
+    // any change to the formatting reaches the control. The text length is
+    // still part of the condition: an in-place edit by the user changes the
+    // text without changing the runs, and the formatting has to follow the
+    // new text.
+    mutable std::vector<CharRun> runsPushed_;
     mutable bool runsApplied_ = false;
     mutable size_t runsAppliedForTextLen_ = 0;
     const wchar_t* kind() const override { return L"RichEdit"; }
@@ -4872,6 +5552,41 @@ struct MenuBar_ : Widget {
     }
 
     std::vector<MenuEntry> menus;
+    // The native menu lives on the TOP-LEVEL window, so this widget has
+    // no HWND of its own. `menuParent_` records where the menu was
+    // installed, so a rebuild can put it back in the same place.
+    HWND menuParent_ = nullptr;
+    // A content fingerprint of the model the native menu was built from.
+    //
+    // The menu has to be rebuilt when the model changes, but the model is
+    // compared by CONTENT rather than by identity: the caller usually
+    // assigns a fresh vector, so comparing vectors would say "changed"
+    // on every single sync pass and the menu would flicker on every
+    // layout.
+    struct MenuSignature {
+        std::vector<std::wstring> menuTexts;
+        std::vector<std::vector<std::wstring>> itemTexts;
+        bool operator==(const MenuSignature& o) const {
+            return menuTexts == o.menuTexts && itemTexts == o.itemTexts;
+        }
+    };
+    MenuSignature menuSignature_;
+    // The fingerprint of the current model.
+    MenuSignature Signature() const {
+        MenuSignature sig;
+        sig.menuTexts.reserve(menus.size());
+        sig.itemTexts.reserve(menus.size());
+        for (const MenuEntry& m : menus) {
+            sig.menuTexts.push_back(m.text);
+            std::vector<std::wstring> items;
+            items.reserve(m.items.size());
+            for (const MenuItem& it : m.items) items.push_back(it.text);
+            sig.itemTexts.push_back(std::move(items));
+        }
+        return sig;
+    }
+    // Build the native menu from the model and install it on the window.
+    void RebuildMenu();
     const wchar_t* kind() const override { return L"MenuBar"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
@@ -5035,6 +5750,28 @@ struct Application {
         // Comparing `state` would work too, but a direct pointer is cheaper
         // and says what it means.
         Window* owner = nullptr;
+
+        // This window's containers had a body replaced during the SYNC
+        // pass, and the replacement still needs a layout pass.
+        //
+        // A body replacement is discovered in OnSync — which runs AFTER
+        // the layout pass — so the new body's windows exist, but the body
+        // itself was never measured or arranged. Its widgets keep the
+        // bounds they were constructed with: (0,0) with no size.
+        //
+        // Measured before the fix (a GroupBox whose body was replaced at
+        // runtime):
+        //
+        //     the new label's window: 2x2 at the container's origin
+        //
+        // The windows were there and the text was correct, but the content
+        // was collapsed into a 2x2 pixel dot in the corner.
+        //
+        // The flag is per-WINDOW, not per-container: a layout pass
+        // operates on a whole window, and a container can be destroyed
+        // before the next pass — which would leave a dangling pointer in a
+        // per-container list. A bool on the window cannot dangle.
+        bool bodyNeedsLayout = false;
     };
     std::vector<std::unique_ptr<Win>> windows;
     Application();
@@ -5049,6 +5786,8 @@ struct Application {
     void layoutRoot(Win& w);
     void createAll(Win& w);
     void syncAll(Win& w);
+    // One sync pass, without the "repeat while a body was replaced" loop.
+    void syncAllOnce(Win& w);
     // `w`'s own DPI scale (physical px per DIP).
     //
     // `Win::dpi` is set when the window is created and refreshed on every
@@ -5086,6 +5825,34 @@ struct Application {
     // arranged and positioned.
     void createRuntimeWidget(Widget* w, HWND host);
     void relayout(Widget* w);
+    // Apply the per-widget setup to a widget whose native window was just
+    // REBUILT (see detail::RecreateWidget).
+    //
+    // A rebuilt window is a blank slate: it has no font, no
+    // event-forwarding subclass and no tooltip. The setup that createAll
+    // applies after creating a window has to be re-applied here, or the
+    // rebuilt control silently loses it — it would render in the stock
+    // system font while the rest of the window uses the SDK's font, and
+    // it would stop delivering WM_DROPFILES and WM_CONTEXTMENU.
+    void setupRecreatedWidget(Widget* w);
+    // Flag `container`'s window as needing a layout pass.
+    //
+    // A container's body can be replaced at runtime (GroupBox_::body,
+    // TabControl_::tabs[i].body, ScrollView_::body, Pager_::content are all
+    // PUBLIC fields). The replacement is discovered during the SYNC pass,
+    // which runs AFTER the layout pass — so the new body was never measured
+    // or arranged, and its widgets sit at (0,0) with no size.
+    //
+    // This flags the container's WINDOW (not the container), because a
+    // layout pass operates on a whole window and a container can be
+    // destroyed before the next pass.
+    void markBodyNeedsLayout(Widget* container);
+    // The depth of the nested sync passes.
+    //
+    // A sync pass can trigger another one — a TabControl whose strip was
+    // rebuilt calls relayout from its OnSync. The INNER pass does the work;
+    // the outer one must not loop again, or the two would multiply.
+    int syncDepth_ = 0;
     // Helpers — used by widget OnCreate/OnWin32Message
     Widget* findByHwnd(HWND h);
     // Mouse-wheel / keyboard hit-testing for ScrollView.
@@ -5704,6 +6471,77 @@ template<class F> void WalkDeep(Widget* w, F&& f) {
     }
 }
 
+// Destroy the native windows of a widget subtree.
+//
+// The Application owns the native windows and destroys them at teardown, so
+// a widget tree that is DISCARDED (a tab body replaced, a rebar band
+// removed) leaves its windows behind: they stay in the window tree, stay
+// visible, and are never painted again because nothing routes messages to
+// them. They then float over whatever replaced them.
+//
+// This destroys them explicitly and clears the widgets' handles, so the
+// stale handles are never used.
+//
+// The windows are destroyed BOTTOM-UP: a parent's DestroyWindow destroys its
+// children too, so destroying a child first and then the parent is safe,
+// while destroying the parent first would leave the children's handles
+// pointing at already-dead windows.
+inline void DestroySubtreeWindows(Widget* root) {
+    if (!root) return;
+    // Collect first: the walk mutates the tree (clearing `hwnd` does), and
+    // the collection has to be deepest-first.
+    std::vector<Widget*> deepest;
+    WalkDeep(root, [&](Widget& cw) { deepest.push_back(&cw); });
+    // WalkDeep is pre-order (parents before children), so the reverse is
+    // children-before-parents.
+    for (auto it = deepest.rbegin(); it != deepest.rend(); ++it) {
+        Widget* cw = *it;
+        if (cw->hwnd) {
+            ::DestroyWindow(cw->hwnd);
+            cw->hwnd = nullptr;
+        }
+    }
+}
+
+// Collect every native window owned by a widget subtree.
+//
+// A container's content lives in a dedicated field (GroupBox::body, a
+// TabControl's page bodies, ScrollView::body, Rebar bands, Pager::content)
+// rather than in `children`, so the collection has to be a DEEP walk.
+//
+// A ScrollView is the odd one out: it owns TWO windows (the viewport and
+// the scroll bar) and NEITHER of them is its `hwnd`, so they have to be
+// added explicitly — otherwise a ScrollView's viewport would survive the
+// body it belonged to.
+inline void CollectSubtreeWindows(Widget* root, std::vector<HWND>& out) {
+    WalkDeep(root, [&](Widget& cw) {
+        if (cw.hwnd) out.push_back(cw.hwnd);
+        if (cw.kind() && wcscmp(cw.kind(), L"ScrollView") == 0) {
+            auto* sv = static_cast<ScrollView_*>(&cw);
+            if (sv->viewport) out.push_back(sv->viewport);
+            if (sv->bar) out.push_back(sv->bar);
+        }
+    });
+}
+
+    // Bring a container's body in line with what the caller assigned.
+    //
+    // `rec` is the container's body record (by reference, so it can be
+    // updated in place) and `host` is the native window the body's widgets
+    // are parented to.
+    //
+    // Returns true if the body was replaced and the windows were re-created.
+    //
+    // The container itself is passed in as well, because a replacement has
+    // to trigger a layout pass: the replacement is discovered HERE, during
+    // the SYNC pass, which runs AFTER the layout pass — so the new body
+    // was never measured or arranged.
+    //
+    // Declared here and defined further down, next to CreateSubtree, which it
+    // needs.
+    inline bool RefreshBodyWindows(detail::BodyWindowRecord& rec, Widget* body,
+                                    HWND host, HINSTANCE hi, Widget* container = nullptr);
+
 // Deep walk for the SYNC pass: like WalkDeep, but does NOT descend into a
 // ScrollView's body.
 //
@@ -5769,6 +6607,90 @@ constexpr double kTabBodyInsetL = 8.0;    // left
 constexpr double kTabBodyInsetT = 32.0;   // top — clears the tab strip
 constexpr double kTabBodyInsetR = 8.0;    // right
 constexpr double kTabBodyInsetB = 8.0;    // bottom
+
+// The BODY box of a container — the box its content actually lives in.
+//
+// A container that owns a body (GroupBox, TabControl) draws its chrome
+// around that body: the group box's frame and caption, the tab control's
+// tab strip. The content box is the container's own box minus that chrome.
+//
+// The SAME formula has to be used by the measure pass (which measures the
+// body against it) and by the arrange pass (which places the body in it).
+// If the two use different numbers, a body that sizes itself relative to
+// the box it is offered gets two different answers, and the layout the
+// container measured is not the layout it displays.
+//
+// These two helpers are the single authority for that geometry. The
+// `detail::` constants are the same ones the arrange path reads, so the
+// two cannot drift apart.
+inline Size GroupBoxBodyBox(double selfW, double selfH) {
+    return { std::max(1.0, selfW - 2 * kGroupBoxSideInset),
+             std::max(1.0, selfH - kGroupBoxChrome) };
+}
+
+inline Size TabBodyBox(double selfW, double selfH) {
+    return { std::max(1.0, selfW - kTabBodyInsetL - kTabBodyInsetR),
+             std::max(1.0, selfH - kTabBodyInsetT - kTabBodyInsetB) };
+}
+
+// The LAYOUT PASS generation.
+//
+// A container's body is measured once in the container's own OnMeasure and
+// again in the arrange pass — and the second measurement is only needed
+// when the box the body is placed in differs from the box the container's
+// OnMeasure used. See MeasureBodyInBox below.
+//
+// The "has this body already been measured against this box?" record has
+// to be scoped to ONE layout pass, because a body has to be re-measured on
+// every pass: its CONTENT can change (a label's text, a list's rows)
+// without its box changing at all.
+//
+// This counter is bumped once per layout pass, so a record from an earlier
+// pass never matches and the body is measured again.
+inline thread_local unsigned g_layoutPass = 0;
+inline unsigned LayoutPassGeneration() { return g_layoutPass; }
+inline void BeginLayoutPass() { ++g_layoutPass; }
+// Measure a container's body against the box it is about to be PLACED in.
+//
+// The body has to be measured against its FINAL box, not against the box
+// the parent offered — see §4.8.2. But the container's own OnMeasure
+// already measured it once, against the offered box, and when the two
+// boxes are the SAME (the container's size was already known) measuring
+// again is the duplicate measurement §4.8.1 forbids.
+//
+// So: measure only when the box actually changed. The widget records the
+// box it was last measured against, and this helper compares.
+//
+// The record is scoped to ONE LAYOUT PASS. A body has to be re-measured
+// on every pass — its content can have changed (a label's text, a list's
+// rows) without its box changing at all, and a cached measurement would
+// leave it sized for the PREVIOUS content. So the pass generation is
+// part of the record, and a new pass starts a new generation.
+//
+// This is the single place that rule is implemented, so the GroupBox and
+// the layoutRoot body-task pass cannot disagree about it.
+inline void MeasureBodyInBox(Widget* body, Size box) {
+    if (!body) return;
+    if (body->measuredBoxValid_ &&
+        body->measuredBoxPass_ == detail::LayoutPassGeneration() &&
+        std::fabs(body->measuredBox_.w - box.w) < 0.001 &&
+        std::fabs(body->measuredBox_.h - box.h) < 0.001) {
+        return;   // already measured against this exact box, this pass
+    }
+    body->OnMeasure(box);
+    body->measuredBox_ = Rect{ 0.0, 0.0, box.w, box.h };
+    body->measuredBoxPass_ = detail::LayoutPassGeneration();
+    body->measuredBoxValid_ = true;
+}
+
+// Forget a body's record of the box it was measured against.
+//
+// A body that is REPLACED at runtime, or whose container changed size
+// outside the layout pass, must not be answered from a stale record.
+inline void ForgetBodyMeasureBox(Widget* body) {
+    if (!body) return;
+    body->measuredBoxValid_ = false;
+}
 
 // The height of a plain text row, in DIPs.
 //
@@ -5983,6 +6905,7 @@ namespace detail { inline thread_local Application* g_currentApp = nullptr; }
 // CreateWindowExW call and cleared immediately after, so it is only
 // non-null while a window is being born.
 namespace detail { inline thread_local Application::Win* g_creatingWin = nullptr; }
+
 
 // The density metrics of the running Application.
 //
@@ -7086,6 +8009,103 @@ namespace detail {
         });
     }
 
+    // The definition of RefreshBodyWindows, which lives up in the
+    // helper section next to the other tree helpers. It is here because
+    // it needs CreateSubtree.
+    //
+    // See the long comment on the declaration for what it does and why.
+    inline bool RefreshBodyWindows(BodyWindowRecord& rec, Widget* body,
+                                    HWND host, HINSTANCE hi, Widget* container) {
+        const bool replaced = (rec.body != body) || (rec.host != host);
+        if (replaced) {
+            // Destroy the windows the OLD body owned.
+            //
+            // Only the windows that are still children of the recorded
+            // host are destroyed: a handle can have been recycled by
+            // Windows, and DestroyWindow on a recycled handle would take
+            // an unrelated window with it.
+            //
+            // (The Application's own registry cannot be used for the
+            // check: the old body widgets were destroyed by the
+            // assignment, and their destructors unregistered their
+            // handles. The windows themselves are still alive — that is
+            // the whole problem.)
+            for (HWND wh : rec.wins) {
+                if (!wh || !IsWindow(wh)) continue;
+                if (rec.host && ::GetParent(wh) != rec.host) continue;
+                ::DestroyWindow(wh);
+            }
+            rec.wins.clear();
+            rec.body = body;
+            rec.host = host;
+            // A replaced body has never been measured, so its "last
+            // measured box" record must not be inherited from the old
+            // body. (See Widget::measuredBox_.)
+            if (body) body->measuredBoxValid_ = false;
+        }
+
+        if (!body || !host) return replaced;
+
+        // Create the windows the body is missing.
+        //
+        // A body that already has its windows is left alone — that is the
+        // common case (the body was there from the start), and re-creating
+        // it would orphan the existing windows.
+        bool missing = false;
+        Walk(body, [&](Widget& cw) { if (!cw.hwnd) missing = true; });
+        if (missing) {
+            CreateSubtree(body, host, hi);
+            // A window created here is a BLANK SLATE: it has no font, no
+            // event-forwarding subclass and no tooltip. The creation pass
+            // (createAll) applies those, but it only runs once, at
+            // WM_CREATE time — so a body assigned later never got them.
+            //
+            // Measured (a GroupBox whose body was replaced at runtime):
+            //
+            //     the window's font:    0x000000005b0a0e32
+            //     the new label's font: 0x0000000000000000   (NONE)
+            //
+            // The new body rendered with NO font at all — a plain STATIC
+            // control with no font uses the system's default — while the
+            // rest of the window used the SDK's font. And because the
+            // layout is measured against the WINDOW's font, the new body's
+            // box did not match the text inside it.
+            if (g_currentApp) g_currentApp->setupRecreatedWidget(body);
+        }
+
+        // Record the windows the body owns now, so the next replacement
+        // can destroy them.
+        rec.wins.clear();
+        CollectSubtreeWindows(body, rec.wins);
+
+        // A replacement has to be followed by a LAYOUT pass.
+        //
+        // The replacement is discovered here, during the SYNC pass — and the
+        // sync pass runs AFTER the layout pass. So the new body's windows
+        // exist, but the body itself was never measured or arranged: its
+        // widgets keep the bounds they were constructed with, which is
+        // (0,0) with no size.
+        //
+        // Measured before the fix (a GroupBox whose body was replaced at
+        // runtime):
+        //
+        //     the new label's window: 2x2 at the container's origin
+        //
+        // The content was collapsed into a 2x2 pixel dot in the corner.
+        //
+        // The window is flagged rather than laid out inline: the sync pass
+        // is in the middle of walking the tree, and re-entering layoutRoot
+        // from there would measure and arrange the whole tree twice per
+        // pass — and could recurse, since a layout pass can trigger a sync.
+        // The flag lets the sync pass finish first and the layout pass
+        // follow it.
+        if (replaced && container) {
+            Application* app = g_currentApp;
+            if (app) app->markBodyNeedsLayout(container);
+        }
+        return replaced;
+    }
+
     // The native window a widget's children must be parented to.
     //
     // Every container in the SDK hosts its content in one of two ways, and
@@ -7328,24 +8348,52 @@ inline void Application::createRuntimeWidget(Widget* w, HWND host) {
     // widget added at runtime may carry children (or be a container with a
     // body), and those descendants need the same treatment they would have
     // received had they been present when the window was first shown.
+    setupRecreatedWidget(w);
+}
+
+// Apply the per-widget setup to a widget (and its descendants) whose
+// native windows were just created or rebuilt.
+//
+// The setup is the same one createAll applies after creating a window:
+//
+//   * the window's FONT — without it the control renders in the stock
+//     system font while the rest of the window uses the SDK's font, and
+//     the layout (which is measured against the window's font) no longer
+//     matches the text;
+//   * the event-forwarding subclass — without it the widget receives no
+//     WM_DROPFILES and no WM_CONTEXTMENU;
+//   * the tooltip registration;
+//   * the drag-and-drop acceptance state.
+//
+// It applies to the whole SUBTREE, not just to `w` itself: a widget may
+// carry children (or be a container with a body), and those descendants
+// need the same treatment they would have received had they been present
+// when the window was first shown.
+inline void Application::setupRecreatedWidget(Widget* w) {
+    if (!w) return;
+
+    // Find the window this subtree lives in.
+    //
+    // The subtree's ROOT often has no native window of its own — a body is
+    // a layout container (a VStack), and a VStack has no HWND. So the
+    // window is found through any DESCENDANT's window: its top-level
+    // ancestor is the window the widget lives in.
+    //
+    // (The widget's own `topHwnd_` is the direct answer, but it is only
+    // set for a widget that was REGISTERED — a container that owns no
+    // window never registers itself, so it has no `topHwnd_` either.)
+    HWND top = nullptr;
+    if (w->topHwnd_ && w->hwnd) {
+        top = w->topHwnd_;
+    } else {
+        detail::WalkDeep(w, [&](Widget& cw) {
+            if (!top && cw.hwnd) top = ::GetAncestor(cw.hwnd, GA_ROOT);
+        });
+    }
+    if (!top) return;
+
     for (auto& win : windows) {
-        // Only touch widgets that live under THIS window.
-        //
-        // The widget records its top-level HWND at registration time, so
-        // the window can be found by comparing that handle instead of
-        // walking every window's whole tree looking for a matching HWND.
-        // The tree walk is the fallback for a widget whose handle was
-        // never recorded (one created outside an Application, or before
-        // the field existed) — correctness is never traded for speed.
-        bool inThisWindow = false;
-        if (w->topHwnd_ && w->hwnd) {
-            inThisWindow = (win->hwnd == w->topHwnd_);
-        } else {
-            detail::WalkDeep(win->root, [&](Widget& cw) {
-                if (cw.hwnd == w->hwnd && w->hwnd) inThisWindow = true;
-            });
-        }
-        if (!inThisWindow) continue;
+        if (win->hwnd != top) continue;
 
         HFONT fontToUse = win->windowFont ? win->windowFont : defaultFont;
 
@@ -7423,11 +8471,69 @@ inline void Application::relayout(Widget* w) {
 
     if (!target) return;
     layoutRoot(*target);
+    // syncAll repeats itself while a container reports a body that was
+    // replaced during the pass — see Application::syncAll.
     syncAll(*target);
 }
 
+// Flag `container`'s window as needing a layout pass.
+//
+// The container's body was replaced, and the replacement was discovered
+// during the SYNC pass — which runs after the layout pass, so the new body
+// was never measured or arranged.
+//
+// The flag lives on the WINDOW, not on the container: a layout pass
+// operates on a whole window, and a container can be destroyed before the
+// next pass, which would leave a dangling pointer behind.
+inline void Application::markBodyNeedsLayout(Widget* container) {
+    if (!container) return;
+    HWND top = container->topHwnd_;
+    if (!top) return;
+    for (auto& win : windows) {
+        if (win->hwnd == top) { win->bodyNeedsLayout = true; return; }
+    }
+}
 
 inline void Application::syncAll(Win& w) {
+    // A container's body can be replaced at runtime (GroupBox_::body,
+    // TabControl_::tabs[i].body, ScrollView_::body, Pager_::content are all
+    // PUBLIC fields). The replacement is discovered DURING the sync pass —
+    // which runs after the layout pass — so the new body was never
+    // measured or arranged and its widgets sit at (0,0) with no size.
+    //
+    // So the sync pass is repeated until no container reports a pending
+    // replacement. Each round lays the new body out and then positions it.
+    //
+    // The nesting guard keeps this from multiplying: a sync pass can
+    // trigger another one (a TabControl whose strip was rebuilt calls
+    // relayout from its OnSync), and the inner pass does the work. Only
+    // the OUTERMOST pass loops.
+    if (syncDepth_ > 0) {
+        syncAllOnce(w);
+        return;
+    }
+    ++syncDepth_;
+    // The bound stops a pathological model (a container whose body swaps
+    // itself on every sync) from spinning forever.
+    constexpr int kMaxRounds = 4;
+    for (int round = 0; round < kMaxRounds; ++round) {
+        syncAllOnce(w);
+        if (!w.bodyNeedsLayout) break;
+        // The flag says a body was replaced during the sync above and
+        // still needs to be measured and arranged.
+        w.bodyNeedsLayout = false;
+        layoutRoot(w);
+        // The next round's syncAllOnce positions the body that was just
+        // measured. On the LAST round there is no next round, so the
+        // positioning has to happen here — otherwise the body would be
+        // measured but left at its old position.
+        if (round + 1 == kMaxRounds) syncAllOnce(w);
+    }
+    --syncDepth_;
+}
+
+// One sync pass over the window's trees.
+inline void Application::syncAllOnce(Win& w) {
     // Every DIP -> pixel conversion performed by a widget's OnSync must use
     // THIS window's scale, not whichever window last changed DPI.
     detail::DpiScaleScope dpiScope(Application::ScaleOf(w));
@@ -7456,6 +8562,15 @@ inline void Application::syncAll(Win& w) {
 
 inline void Application::layoutRoot(Win& w) {
     if (!w.root) return;
+
+    // A new layout pass starts a new generation.
+    //
+    // The "already measured against this box?" record that
+    // detail::MeasureBodyInBox keeps is scoped to one pass: a container's
+    // body has to be re-measured on every pass, because its CONTENT can
+    // change without its box changing at all. See the note on
+    // detail::g_layoutPass.
+    detail::BeginLayoutPass();
 
     // The whole measure/arrange pass runs at this window's scale, so text
     // extents, `PxToDip(GetClientRect)` and any DIP maths inside OnMeasure /
@@ -7560,42 +8675,28 @@ inline void Application::layoutRoot(Win& w) {
     struct ContainerBodyTask {
         Widget* container;
         Widget* body;
+        // The body rect, in CONTAINER-LOCAL coordinates. It is filled in
+        // when the task RUNS, not when it is collected — see the note
+        // below.
         Rect    localRect;
     };
     std::vector<ContainerBodyTask> bodyTasks;
     detail::WalkDeep(w.root, [&](Widget& childW) {
         const wchar_t* k = childW.kind();
         if (!k) return;
-        const Rect r = childW.bounds_;
         if (wcscmp(k, L"GroupBox") == 0) {
             auto& gb = static_cast<GroupBox_&>(childW);
             if (gb.body) {
-                // Use the shared detail:: constants so this pass and
-                // GroupBox_::OnArrange agree. Both emit GroupBox-CLIENT
-                // (container-local) coordinates because the body's
-                // widgets are parented to the GroupBox's own HWND
-                // (see GroupBox_::OnCreate) — adding childW.bounds_.x/y
-                // here would shift every nested GroupBox body by its
-                // parent's accumulated offset.
-                bodyTasks.push_back({ &childW, gb.body.get(),
-                    { detail::kGroupBoxSideInset,
-                      detail::kGroupBoxChromeTop,
-                      std::max(0.0, r.w - 2 * detail::kGroupBoxSideInset),
-                      std::max(0.0, r.h - detail::kGroupBoxChrome) } });
+                // The rect is computed when the task runs, from the
+                // GroupBox's FINAL bounds. See the note at the top of the
+                // task loop.
+                bodyTasks.push_back({ &childW, gb.body.get(), Rect{} });
             }
         } else if (wcscmp(k, L"TabControl") == 0) {
             auto& tc = static_cast<TabControl_&>(childW);
-            // Use the shared kTabBody* constants instead of hardcoded
-            // 8/32/-16/-40. See detail:: for why.
-            Rect bodyR{
-                detail::kTabBodyInsetL,
-                detail::kTabBodyInsetT,
-                std::max(0.0, r.w - detail::kTabBodyInsetL - detail::kTabBodyInsetR),
-                std::max(0.0, r.h - detail::kTabBodyInsetT - detail::kTabBodyInsetB)
-            };
             for (auto& tp : tc.tabs) {
                 if (tp.body) {
-                    bodyTasks.push_back({ &childW, tp.body.get(), bodyR });
+                    bodyTasks.push_back({ &childW, tp.body.get(), Rect{} });
                 }
             }
         } else if (wcscmp(k, L"ScrollView") == 0) {
@@ -7613,8 +8714,7 @@ inline void Application::layoutRoot(Win& w) {
             // does not lay it out itself, so this pass owns its rect.
             auto& pg = static_cast<Pager_&>(childW);
             if (pg.content) {
-                bodyTasks.push_back({ &childW, pg.content.get(),
-                    { 0.0, 0.0, r.w, r.h } });
+                bodyTasks.push_back({ &childW, pg.content.get(), Rect{} });
             }
         }
     });
@@ -7623,18 +8723,73 @@ inline void Application::layoutRoot(Win& w) {
 // coordinates relative to the owning container's HWND client area
 // (GroupBox/TabControl/ScrollView/Pager all parent their body
 // widgets to their own HWND; see their OnCreate implementations).
+//
+// The rect is computed HERE, from the container's FINAL bounds, rather
+// than when the task was collected.
+//
+// It used to be computed at collection time. The collection walk runs
+// BEFORE the container's own OnArrange in the cases where the container
+// arranges its body itself (the GroupBox), so the rect was derived from
+// the container's PREVIOUS frame's bounds — a one-frame lag. On the
+// first layout the bounds are still (0,0,0,0), so the body was laid out
+// into a zero-sized rect and stayed invisible until the next frame.
+//
+// Computing it here means it is always derived from the bounds the
+// container was just arranged into.
+        const Rect containerBounds = t.container->bounds_;
+        const wchar_t* ck = t.container->kind();
+        if (ck && wcscmp(ck, L"GroupBox") == 0) {
+            t.localRect = { detail::kGroupBoxSideInset,
+                            detail::kGroupBoxChromeTop,
+                            std::max(0.0, containerBounds.w - 2 * detail::kGroupBoxSideInset),
+                            std::max(0.0, containerBounds.h - detail::kGroupBoxChrome) };
+        } else if (ck && wcscmp(ck, L"TabControl") == 0) {
+            t.localRect = { detail::kTabBodyInsetL,
+                            detail::kTabBodyInsetT,
+                            std::max(0.0, containerBounds.w - detail::kTabBodyInsetL - detail::kTabBodyInsetR),
+                            std::max(0.0, containerBounds.h - detail::kTabBodyInsetT - detail::kTabBodyInsetB) };
+        } else {
+            // The Pager's content fills the pager's own box.
+            t.localRect = { 0.0, 0.0, containerBounds.w, containerBounds.h };
+        }
 #ifndef NDEBUG
         if (detail::TraceEnabled()) {
             wchar_t b[320];
-            swprintf(b, 320, L"  body of %ls -> OnMeasure(%d,%d)+OnArrange(%d,%d %dx%d)",
+            swprintf(b, 320, L"  body of %ls -> OnArrange(%d,%d %dx%d)",
                 t.container->kind(),
-                (int)t.localRect.w, (int)t.localRect.h,
                 (int)t.localRect.x, (int)t.localRect.y,
                 (int)t.localRect.w, (int)t.localRect.h);
             DbgLog(b);
         }
 #endif
-        t.body->OnMeasure({ t.localRect.w, t.localRect.h });
+        // The body is MEASURED against the rect it is about to be
+        // ARRANGED into, and then arranged into it.
+        //
+        // The measure has to happen HERE, at the FINAL box, and not only
+        // in the container's own OnMeasure. The container's OnMeasure runs
+        // BEFORE the container has been arranged, so the box it knows about
+        // is the box the parent OFFERED — and on the cross axis that is
+        // not the box the container ends up with.
+        //
+        // The VStack is the clearest case: it stretches its children to
+        // the stack's full content width, but it measures them against
+        // "the width that is left after the children before them" (on the
+        // main axis) or against the OFFERED width (on the cross axis). So
+        // a GroupBox inside a VStack was measured against a 484-DIP body
+        // box and then arranged into a 284-DIP one — two different
+        // layouts, and the body that sizes itself relative to its box (one
+        // that reports a fraction of the height, one that wraps) got two
+        // different answers.
+        //
+        // Re-measuring here fixes that: the body is measured against the
+        // box it is actually placed in, so the measure and the arrange
+        // agree by construction.
+        //
+        // `MeasureBodyInBox` skips the measurement when the box is the
+        // SAME one the body was already measured against, so a body is
+        // still measured only once per box (§4.8.1) — the Pager content
+        // at the top level of a window is measured once, not twice.
+        detail::MeasureBodyInBox(t.body, { t.localRect.w, t.localRect.h });
         t.body->OnArrange(t.localRect);
     }
 
@@ -8492,6 +9647,127 @@ namespace detail {
         pSetWindowTheme(h, L"Explorer", nullptr);
     }
 
+    // Set or clear a window STYLE bit on a live control.
+    //
+    // A style bit is not a value: there is no message for it, so the only
+    // way to change one after the control exists is to rewrite the style
+    // and tell the window the frame changed. Both halves matter:
+    //
+    //   * SetWindowLong alone changes the bits but does NOT re-run the
+    //     non-client layout, so a control whose appearance depends on
+    //     the bit (ES_NUMBER, LBS_EXTENDEDSEL, ...) keeps rendering as
+    //     if the bit were not set;
+    //   * SWP_FRAMECHANGED without the style change does nothing.
+    //
+    // Returns true when the style actually moved, so callers can keep a
+    // sync pass idempotent (re-issuing this on every layout would
+    // re-run WM_NCCALCSIZE on every frame).
+    //
+    // `mask` is the set of bits to touch; `value` decides which of them
+    // end up set. The usual call is:
+    //
+    //     detail::ApplyStyleBits(hwnd, ES_NUMBER, want ? ES_NUMBER : 0);
+    inline bool ApplyStyleBits(HWND h, DWORD mask, DWORD value) {
+        if (!h || mask == 0) return false;
+        const LONG cur = ::GetWindowLongW(h, GWL_STYLE);
+        const DWORD want = ((DWORD)cur & ~mask) | (value & mask);
+        if ((DWORD)cur == want) return false;      // already correct
+        ::SetWindowLongW(h, GWL_STYLE, (LONG)want);
+        ::SetWindowPos(h, nullptr, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        return true;
+    }
+
+    // Read back the current window style.
+    inline DWORD WindowStyle(HWND h) {
+        return h ? (DWORD)::GetWindowLongW(h, GWL_STYLE) : 0u;
+    }
+
+    // Recreate a widget's native window.
+    //
+    // SOME controls cannot be restyled after they are created: they
+    // re-assert their own style when they see WM_STYLECHANGED, so the
+    // SetWindowLongW is silently undone. The comctl32 "Sys*" family is
+    // the case that matters here — SysDateTimePick32 and
+    // SysMonthCal32 both revert a runtime style rewrite, which means
+    // their style-bit model fields (DTS_UPDOWN, DTS_SHOWNONE,
+    // MCS_MULTISELECT) can only be honoured by creating the control
+    // again with the new style.
+    //
+    // Measured on this machine:
+    //
+    //     control            SetWindowLongW(GWL_STYLE) result
+    //     SysDateTimePick32  reverted by the control
+    //     SysMonthCal32      reverted by the control
+    //     SysPager           reverted by the control
+    //     Button / Edit / ListView / TreeView / TabControl /
+    //     Toolbar / Slider / Progress / ComboBox / ListBox   honoured
+    //
+    // The widget's state is re-applied by its own OnCreate, so the
+    // caller must have put everything it wants into the MODEL first —
+    // which is exactly how the SDK works.
+    //
+    // `create` is called with the parent HWND and the instance handle,
+    // and must assign the widget's `hwnd`. The old window is destroyed
+    // FIRST, so the new one is created at the same z-order slot.
+    //
+    // `clearOwned` is called after the old window is gone, and must clear
+    // the HWNDs of any child widgets the destroyed window owned — the
+    // native windows died with their parent, but the Widget objects
+    // still hold the stale handles, and OnCreate would otherwise skip
+    // them (the creation paths check `if (!cw.hwnd)`).
+    //
+    // Returns true when the widget was rebuilt.
+    template <class W, class Clear>
+    inline bool RecreateWidget(W& w, HWND parent, HINSTANCE hi, Clear&& clearOwned) {
+        if (!w.hwnd) return false;
+        Application* app = g_currentApp;
+        if (!app) return false;
+
+        // Unregister the old window so a message that arrives for the
+        // stale handle is not routed to this widget.
+        app->unregisterHWND(w.hwnd);
+        ::DestroyWindow(w.hwnd);
+        w.hwnd = nullptr;
+
+        // The native children died with their parent; clear the stale
+        // handles so the creation path re-creates them.
+        clearOwned();
+
+        // Create the new window and register it, exactly as the normal
+        // creation path does.
+        w.OnCreate(parent, hi);
+        if (!w.hwnd) return false;
+        app->registerHWND(&w, w.hwnd);
+
+        // A NEW native window is a blank slate, and the setup that
+        // createAll applies after creating a window has to be applied
+        // here too — otherwise the rebuilt control silently loses it.
+        //
+        // Measured (a DateTimePicker whose `showUpDown` was flipped at
+        // runtime, which forces the recreate):
+        //
+        //     the font before the recreate: the window's font
+        //     the font after  the recreate: DEFAULT_GUI_FONT
+        //
+        // The control was rendering in the stock 8pt system font while
+        // every other control on the window was in the SDK's font — and
+        // the LAYOUT was still measured against the window's font, so
+        // the control's box did not match the text inside it.
+        //
+        // The same applies to the event-forwarding subclass (without it
+        // the rebuilt control delivers no WM_DROPFILES and no
+        // WM_CONTEXTMENU) and to the tooltip registration.
+        app->setupRecreatedWidget(&w);
+        return true;
+    }
+
+    // The same, for a widget that owns no child windows.
+    template <class W>
+    inline bool RecreateWidget(W& w, HWND parent, HINSTANCE hi) {
+        return RecreateWidget(w, parent, hi, [] {});
+    }
+
     // Per-IpAddress composite bookkeeping. Each IpAddress
     // widget (composed of 4 Edit fields + 3 dot Labels inside an
     // HStack) keeps its helper row + 4 Edit pointers in these maps
@@ -9324,6 +10600,42 @@ inline Size Grid::OnMeasure(Size available) {
     // grid — see the helper for why that matters.
     detail::ResolveGridCells(children, cellHints, nc, nr, placements);
 
+    // Measure each child ONCE and remember the sizes — the arrange pass
+    // reuses them instead of measuring the children a second time against
+    // a different available size. See detail::ChildSizeCache.
+    //
+    // The children are measured against the CONTENT box — the grid's box
+    // minus its padding — because that is the box the arrange pass lays
+    // them out in (see the `innerW` / `innerH` the track sizer uses).
+    // Measuring them against the full offered box gave a child that sizes
+    // itself relative to its box a different answer in the two passes.
+    //
+    // A PINNED size wins over the offered one. The grid's pinned size is
+    // its TOTAL size, and the grid is arranged into that pinned box, so
+    // the children have to be measured against the pinned CONTENT box —
+    // otherwise a grid pinned to 120 DIPs inside a 500-DIP parent measured
+    // its children against 500 DIPs and then arranged them in 120. A child
+    // that sizes itself relative to its box (one that reports a fraction
+    // of the width) then got two completely different answers, and the
+    // layout the grid produced was not the layout it had measured.
+    //
+    // The same applies to the track sizing below: the tracks are resolved
+    // against the same content box the children were measured against.
+    const double gridW = (fixedWidthDip()  > 0) ? fixedWidthDip()  : available.w;
+    const double gridH = (fixedHeightDip() > 0) ? fixedHeightDip() : available.h;
+    const double measureW = std::max(1.0, gridW - paddingLeft - paddingRight);
+    const double measureH = std::max(1.0, gridH - paddingTop - paddingBottom);
+    std::vector<Size> childSizes;
+    childSizes.reserve(children.size());
+    for (auto& c : children) {
+        if (!c || !c->visible) { childSizes.push_back(Size{ 0.0, 0.0 }); continue; }
+        childSizes.push_back(c->OnMeasure({ measureW, measureH }));
+    }
+    detail::CacheChildSizes(children, childSizes, childSizes_);
+
+    // The track minimums come from the sizes measured above. The arrange
+    // pass reads the SAME numbers (from the cache), so both passes size
+    // the tracks from one source.
     for (const auto& pl : placements) {
         Widget* child = pl.widget;
         const int col = pl.col, row = pl.row;
@@ -9331,16 +10643,29 @@ inline Size Grid::OnMeasure(Size available) {
         const int rowEnd = row + pl.rowSpan - 1;
         const int csp = pl.colSpan;
         const int rsp = pl.rowSpan;
-        Size cs = child->OnMeasure(available);
+        // The child's index in `children` — found by POINTER, not by
+        // counting: a child that was skipped (no cell hint, or out of
+        // range) is NOT in the placements list, so counting would pair a
+        // placement with the wrong child's size.
+        const Size* cs = nullptr;
+        for (size_t i = 0; i < children.size(); ++i) {
+            if (children[i].get() == child) { cs = &childSizes[i]; break; }
+        }
+        if (!cs) continue;
         for (int r = row; r <= rowEnd; ++r)
             for (int c = col; c <= colEnd; ++c) {
-                colMin[c][r] = std::max(colMin[c][r], cs.w / (double)csp);
-                rowMin[r][c] = std::max(rowMin[r][c], cs.h / (double)rsp);
+                colMin[c][r] = std::max(colMin[c][r], cs->w / (double)csp);
+                rowMin[r][c] = std::max(rowMin[r][c], cs->h / (double)rsp);
             }
     }
 
-    const double innerW = available.w - paddingLeft - paddingRight;
-    const double innerH = available.h - paddingTop - paddingBottom;
+    // The tracks are sized against the SAME content box the children were
+    // measured against — the grid's own (pinned, if any) box minus the
+    // padding. They used to be resolved against the OFFERED box, so a
+    // pinned grid sized its tracks for a box it was never going to be
+    // arranged into.
+    const double innerW = measureW;
+    const double innerH = measureH;
     detail::GridSizer sz = detail::GridSizer::Resolve(
         columns, rows, colMin, rowMin, innerW, innerH, spacingX, spacingY);
 
@@ -9352,8 +10677,8 @@ inline Size Grid::OnMeasure(Size available) {
     double contentH = paddingTop + paddingBottom;
     for (int c = 0; c < nc; ++c) contentW += sz.colW[c] + (c < nc - 1 ? spacingX : 0);
     for (int r = 0; r < nr; ++r) contentH += sz.rowH[r] + (r < nr - 1 ? spacingY : 0);
-    contentW = std::min(contentW, std::max(0.0, available.w));
-    contentH = std::min(contentH, std::max(0.0, available.h));
+    contentW = std::min(contentW, std::max(0.0, gridW));
+    contentH = std::min(contentH, std::max(0.0, gridH));
 
     prefW_ = contentW; prefH_ = contentH;
     minW_ = prefW_; minH_ = prefH_;
@@ -9361,7 +10686,7 @@ inline Size Grid::OnMeasure(Size available) {
     // relying on Fixed rows to pin it.
     if (fixedHeightDip() > 0) { prefH_ = fixedHeightDip(); minH_ = prefH_; }
     if (fixedWidthDip()  > 0) { prefW_ = fixedWidthDip();  minW_ = prefW_; }
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     return { prefW_, prefH_ };
 }
 
@@ -9371,31 +10696,64 @@ inline void Grid::OnArrange(Rect final) {
     if (rows.empty()) rows.push_back({});
     const int nc = (int)columns.size(), nr = (int)rows.size();
 
-    // Track sizing goes through the SAME GridSizer::Resolve that OnMeasure
-    // uses, so the two passes can never disagree about where a cell starts.
+    // The cells each child occupies — resolved with the SAME helper the
+    // measure pass used, so the two passes describe the same grid. See
+    // detail::ResolveGridCells for why that matters.
+    detail::ResolveGridCells(children, cellHints, nc, nr, placements);
+
+    // The child sizes come from the MEASURE pass's cache. The arrange
+    // pass does NOT measure the children again.
     //
-    // Arrange seeds the sizer with each child's declared minimum rather than
-    // re-measuring: OnMeasure already ran in this same pass (see below) and
-    // wrote minW_/minH_, so re-measuring would recurse for nested grids.
-    OnMeasure({ final.w, final.h });
+    // It used to: it called OnMeasure({ final.w, final.h }) and used what
+    // came back. But that re-measures the children against the box the
+    // grid was ACTUALLY given, while the measure pass measured them
+    // against the box the grid was OFFERED — different numbers whenever
+    // the grid is nested in a stack (the stack offers its children the
+    // height left after the children before them). So a child that sizes
+    // itself relative to its box got two different answers, and the two
+    // passes described two different grids.
+    //
+    // Worse, the two passes seeded the sizer from DIFFERENT numbers: the
+    // measure pass used the child's measured PREFERRED size, the arrange
+    // pass used the child's declared MINIMUM (`minW_` / `minH_`). For a
+    // stack child — whose `minH_` is deliberately 0 so it can be
+    // squeezed — that minimum is 0, so the arrange pass sized the track
+    // for ZERO content and the child came out 0 pixels tall.
+    //
+    // So both passes now read the SAME cached sizes.
+    //
+    // The fallback box (used only when the cache does not describe the
+    // current child list) is the CONTENT box — the same one the measure
+    // pass uses. It used to be the grid's FULL box, so a tree that
+    // changed between the two passes produced two different answers.
+    std::vector<Size> scratch;
+    const std::vector<Size>& childSizes =
+        detail::ArrangeChildSizes(children,
+                                  Size{ std::max(1.0, final.w - paddingLeft - paddingRight),
+                                        std::max(1.0, final.h - paddingTop - paddingBottom) },
+                                  scratch, childSizes_);
 
     std::vector<std::vector<double>> colMin(nc, std::vector<double>(nr, 0.0));
     std::vector<std::vector<double>> rowMin(nr, std::vector<double>(nc, 0.0));
-    // The same cell resolution the measure pass used — see
-    // detail::ResolveGridCells for why the two passes must agree.
-    //
-    // OnMeasure above already refreshed `placements`, and the track sizes
-    // below were computed from exactly these cells.
     for (const auto& pl : placements) {
         Widget* ch = pl.widget;
         const int col = pl.col, row = pl.row;
         const int colEnd = col + pl.colSpan - 1;
         const int rowEnd = row + pl.rowSpan - 1;
         const int csp = pl.colSpan, rsp = pl.rowSpan;
+        // The child's measured size. The index is found by POINTER, not
+        // by counting: a child that was skipped (no cell hint, or out of
+        // range) is NOT in the placements list, so counting would pair a
+        // placement with the wrong child's size.
+        const Size* cs = nullptr;
+        for (size_t i = 0; i < children.size(); ++i) {
+            if (children[i].get() == ch) { cs = &childSizes[i]; break; }
+        }
+        if (!cs) continue;
         for (int r = row; r <= rowEnd; ++r)
             for (int c = col; c <= colEnd; ++c) {
-                colMin[c][r] = std::max(colMin[c][r], ch->minW_ / (double)csp);
-                rowMin[r][c] = std::max(rowMin[r][c], ch->minH_ / (double)rsp);
+                colMin[c][r] = std::max(colMin[c][r], cs->w / (double)csp);
+                rowMin[r][c] = std::max(rowMin[r][c], cs->h / (double)rsp);
             }
     }
 
@@ -9448,30 +10806,84 @@ inline Size VStack::OnMeasure(Size available) {
     // Honour a caller-pinned height/width before anything else, so a
     // container can be given an exact size without having to wrap it in a
     // Grid.
+    //
+    // The pinned size is the container's TOTAL size — the box including its
+    // own padding. So the padding is NOT taken off here: the common code
+    // below takes it off exactly once, and taking it off twice made the
+    // children 2x the padding narrower than the box they were arranged
+    // into. (Measured: a VStack pinned to 200 wide with 10-DIP side padding
+    // offered its child 160 DIPs, while the arrange pass gave it 180.)
     double availH = available.h;
-    if (fixedHeightDip() > 0) availH = fixedHeightDip() - paddingTop - paddingBottom;
+    if (fixedHeightDip() > 0) availH = fixedHeightDip();
     double availW = available.w;
-    if (fixedWidthDip()  > 0) availW = fixedWidthDip()  - paddingLeft - paddingRight;
+    if (fixedWidthDip()  > 0) availW = fixedWidthDip();
+    // The children live in the CONTENT box — the box minus the padding.
+    //
+    // The arrange pass hands them `final.w - paddingLeft - paddingRight`,
+    // so the measure pass has to offer the SAME width. It used to offer
+    // the full `available.w` (padding included), so a child that sizes
+    // itself relative to the box it is offered (one that reports a
+    // fraction of its width, one that wraps) got two different answers
+    // from the two passes, and the two passes described two different
+    // layouts.
+    availW -= paddingLeft + paddingRight;
+    if (availW < 1) availW = 1;
 
     double totalFixedH = paddingTop + paddingBottom;
-    double maxW = paddingLeft + paddingRight;
-    double totalGrow = 0;
+    // The widest CHILD, without the padding.
+    //
+    // The padding is added back when the preferred width is computed below —
+    // the container's preferred width is its TOTAL width, padding included.
+    // Seeding `maxW` with the padding sum and then taking the max against
+    // the children's widths made the padding a FLOOR instead of an ADDEND:
+    // a VStack with a 50-DIP child and 10-DIP side padding reported 50 DIPs
+    // wide instead of 70, so a parent that sized it to its preferred width
+    // gave the content box only 30 DIPs and the child was squeezed into it.
+    double maxChildW = 0;
     int nVisible = 0;
+    // The children are measured ONE AT A TIME here, with the height that is
+    // left AFTER the children before them — so a child that sizes itself
+    // relative to the box it is offered gets a different answer than it
+    // would in the arrange pass.
+    //
+    // So the sizes are CACHED: the arrange pass reuses them instead of
+    // measuring the children a second time against a different height.
+    // See detail::ChildSizeCache for the measurement.
+    std::vector<Size> childSizes;
+    childSizes.reserve(children.size());
     for (auto& c : children) {
-        if (!c->visible) continue;
+        if (!c->visible) { childSizes.push_back(Size{ 0.0, 0.0 }); continue; }
         ++nVisible;
         Size childAvail{ availW, availH - totalFixedH };
         Size cs = c->OnMeasure(childAvail);
         if (cs.h <= 0) cs.h = 0;
         if (cs.w <= 0) cs.w = 0;
+        childSizes.push_back(cs);
         totalFixedH += cs.h;
-        if (cs.w > maxW) maxW = cs.w;
-        totalGrow += c->growY_;
+        if (cs.w > maxChildW) maxChildW = cs.w;
     }
+    // Remember what was measured, so the arrange pass can reuse it
+    // instead of measuring the children a second time against a
+    // different available size. See detail::ChildSizeCache.
+    detail::CacheChildSizes(children, childSizes, childSizes_);
     // Gap budget must be derived from the VISIBLE child count:
     // n visible children get n-1 gaps, not n.
     totalFixedH += detail::GapBudget::Make(nVisible, spacing).total;
-    prefW_ = (maxW > 0 ? maxW : 0);
+    // The preferred width is the CONTENT width plus the padding — the
+    // container's TOTAL width.
+    //
+    // The padding used to be a FLOOR (the widest child could never be
+    // narrower than the padding sum) instead of an ADDEND, so the reported
+    // width was `max(childWidth, paddingSum)` — the padding was only
+    // included when the content was narrower than the padding itself.
+    // A VStack with a 50-DIP child and 10-DIP side padding therefore
+    // reported 50 DIPs instead of 70, and a parent that sized the stack to
+    // its preferred width handed the content box 30 DIPs — the child was
+    // squeezed into a third of its natural width.
+    //
+    // The HStack and the Grid both add the padding back explicitly; this
+    // brings the VStack in line with them.
+    prefW_ = maxChildW + paddingLeft + paddingRight;
     prefH_ = totalFixedH;
     minW_  = prefW_;
     minH_  = 0;
@@ -9481,11 +10893,10 @@ inline Size VStack::OnMeasure(Size available) {
     // instead of having to fake it with a Grid.
     if (fixedHeightDip() > 0) prefH_ = fixedHeightDip();
     if (fixedWidthDip()  > 0) prefW_ = fixedWidthDip();
-    growX_ = 1;     // a stack typically wants all available width
-    // Preserve a caller-set growY_; only default to 0 when the caller said
-    // nothing. Without this guard, VStack silently discarded
-    // setFlexGrowY() on every measure pass.
-    if (totalGrow == 0 && growY_ == 0) growY_ = 0;
+    // A stack typically wants all available width. The caller's own hint
+    // (setFlexGrow) is preserved — it is the LARGER of the two that wins,
+    // and a caller who asked for a specific ratio gets it.
+    applyDefaultGrow(1, 0);
     return { minW_, prefH_ };
 }
 
@@ -9506,16 +10917,20 @@ inline void VStack::OnArrange(Rect final) {
     double y = final.y + paddingTop;
     double innerW = final.w - paddingLeft - paddingRight;
     double remaining = final.h - paddingTop - paddingBottom;
-    // Give each child the FULL remaining height when measuring
-    // so it can declare its preferred (or min) height, instead of
-    // shrinking `available` greedily and giving later children 0.
-    std::vector<Size> childSizes;
-    childSizes.reserve(children.size());
-    for (auto& c : children) {
-        if (!c->visible) { childSizes.push_back(Size{0,0}); continue; }
-        Size cs = c->OnMeasure({ innerW, remaining });
-        childSizes.push_back(cs);
-    }
+    // The child sizes come from the MEASURE pass, which measured them
+    // against the height that was left AFTER the children before them.
+    //
+    // Measuring them AGAIN here would offer them the FULL remaining height
+    // instead — a different constraint — so a child that sizes itself
+    // relative to its box would get two different answers, and the two
+    // passes would describe different layouts.
+    //
+    // The cached sizes are reused only when they were measured for the
+    // CURRENT child list; otherwise the children are measured again (the
+    // layout changed under us). See detail::ChildSizeCache.
+    std::vector<Size> scratch;
+    const std::vector<Size>& childSizes =
+        detail::ArrangeChildSizes(children, Size{ innerW, remaining }, scratch, childSizes_);
     // Count the visible children once — the gap budget below and the shrink
     // passes both key off it.
     int nVisibleV = 0;
@@ -9605,7 +11020,7 @@ inline void VStack::OnArrange(Rect final) {
 
     for (auto& c : children) {
         if (!c->visible) { ++idx; continue; }
-        Size& cs = childSizes[idx];
+        const Size& cs = childSizes[idx];
         double extra = (totalGrow > 0 && c->growY_ > 0) ? freeSpace * (c->growY_ / totalGrow) : 0;
         double h = heights[idx] + extra;
         double x = final.x + paddingLeft;
@@ -9667,6 +11082,46 @@ inline void VStack::OnSync() {}
 //   3. Each row's height is the max child height in that row.
 //   4. Total height = sum of row heights + wrapSpacing between rows.
 
+// The ONE greedy line-breaking algorithm.
+//
+// Both the measure and the arrange pass have to break the wrap rows the
+// same way. Two copies of this loop are two chances to drift apart, and
+// they DID: the measure pass broke rows against the width the stack was
+// OFFERED, the arrange pass against the width it was GIVEN.
+//
+// The inputs are the width of the CONTENT box and the children's measured
+// sizes. The arrange pass passes the CACHED sizes, so a child is still
+// measured exactly once per layout pass.
+//
+// A hidden child is skipped entirely — it takes no space and is not in
+// any row.
+inline std::vector<HStack::WrapRow> HStack::BreakRows(
+    const std::vector<std::unique_ptr<Widget>>& children,
+    const std::vector<Size>& sizes,
+    double availW, double spacing) {
+    std::vector<WrapRow> rows;
+    WrapRow curRow;
+    for (size_t i = 0; i < children.size(); ++i) {
+        if (!children[i] || !children[i]->visible) continue;
+        if (i >= sizes.size()) break;
+        const double cw = sizes[i].w;
+        const double ch = sizes[i].h;
+        // The gap is added only BETWEEN two children of the same row, so
+        // the first child of a row costs nothing extra.
+        const double gap = curRow.indices.empty() ? 0.0 : spacing;
+        if (!curRow.indices.empty() && availW > 0 &&
+            curRow.width + gap + cw > availW) {
+            rows.push_back(curRow);
+            curRow = WrapRow{};
+        }
+        curRow.indices.push_back(i);
+        curRow.width += (curRow.indices.size() > 1 ? spacing : 0) + cw;
+        if (ch > curRow.height) curRow.height = ch;
+    }
+    if (!curRow.indices.empty()) rows.push_back(curRow);
+    return rows;
+}
+
 inline Size HStack::OnMeasure(Size available) {
     // Resolve the `kInherit` sentinels of the spacing / padding against
     // the application's density (see VStack::OnMeasure).
@@ -9677,43 +11132,76 @@ inline Size HStack::OnMeasure(Size available) {
     // a caller could not reserve space for an HStack without wrapping it in
     // a Grid hack, which produced the same "empty band / hidden label"
     // artifact.
+    //
+    // The pinned size is the container's TOTAL size, so the padding is NOT
+    // taken off here — the common code below takes it off exactly once.
+    // Taking it off in both places made the children 2x the padding
+    // narrower than the box they were arranged into.
     double availW = available.w;
     double availH = available.h;
-    if (fixedWidthDip() > 0) availW = fixedWidthDip() - paddingLeft - paddingRight;
-    if (fixedHeightDip() > 0) availH = fixedHeightDip() - paddingTop - paddingBottom;
+    if (fixedWidthDip() > 0) availW = fixedWidthDip();
+    if (fixedHeightDip() > 0) availH = fixedHeightDip();
+    // The children live in the CONTENT box — the box minus the padding.
+    //
+    // The arrange pass hands them `final.w - paddingLeft - paddingRight`,
+    // so the measure pass has to offer the SAME width. It used to offer
+    // the full `available.w` (padding included), so a child that sizes
+    // itself relative to the box it is offered got two different answers
+    // from the two passes.
+    availW -= paddingLeft + paddingRight;
     if (availW < 1) availW = 1;
     if (availH < 1) availH = 1;
 
-    double totalFixedW = paddingLeft + paddingRight;
+    // The budget of the content box, in pixels of width. The children are
+    // measured one at a time against what is LEFT of it.
+    double totalFixedW = 0;
     double maxH = paddingTop + paddingBottom;
     if (!wrap) {
-        double totalGrow = 0;
         int nVisible = 0;
+        // The children are measured ONE AT A TIME here, with the width that
+        // is left AFTER the children before them — so a child that sizes
+        // itself relative to the box it is offered gets a different answer
+        // than it would in the arrange pass.
+        //
+        // So the sizes are CACHED: the arrange pass reuses them instead of
+        // measuring the children a second time against a different width.
+        // See detail::ChildSizeCache for the measurement.
+        std::vector<Size> childSizes;
+        childSizes.reserve(children.size());
         for (auto& c : children) {
-            if (!c->visible) continue;
+            if (!c->visible) { childSizes.push_back(Size{ 0.0, 0.0 }); continue; }
             ++nVisible;
             Size childAvail{ availW - totalFixedW, availH - paddingTop - paddingBottom };
             Size cs = c->OnMeasure(childAvail);
             if (cs.w <= 0) cs.w = 0;
             if (cs.h <= 0) cs.h = 0;
+            childSizes.push_back(cs);
             totalFixedW += cs.w;
             if (cs.h > maxH) maxH = cs.h;
-            totalGrow += c->growX_;
         }
+        // Remember what was measured, so the arrange pass can reuse it
+        // instead of measuring the children a second time against a
+        // different available width. See detail::ChildSizeCache.
+        detail::CacheChildSizes(children, childSizes, childSizes_);
         // Derive the gap budget from the VISIBLE child count — n visible
         // children produce n-1 gaps. Counting hidden children here reserved
         // extra gaps that the arrange pass (which skips them) never spends.
         totalFixedW += detail::GapBudget::Make(nVisible, spacing).total;
-        prefW_ = totalFixedW; prefH_ = maxH; minW_ = 0; minH_ = maxH;
+        // The preferred width is the CONTENT width plus the padding — the
+        // container's total width. `totalFixedW` is the content budget (the
+        // padding was already taken off above), so it has to be put back
+        // here; otherwise the stack reported a width that was 20 DIPs
+        // narrower than the box it lays its children out in.
+        prefW_ = totalFixedW + paddingLeft + paddingRight;
+        prefH_ = maxH; minW_ = 0; minH_ = maxH;
         // A caller-pinned size wins over the measured content size.
         if (fixedHeightDip() > 0) { prefH_ = fixedHeightDip(); minH_ = prefH_; }
         if (fixedWidthDip() > 0) { prefW_ = fixedWidthDip(); minW_ = prefW_; }
-        // Preserve a caller-set growX_; only default to 0 when the caller
-        // did not ask for it. (`growX_ = totalGrow > 0 ? 1 : 0` discarded
-        // setFlexGrow() on every measure pass before that, so an HStack
-        // could never actually be told to absorb leftover width.)
-        if (totalGrow == 0) growX_ = 0;
-        growY_ = 0;
+        // Preserve a caller-set growX_; the widget's own default is 0 (a
+        // row does not stretch by itself). (`growX_ = totalGrow > 0 ? 1 : 0`
+        // discarded setFlexGrow() on every measure pass before that, so an
+        // HStack could never actually be told to absorb leftover width.)
+        applyDefaultGrow(0, 0);
         // Report the PREFERRED width, not `minW_`.
         //
         // `minW_` is 0 on purpose: a row that overflows its box is allowed
@@ -9736,54 +11224,66 @@ inline Size HStack::OnMeasure(Size available) {
     childSizes.reserve(children.size());
     for (auto& c : children) {
         if (!c->visible) { childSizes.push_back({0, 0}); continue; }
-        // Measure with full available width so child can use it
-        Size cs = c->OnMeasure({availW, availH});
+        // Measure with the CONTENT width so the child sees the box it will
+        // actually be placed in.
+        //
+        // The height is the CONTENT height too — the stack's own box minus
+        // its vertical padding. It used to be the FULL height (padding
+        // included), so a child that sizes itself relative to the height it
+        // is offered got a different answer in wrap mode than it did in the
+        // no-wrap branch of this very function, and a different answer than
+        // it got from the arrange pass (which places the rows in the
+        // content box). Measured: a wrap-mode HStack with 10-DIP top and
+        // bottom padding offered its child 100 DIPs of height in a 100-DIP
+        // box, while the no-wrap branch and the VStack offered 80.
+        Size cs = c->OnMeasure({availW, availH - paddingTop - paddingBottom});
         childSizes.push_back(cs);
     }
+    // Remember what was measured, so the wrap arrange pass can reuse it
+    // instead of measuring the children a second time against a different
+    // available height. See detail::ChildSizeCache.
+    detail::CacheChildSizes(children, childSizes, childSizes_);
 
-    struct Row { double width = 0, height = 0; std::vector<size_t> indices; };
-    std::vector<Row> rows;
-    Row currentRow;
-    for (size_t i = 0; i < children.size(); ++i) {
-        if (!children[i]->visible) continue;
-        double cw = childSizes[i].w;
-        double ch = childSizes[i].h;
-        double rowW = currentRow.width;
-        double gap = (currentRow.indices.empty() ? 0 : spacing);
-        if (!currentRow.indices.empty() && rowW + gap + cw > availW && availW > 0) {
-            rows.push_back(currentRow);
-            currentRow = Row{};
-        }
-        currentRow.indices.push_back(i);
-        currentRow.width += (currentRow.indices.size() > 1 ? spacing : 0) + cw;
-        if (ch > currentRow.height) currentRow.height = ch;
-    }
-    if (!currentRow.indices.empty()) rows.push_back(currentRow);
+    // The rows are broken against the CONTENT width — the width the stack's
+    // children actually live in once the padding is taken off. The arrange
+    // pass places the rows in that same content box, so the two passes
+    // agree on where the rows break.
+    //
+    // It used to break them against `available.w` — the width the stack was
+    // OFFERED, padding included. With any horizontal padding that is a
+    // WIDER box than the one the children are placed in, so a row could
+    // hold one more child than the content box has room for: the last
+    // child was laid out past the padding, and the container's own
+    // preferred height (the sum of the row heights) described ONE row
+    // where the arrange pass needed TWO.
+    const double contentW = availW;
+    wrapRows_ = BreakRows(children, childSizes, contentW, spacing);
+    wrapBreakWidth_ = contentW;
 
     double totalW = paddingLeft + paddingRight;
     double totalH = paddingTop + paddingBottom;
     double maxRowW = 0;
-    for (auto& row : rows) {
+    for (auto& row : wrapRows_) {
         maxRowW = std::max(maxRowW, row.width);
         totalH += row.height;
-        if (&row != &rows.back()) totalH += wrapSpacing;
+        if (&row != &wrapRows_.back()) totalH += wrapSpacing;
     }
     // Stretch reports the full available width (each row stretches to fill
     // it during arrange), so parent containers give us enough room not to
     // wrap again on the next measure pass.
+    double defaultGrowX = 0;
     if (align == Align::Stretch) {
         totalW = available.w;
-        growX_ = 1;
+        defaultGrowX = 1;
     } else {
         totalW += maxRowW;
-        growX_ = 0;
     }
     prefW_ = totalW; prefH_ = totalH; minW_ = 0; minH_ = 0;
     // Honour a caller-pinned size in wrap mode as well, and stop clobbering
     // a caller-set growX_ (see the no-wrap branch above).
     if (fixedHeightDip() > 0) prefH_ = fixedHeightDip();
-    if (fixedWidthDip() > 0) { prefW_ = fixedWidthDip(); growX_ = 0; }
-    growY_ = 0;
+    if (fixedWidthDip() > 0) { prefW_ = fixedWidthDip(); defaultGrowX = 0; }
+    applyDefaultGrow(defaultGrowX, 0);
     return { prefW_, prefH_ };
 }
 
@@ -9793,13 +11293,20 @@ inline void HStack::OnArrange(Rect final) {
     if (!wrap) {
         double x = final.x + paddingLeft;
         double innerH = final.h - paddingTop - paddingBottom;
-        std::vector<Size> childSizes;
-        childSizes.reserve(children.size());
-        for (auto& c : children) {
-            if (!c->visible) { childSizes.push_back({0,0}); continue; }
-            Size cs = c->OnMeasure({availW, innerH});
-            childSizes.push_back(cs);
-        }
+        // The child sizes come from the MEASURE pass, which measured them
+        // against the width that was left AFTER the children before them.
+        //
+        // Measuring them AGAIN here would offer them the FULL width
+        // instead — a different constraint — so a child that sizes itself
+        // relative to its box would get two different answers, and the two
+        // passes would describe different layouts.
+        //
+        // The cached sizes are reused only when they were measured for the
+        // CURRENT child list; otherwise the children are measured again
+        // (the layout changed under us). See detail::ChildSizeCache.
+        std::vector<Size> scratch;
+        const std::vector<Size>& childSizes =
+            detail::ArrangeChildSizes(children, Size{ availW, innerH }, scratch, childSizes_);
         int nVisible = 0;
         for (auto& c : children) if (c->visible) ++nVisible;
         double gaps = detail::GapBudget::Make(nVisible, spacing).total;
@@ -9881,7 +11388,7 @@ inline void HStack::OnArrange(Rect final) {
         size_t idx = 0;
         for (auto& c : children) {
             if (!c->visible) { ++idx; continue; }
-            Size& cs = childSizes[idx];
+            const Size& cs = childSizes[idx];
             double extra = (totalGrow > 0 && c->growX_ > 0) ? freeSpace * (c->growX_ / totalGrow) : 0;
             double w = widths[idx] + extra;
             double y = final.y + paddingTop;
@@ -9916,30 +11423,58 @@ inline void HStack::OnArrange(Rect final) {
     }
 
     // Wrap arrange — greedy line-breaking
-    std::vector<Size> childSizes;
-    childSizes.reserve(children.size());
-    for (auto& c : children) {
-        if (!c->visible) { childSizes.push_back({0,0}); continue; }
-        Size cs = c->OnMeasure({availW, final.h - paddingTop - paddingBottom});
-        childSizes.push_back(cs);
-    }
+    //
+    // The child sizes come from the MEASURE pass, which measured them
+    // against the full available width. Measuring them AGAIN here would
+    // offer them the arranged height instead — a different constraint — so
+    // a child that sizes itself relative to its box would get two
+    // different answers, and the two passes would describe different
+    // layouts. See detail::ChildSizeCache.
+    // The row break points come from the MEASURE pass. Recomputing them
+    // here would use the ARRANGED width — a different number — and could
+    // break the rows at different places, so the container's preferred
+    // height (the sum of the row heights) would describe a layout it is
+    // not showing. See wrapRows_.
+    //
+    // The rows are only reused when they still describe the current child
+    // list; otherwise they are recomputed from the measured sizes.
+    //
+    // The row break points come from the MEASURE pass, reused only when
+    // they were broken at the SAME width the stack is being arranged into.
+    //
+    // The rows are a function of the content width. If the arrange pass
+    // is given a different width than the measure pass was offered — the
+    // usual case, because a parent stack offers its children "what is
+    // left after the children before them" while the arrange pass gives
+    // the child the box it actually got — the rows have to be re-broken.
+    //
+    // It used to reuse them unconditionally, so a row built for a 200-DIP
+    // box was placed in a 180-DIP box and its last child landed 20 DIPs
+    // outside the content area. And it used to re-break them with a
+    // SEPARATE copy of the algorithm, so the two copies could drift.
+    //
+    // Now there is ONE algorithm (HStack::BreakRows), called with the
+    // CACHED child sizes, so the children are still measured exactly once.
+    std::vector<Size> scratch;
+    const std::vector<Size>& childSizes =
+        detail::ArrangeChildSizes(children,
+                                  Size{ availW, final.h - paddingTop - paddingBottom },
+                                  scratch, childSizes_);
 
-    struct Row { double width = 0, height = 0; std::vector<size_t> indices; };
-    std::vector<Row> rows;
-    Row curRow;
-    for (size_t i = 0; i < children.size(); ++i) {
-        if (!children[i]->visible) continue;
-        double cw = childSizes[i].w;
-        double ch = childSizes[i].h;
-        if (!curRow.indices.empty() && curRow.width + spacing + cw > availW && availW > 0) {
-            rows.push_back(curRow);
-            curRow = Row{};
-        }
-        curRow.indices.push_back(i);
-        curRow.width += (curRow.indices.size() > 1 ? spacing : 0) + cw;
-        if (ch > curRow.height) curRow.height = ch;
+    const bool rowsUsable = childSizes_.Matches(children) &&
+                            !wrapRows_.empty() &&
+                            std::abs(wrapBreakWidth_ - availW) < 0.001;
+    std::vector<WrapRow> recomputed;
+    const std::vector<WrapRow>* rowPtr = &wrapRows_;
+    if (!rowsUsable) {
+        // The rows do not describe this child list at this width — either
+        // the tree changed under us, or the stack was arranged into a
+        // different box than the one it was measured for. Either way they
+        // have to be built again, from the CACHED sizes.
+        recomputed = BreakRows(children, childSizes, availW, spacing);
+        rowPtr = &recomputed;
     }
-    if (!curRow.indices.empty()) rows.push_back(curRow);
+    const std::vector<WrapRow>& rows = *rowPtr;
 
     double y = final.y + paddingTop;
     for (auto& row : rows) {
@@ -9984,15 +11519,41 @@ inline Size GroupBox_::OnMeasure(Size available) {
     // (32 DIPs — 24 for the caption strip + 8 of bottom padding) so that
     // Measure, Arrange, and Application::layoutRoot's body-task pass all
     // read the same value instead of three independent literals.
-    Size inner{ available.w, std::max(0.0, available.h - detail::kGroupBoxChrome) };
+    //
+    // The body is measured against the BODY box — the GroupBox's own box
+    // minus the side insets and the vertical chrome. That is the box the
+    // body is arranged into (see GroupBox_::OnArrange and the body-task
+    // pass in layoutRoot), so the two passes have to agree on it.
+    //
+    // It used to be measured against the FULL width, padding included,
+    // while the arrange pass placed it in the inset box — two different
+    // constraints, so a body that sizes itself relative to the box it is
+    // offered got two different answers.
+    //
+    // A PINNED size wins over the offered one. The GroupBox is arranged
+    // into its pinned box, so the body has to be measured against the
+    // pinned BODY box. It used to measure against the OFFERED box, so a
+    // GroupBox pinned to 300 wide inside a 500-wide parent measured its
+    // body against 484 DIPs and then arranged it in 284 — two entirely
+    // different layouts.
+    const double gbW = (fixedWidthDip()  > 0) ? fixedWidthDip()  : available.w;
+    const double gbH = (fixedHeightDip() > 0) ? fixedHeightDip() : available.h;
+    // The BODY box, from the shared helper — the same formula the arrange
+    // path uses, so the two cannot drift apart.
+    const Size inner = detail::GroupBoxBodyBox(gbW, gbH);
     if (body) {
-        body->OnMeasure(inner);
-        prefW_ = body->prefW_;
+        detail::MeasureBodyInBox(body.get(), inner);
+        // The GroupBox's preferred size is the BODY's size plus the
+        // chrome the GroupBox adds around it. Leaving the chrome out made
+        // the GroupBox claim to be narrower than the space its body
+        // actually occupies, so a parent sized the GroupBox too small and
+        // the body was squeezed.
+        prefW_ = body->prefW_ + 2 * detail::kGroupBoxSideInset;
         prefH_ = body->prefH_ + detail::kGroupBoxChrome;
-        minW_ = body->prefW_;
+        minW_ = prefW_;
         minH_ = 0;
     } else { prefW_ = prefH_ = 0; }
-    growX_ = 1; growY_ = 0;
+    applyDefaultGrow(1, 0);
 
     // Honour a caller-pinned size.
     //
@@ -10038,9 +11599,31 @@ inline void GroupBox_::OnArrange(Rect final) {
             std::max(0.0, final.w - 2 * detail::kGroupBoxSideInset),
             std::max(0.0, final.h - detail::kGroupBoxChrome)
         };
-        body->OnMeasure({ bodyRect.w, bodyRect.h });
-        body->OnArrange(bodyRect);
-    }
+        // The body is MEASURED against the box it is about to be arranged
+        // into, and then arranged into it.
+        //
+        // The measure has to happen HERE, at the FINAL box. The
+        // GroupBox's own OnMeasure ran BEFORE the GroupBox was arranged,
+        // so the box it knew about was the box the parent OFFERED — and
+        // on the cross axis that is not the box the GroupBox ends up
+        // with: a VStack stretches its children to the stack's full
+        // content width, but measures them against the offered width.
+        //
+        // So a GroupBox inside a VStack was measured against a 484-DIP
+        // body box and then arranged into a 284-DIP one — two different
+        // layouts, and a body that sizes itself relative to its box (one
+        // that reports a fraction of the height, one that wraps) got two
+        // different answers.
+        //
+        // Measuring here fixes that: the body is measured against the box
+        // it is actually placed in, so the measure and the arrange agree
+        // by construction.
+        //
+        // `MeasureBodyInBox` skips the measurement when the box is the
+        // SAME one the body was already measured against, so a body is
+        // still measured only once per box (§4.8.1).
+        detail::MeasureBodyInBox(body.get(), { bodyRect.w, bodyRect.h });
+        body->OnArrange(bodyRect);    }
 }
 inline void GroupBox_::OnCreate(HWND parent, HINSTANCE hi) {
     hwnd = CreateWindowDip(0, L"BUTTON", title.c_str(),
@@ -10069,12 +11652,43 @@ inline void GroupBox_::OnCreate(HWND parent, HINSTANCE hi) {
         // body widgets in completely wrong positions whenever the
         // GroupBox is nested inside a non-top-level container.
         detail::CreateSubtree(body.get(), hwnd, hi);
+        // Record the windows the body owns, so a body REPLACED at runtime
+        // can have its old windows destroyed. See detail::RefreshBodyWindows.
+        //
+        // Without this the record stayed empty, and the first OnSync read
+        // the body as "replaced" — reporting a replacement that never
+        // happened, and asking for a layout pass that was not needed.
+        bodyWindows_.body  = body.get();
+        bodyWindows_.host  = hwnd;
+        bodyWindows_.wins.clear();
+        detail::CollectSubtreeWindows(body.get(), bodyWindows_.wins);
     }
 }
 inline void GroupBox_::OnSync() {
     if (hwnd) {
         SetWindowTextW(hwnd, title.c_str());
         SyncPosAndEnable();
+    }
+    // Bring the body's windows in line with the body.
+    //
+    // `body` is a PUBLIC field, so it can be replaced at runtime. The
+    // creation pass only runs once (at WM_CREATE time), so a body
+    // assigned later has no native window at all and never appears — and
+    // the OLD body's windows survive the replacement as orphans, still on
+    // screen, showing the old content.
+    //
+    // Measured before the fix (a GroupBox whose body was replaced after
+    // the window was up):
+    //
+    //     children of the group box: 1 -> 1
+    //     the surviving window still said "FIRST"
+    //     the model label's hwnd was null
+    //
+    // — the old page was still on screen and the new one was never shown.
+    if (hwnd) {
+        detail::RefreshBodyWindows(bodyWindows_, body.get(), hwnd,
+                                    detail::g_currentApp ? detail::g_currentApp->hInst : nullptr,
+                                    this);
     }
     // The body is NOT synced from here.
     //
@@ -10195,7 +11809,7 @@ inline Size ScrollView_::OnMeasure(Size available) {
         // Returning (0,0) breaks parent containers that try to measure us.
         prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : available.w;
         prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : available.h;
-        minW_ = 0; minH_ = 0; growX_ = 1;
+        minW_ = 0; minH_ = 0; applyDefaultGrow(1, 0);
         return { minW_, prefH_ };
     }
 
@@ -10213,6 +11827,18 @@ inline Size ScrollView_::OnMeasure(Size available) {
     // bottom); the bar always sits at the end of that axis.
     const double gutW = gutterW();
     const double gutH = gutterH();
+
+    // The ScrollView's OWN box — the pinned size when there is one, the
+    // offered size otherwise.
+    //
+    // Everything below (the viewport, the measurement budget, the reported
+    // size) has to be derived from THIS box, because this is the box the
+    // arrange pass will give the ScrollView. It used to be derived from
+    // the OFFERED box, so a ScrollView pinned to 300 wide inside a
+    // 500-wide parent measured its body against 484 DIPs and then arranged
+    // it in the 284-DIP viewport — two entirely different layouts.
+    const double selfW = (fixedWidthDip()  > 0) ? fixedWidthDip()  : available.w;
+    const double selfH = (fixedHeightDip() > 0) ? fixedHeightDip() : available.h;
 
     // Measure content unconstrained on the scrolling axis so we learn its
     // true size instead of a value clamped by the viewport we are about to
@@ -10238,18 +11864,18 @@ inline Size ScrollView_::OnMeasure(Size available) {
     //
     // The free budget is the viewport size times a large factor, so the
     // body can be as wide (or tall) as it likes and still report it.
-    const double parentBudget = std::isfinite(available.h) ? available.h : 8000.0;
-    const double parentWidth  = std::isfinite(available.w) ? available.w : 8000.0;
+    const double parentBudget = std::isfinite(selfH) ? selfH : 8000.0;
+    const double parentWidth  = std::isfinite(selfW) ? selfW : 8000.0;
     const double measureW = horizontal ? parentWidth * 8.0
-                                      : std::max(1.0, available.w - gutW);
+                                      : std::max(1.0, selfW - gutW);
     const double measureH = parentBudget * 8.0;
     Size bs = body->OnMeasure({ measureW, measureH });
     contentW_ = std::min(bs.w, 65535.0);
     contentH_ = std::min(bs.h, 65535.0);
 
-    double viewW = std::max(1.0, available.w - gutW);
-    double viewH = std::max(1.0, available.h - gutH);
-    minW_ = 0; minH_ = 0; growX_ = 1;
+    double viewW = std::max(1.0, selfW - gutW);
+    double viewH = std::max(1.0, selfH - gutH);
+    minW_ = 0; minH_ = 0; applyDefaultGrow(1, 0);
 
     if (fixedWidthDip() > 0 || fixedHeightDip() > 0) {
         // Pinned: report exactly what the caller asked for. The remaining
@@ -10261,7 +11887,7 @@ inline Size ScrollView_::OnMeasure(Size available) {
     }
 
     prefW_ = viewW + gutW;
-    prefH_ = (contentH_ + gutH <= available.h) ? contentH_ + gutH : viewH;
+    prefH_ = (contentH_ + gutH <= selfH) ? contentH_ + gutH : viewH;
     return { minW_, prefH_ };
 }
 
@@ -10307,12 +11933,24 @@ inline void ScrollView_::OnArrange(Rect final) {
 
     Rect contentRect{ -(double)scrollX_, -(double)scrollY_,
         std::max(contentW_, viewW), std::max(contentH_, viewH) };
-    // The body is re-measured at the CONTENT size, not at the viewport
-    // size. Measuring it at the viewport width made the body's HStack
-    // squeeze its children to fit the viewport (see the note in
-    // OnMeasure) — the row stopped overflowing, so there was nothing to
-    // scroll, and the buttons were drawn as narrow stubs.
-    body->OnMeasure({ contentRect.w, contentRect.h });
+    // The body is laid out at the CONTENT size, not at the viewport size.
+    // Measuring it at the viewport width made the body's HStack squeeze its
+    // children to fit the viewport (see the note in OnMeasure) — the row
+    // stopped overflowing, so there was nothing to scroll, and the buttons
+    // were drawn as narrow stubs.
+    //
+    // The body is NOT measured again here. The measure pass above already
+    // measured it — unconstrained, so its true content size is known — and
+    // re-measuring it at the CONTENT size would hand it a THIRD constraint
+    // (the generous budget, the viewport, and now the content size).
+    //
+    // A body that sizes itself relative to the box it is offered would get
+    // a different answer from each of those, so the size the content size
+    // was computed FROM would not be the size the body is laid out at —
+    // the same class of disagreement the stacks and the Grid had.
+    //
+    // The body keeps the sizes from the measure pass, and is arranged at
+    // the content rect.
     body->OnArrange(contentRect);
 }
 
@@ -10419,6 +12057,12 @@ inline void ScrollView_::OnCreate(HWND parent, HINSTANCE hi) {
         // the viewport's client space for those coordinates to mean
         // anything.
         detail::CreateSubtree(body.get(), viewport, hi);
+        // Record the windows the body owns, so a body REPLACED at runtime
+        // can have its old windows destroyed. See detail::RefreshBodyWindows.
+        bodyWindows_.body  = body.get();
+        bodyWindows_.host  = viewport;
+        bodyWindows_.wins.clear();
+        detail::CollectSubtreeWindows(body.get(), bodyWindows_.wins);
     }
 
     // Register `bar` against this ScrollView so WM_VSCROLL /
@@ -10450,6 +12094,23 @@ inline void ScrollView_::OnCreate(HWND parent, HINSTANCE hi) {
 inline void ScrollView_::OnSync() {
     if (syncing_) return;      // re-entrancy guard, see field comment
     syncing_ = true;
+
+    // Bring the body's windows in line with the body.
+    //
+    // `body` is a PUBLIC field, so it can be replaced at runtime. The
+    // creation pass only runs once, so a body assigned later has no native
+    // window at all and never appears; and the OLD body's windows survive
+    // the replacement as orphans, still on screen.
+    //
+    // The body's host is the VIEWPORT (not the ScrollView's parent): the
+    // body widgets are parented to the viewport, so that is where their
+    // windows have to be created and where the old ones have to be
+    // destroyed.
+    if (viewport) {
+        detail::RefreshBodyWindows(bodyWindows_, body.get(), viewport,
+                                    detail::g_currentApp ? detail::g_currentApp->hInst : nullptr,
+                                    this);
+    }
 
     // Same gutter rule as OnCreate — the viewport occupies the widget
     // minus the bar's strip, the bar occupies exactly that strip. Using the
@@ -10743,8 +12404,7 @@ inline LRESULT ScrollView_::OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) {
 // ───────────────────── Button ─────────────────────
 
   inline Size Button::OnMeasure([[maybe_unused]] Size available) {
-      growX_ = expandWidth ? 1 : 0;
-      growY_ = expandHeight ? 1 : 0;
+      applyDefaultGrow(expandWidth ? 1 : 0, expandHeight ? 1 : 0);
       // Approx text size — measured with the application's own (DPI-aware)
       // font, the same one the button will be rendered with.
       //
@@ -10788,6 +12448,22 @@ inline void Button::OnSync() {
         if (detail::CaptionNeedsUpdate(hwnd, want)) SetWindowTextW(hwnd, want.c_str());
     }
     SyncPosAndEnable();
+    // The button TYPE is a creation-time style bit: BS_DEFPUSHBUTTON
+    // (0x01) vs BS_PUSHBUTTON (0x00). `primary` used to be write-only —
+    // the button kept the type it was created with.
+    //
+    // BS_DEFPUSHBUTTON also makes the button the DEFAULT one (Enter
+    // triggers it), so the type field is replaced as a whole. The mask
+    // is the full type field (0x0F), which covers BS_PUSHBUTTON,
+    // BS_DEFPUSHBUTTON, BS_CHECKBOX, ... — this widget only ever uses
+    // the two push-button types.
+    {
+        const DWORD wantType = primary ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON;
+        const DWORD curStyle = detail::WindowStyle(hwnd);
+        if ((curStyle & BS_TYPEMASK) != wantType) {
+            detail::ApplyStyleBits(hwnd, BS_TYPEMASK, wantType);
+        }
+    }
     // One continuous repaint, so the caption is always drawn end to end.
     ::InvalidateRect(hwnd, nullptr, TRUE);
     ::UpdateWindow(hwnd);
@@ -10812,7 +12488,7 @@ inline LRESULT Button::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w,
 // ───────────────────── Edit ─────────────────────
 
   inline Size Edit::OnMeasure([[maybe_unused]] Size available) {
-      growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
       const DensityMetrics& m = ActiveMetrics();
       // `fixedHeight` / `fixedWidth` are the base-class fields (user-DIPs).
       // Edit deliberately does NOT shadow them: a shadowing copy would be
@@ -10820,8 +12496,8 @@ inline LRESULT Button::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w,
       // the requested size.
       if (fixedHeightDip() > 0) { prefH_ = fixedHeightDip(); }
       else { prefH_ = multiline ? m.rowHeight * 2.0 : m.rowHeight - 2.0; }
-      prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : m.fieldWidth;
-      if (expandWidth) growX_ = 1;
+    prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : m.fieldWidth;
+    if (expandWidth) applyDefaultGrow(1, 0);
       minW_ = prefW_; minH_ = prefH_;
       return { prefW_, prefH_ };
   }
@@ -10894,8 +12570,107 @@ inline void Edit::OnSync() {
     // leaving the user staring at a blank box. Re-issuing
     // EM_SETCUEBANNER on each sync while `text` is empty restores the
     // hint; it's a cheap no-op when the banner is already shown.
-    if (!placeholder.empty() && text.empty()) {
+    //
+    // `placeholder` is part of the model (DESIGN.md §3.6), so assigning
+    // it AFTER creation has to reach the control too — it used to be a
+    // write-only field: the banner stayed whatever OnCreate installed.
+    //
+    // An empty placeholder CLEARS the banner. EM_SETCUEBANNER with an
+    // empty string is the documented way to remove it, so the empty case
+    // is issued the same way as the non-empty one — guarding on
+    // `!placeholder.empty()` would make "clear the hint" unrepresentable.
+    if (text.empty()) {
         ::SendMessageW(hwnd, EM_SETCUEBANNER, TRUE, (LPARAM)placeholder.c_str());
+    }
+    // `maxChars` is part of the model too: assigning it after creation
+    // used to leave the native limit where OnCreate put it.
+    //
+    // EM_SETLIMITTEXT with 0 means "no limit" in the model, but Win32
+    // reads 0 as "cap at zero characters" — so 0 is skipped rather than
+    // pushed. EM_GETLIMITTEXT's default (30000) is what an unlimited
+    // control reports, and pushing 0 would lock the field shut.
+    if (maxChars > 0) {
+        ::SendMessageW(hwnd, EM_LIMITTEXT, maxChars, 0);
+    }
+    // `readOnly` is part of the model too. ES_READONLY is a creation-time
+    // style bit that cannot be flipped with SetWindowLong, but
+    // EM_SETREADONLY toggles the same behaviour at runtime — so the
+    // model is pushed through the message, not the style.
+    {
+        const LONG style = ::GetWindowLongW(hwnd, GWL_STYLE);
+        const bool nativeRO = (style & ES_READONLY) != 0;
+        if (nativeRO != readOnly) {
+            ::SendMessageW(hwnd, EM_SETREADONLY, readOnly ? TRUE : FALSE, 0);
+        }
+    }
+    // The remaining Edit style bits are creation-time only — there is no
+    // message for them, so they are pushed by rewriting the style.
+    //
+    // They used to be write-only fields: `number = true` after creation
+    // left the control accepting letters, because OnCreate had already
+    // built the style and never touched it again.
+    //
+    // ES_AUTOHSCROLL / ES_MULTILINE / WS_VSCROLL are deliberately NOT
+    // here: they change the control's LAYOUT (a multiline edit grows a
+    // scrollbar and a different height), so flipping them on a live
+    // control would need the widget re-measured and re-arranged. Those
+    // stay creation-time properties.
+    //
+    // ES_WANTRETURN, on the other hand, is pure BEHAVIOUR (whether Enter
+    // inserts a newline or activates the default button) and does not
+    // change the control's geometry, so it can be rewritten at runtime.
+    // It used to be write-only: `wantReturn = true` after creation left
+    // the control without the bit.
+    {
+        DWORD mask = ES_NUMBER | ES_PASSWORD | ES_UPPERCASE | ES_LOWERCASE;
+        DWORD want = 0;
+        if (number) want |= ES_NUMBER;
+        if (password) want |= ES_PASSWORD;
+        // ES_UPPERCASE and ES_LOWERCASE are MUTUALLY EXCLUSIVE: with both
+        // set Win32 forces uppercase. The model has two independent
+        // booleans, so the conflict is resolved here — `lower` wins, and
+        // the model is normalised so the two never disagree.
+        if (lower) want |= ES_LOWERCASE;
+        else if (upper) want |= ES_UPPERCASE;
+        detail::ApplyStyleBits(hwnd, mask, want);
+        // ES_WANTRETURN only means anything on a multiline edit, so the
+        // bit follows `multiline` — the same pairing OnCreate uses.
+        detail::ApplyStyleBits(hwnd, ES_WANTRETURN,
+            (multiline && wantReturn) ? ES_WANTRETURN : 0);
+    }
+    // `spin` is a child UpDown control, not a style bit — so it cannot be
+    // applied by rewriting the style. It used to be write-only: assigning
+    // `spin` after creation left the field without its spinner.
+    //
+    // The UpDown is created as a child of the EDIT itself, so that
+    // EnumChildWindows(Edit.hwnd) finds it and TabControl::OnAfterSync can
+    // hide/show it together with the Edit. It is created with a zero size:
+    // Win32 sizes the spin buttons itself (UDS_ALIGNRIGHT).
+    {
+        const bool wantSpin = spin;
+        if (wantSpin && !updownHwnd) {
+            HINSTANCE hi = detail::g_currentApp ? detail::g_currentApp->hInst : nullptr;
+            updownHwnd = CreateWindowExW(0, UPDOWN_CLASS, nullptr,
+                WS_CHILD | WS_VISIBLE | UDS_ALIGNRIGHT | UDS_SETBUDDYINT | UDS_ARROWKEYS,
+                0, 0, 0, 0, hwnd, nullptr, hi, nullptr);
+            if (updownHwnd) ::SendMessageW(updownHwnd, UDM_SETBUDDY, (WPARAM)hwnd, 0);
+            spinRangeSet_ = false;
+        } else if (!wantSpin && updownHwnd) {
+            ::DestroyWindow(updownHwnd);
+            updownHwnd = nullptr;
+            spinRangeSet_ = false;
+        }
+        // Keep the spinner's range in step with the model.
+        //
+        // UDM_SETRANGE32 has no getter, so the applied value is cached —
+        // re-issuing it on every layout would be pure waste.
+        if (updownHwnd && (!spinRangeSet_ || spinRangeMin_ != minValue ||
+                           spinRangeMax_ != maxValue)) {
+            ::SendMessageW(updownHwnd, UDM_SETRANGE32, minValue, maxValue);
+            spinRangeMin_ = minValue;
+            spinRangeMax_ = maxValue;
+            spinRangeSet_ = true;
+        }
     }
     SyncPosAndEnable();
 }
@@ -10933,7 +12708,7 @@ inline LRESULT Edit::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, L
 // ───────────────────── Label ─────────────────────
 
 inline Size Label::OnMeasure([[maybe_unused]] Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     // Honour a caller-pinned size first. Without this, every layout that
     // uses fixedWidth/fixedHeight to reserve space for a Label discovers
     // the Label reports its natural size instead, so the parent container
@@ -11039,6 +12814,39 @@ inline void Label::OnSync() {
         if (detail::CaptionNeedsUpdate(hwnd, text)) SetWindowTextW(hwnd, text.c_str());
     }
     SyncPosAndEnable();
+    // The STATIC style bits are creation-time only, so they are pushed by
+    // rewriting the style. `frame*` and `align` used to be write-only
+    // fields: assigning them after construction left the label with the
+    // frame/alignment OnCreate gave it.
+    //
+    // SS_* lives in the LOW FIVE bits of the style (0x1F): SS_BLACKRECT
+    // is 0x01 and SS_ETCHEDFRAME is 0x11, SS_ETCHEDHORZ is 0x12 and
+    // SS_ETCHEDVERT is 0x13 — so the whole five-bit field is replaced as
+    // a unit rather than OR-ed into.
+    //
+    // `link` is NOT handled here: it decides the WINDOW CLASS (SysLink vs
+    // STATIC), and a control cannot change its class in place — it has to
+    // be recreated. That stays a creation-time property.
+    {
+        DWORD want = 0;
+        if (frameBlackRect)  want = SS_BLACKRECT;
+        else if (frameEtched) want = SS_ETCHEDFRAME;
+        else if (frameBlackFrame) want = SS_BLACKFRAME;
+        else if (frameEtchedHorz) want = SS_ETCHEDHORZ;
+        else if (frameEtchedVert) want = SS_ETCHEDVERT;
+        else if (icon != StockIcon::None) {
+            want = SS_ICON | SS_CENTERIMAGE;
+        } else {
+            if (link) want |= SS_NOTIFY;
+            switch (align) {
+            case Align::Left:    want |= SS_LEFT;   break;
+            case Align::Center:  want |= SS_CENTER; break;
+            case Align::Right:   want |= SS_RIGHT;  break;
+            case Align::Stretch: break;
+            }
+        }
+        detail::ApplyStyleBits(hwnd, 0x1F, want);
+    }
     // Repaint the whole control, in one continuous update region.
     //
     // A STATIC control paints its whole string ONCE, in a single DrawText,
@@ -11119,7 +12927,7 @@ inline LRESULT Label::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[maybe_un
 // ───────────────────── Image ─────────────────────
 
 inline Size Image::OnMeasure([[maybe_unused]] Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     // `physicalSize` opt-in: the requested width/height are PHYSICAL PIXELS
     // and must not be upscaled by the DPI factor.
     //
@@ -11413,7 +13221,7 @@ namespace detail {
     // and Radio). Both draw a glyph to the left of the text and nothing
     // else, so their natural size is identical.
       inline Size MeasureBoxAndText(Widget& w, const std::wstring& text) {
-          w.growX_ = 0; w.growY_ = 0;
+          w.applyDefaultGrow(0, 0);
           if (w.fixedWidthDip() > 0 || w.fixedHeightDip() > 0) {
               w.prefW_ = w.fixedWidthDip() > 0 ? w.fixedWidthDip() : 0;
               w.prefH_ = w.fixedHeightDip() > 0 ? w.fixedHeightDip() : 0;
@@ -11519,6 +13327,24 @@ inline void Checkbox::OnSync() {
     }
     ::InvalidateRect(hwnd, nullptr, TRUE);
     ::UpdateWindow(hwnd);
+    // The button TYPE is a creation-time style bit and has to be
+    // rewritten, not just re-checked: BS_AUTO3STATE (0x11) and
+    // BS_AUTOCHECKBOX (0x03) share bits, so the type field is replaced
+    // as a whole.
+    //
+    // `triState` used to be write-only — the control kept whatever type
+    // OnCreate gave it, so a tri-state checkbox turned on after
+    // construction could never show the indeterminate state.
+    {
+        const DWORD wantType = triState ? BS_AUTO3STATE : BS_AUTOCHECKBOX;
+        const DWORD curStyle = detail::WindowStyle(hwnd);
+        if ((curStyle & BS_TYPEMASK) != wantType) {
+            detail::ApplyStyleBits(hwnd, BS_TYPEMASK, wantType);
+        }
+    }
+    // BS_LEFTTEXT moves the caption to the left of the box. It is a plain
+    // flag with no overlap, so it can be toggled independently.
+    detail::ApplyStyleBits(hwnd, BS_LEFTTEXT, leftText ? BS_LEFTTEXT : 0);
     // Read the hwnd state into checkState (so tristate values
     // round-trip correctly across OnSync).
     cur = ::SendMessageW(hwnd, BM_GETCHECK, 0, 0);
@@ -11617,6 +13443,9 @@ inline void Radio::OnSync() {
         // runs until the NEXT radio with WS_GROUP.
         if (wantChecked) ClearSiblingsInGroup();
     }
+    // BS_LEFTTEXT moves the caption to the left of the radio. It is a
+    // plain flag with no overlap, so it can be toggled independently.
+    detail::ApplyStyleBits(hwnd, BS_LEFTTEXT, leftText ? BS_LEFTTEXT : 0);
     ::InvalidateRect(hwnd, nullptr, TRUE);
     ::UpdateWindow(hwnd);
 }
@@ -11721,7 +13550,7 @@ inline void Radio::ClearSiblingsInGroup() {
 // ───────────────────── ComboBox ─────────────────────
 
 inline Size ComboBox_::OnMeasure([[maybe_unused]] Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     const DensityMetrics& m = ActiveMetrics();
     if (simple) {
         // CBS_SIMPLE: the list is permanently visible inline — the whole
@@ -11794,6 +13623,9 @@ inline void ComboBox_::OnCreate(HWND parent, HINSTANCE hi) {
     // detail::UseModernVisualStyle(hwnd);
     for (auto& s : items) ::SendMessageW(hwnd, CB_ADDSTRING, 0, (LPARAM)s.c_str());
     if (selectedIndex >= 0) ::SendMessageW(hwnd, CB_SETCURSEL, selectedIndex, 0);
+    // The native list now matches the model — record that, so the first
+    // OnSync does not treat it as a pending model change and rebuild it.
+    itemsPushed_ = items;
     // The dropdown list's vertical height is computed at create
     // time from the control's height. We just created at (0,0,0,0), which
     // made the list 0px tall and clicking on the control looked like a
@@ -11854,6 +13686,103 @@ inline void ComboBox_::OnSync() {
     if (cur != want) {
         ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)want, 0);
     }
+    // The combo TYPE (CBS_DROPDOWN / CBS_DROPDOWNLIST / CBS_SIMPLE) is a
+    // creation-time style bit, and the three overlap: CBS_DROPDOWN is
+    // 0x02 and CBS_DROPDOWNLIST is 0x03 — the latter CONTAINS the
+    // former's bit. So the type field (the low TWO bits) is replaced as a
+    // whole rather than OR-ed into.
+    //
+    // The mask is 0x03, not 0x0F: CBS_AUTOHSCROLL is 0x40 and lives
+    // outside the type field, and clearing it would change the control's
+    // scrolling behaviour.
+    //
+    // `dropListOnly` and `simple` used to be write-only — the control kept
+    // whatever type OnCreate gave it.
+    {
+        DWORD wantType = CBS_DROPDOWN;
+        if (simple)           wantType = CBS_SIMPLE;
+        else if (dropListOnly) wantType = CBS_DROPDOWNLIST;
+        const DWORD curStyle = detail::WindowStyle(hwnd);
+        if ((curStyle & 0x03) != wantType) {
+            detail::ApplyStyleBits(hwnd, 0x03, wantType);
+        }
+    }
+    // The item list is part of the model too (DESIGN.md §3.6): assigning
+    // `items` directly used to leave the native drop list where OnCreate
+    // put it (measured: 3 assigned, CB_GETCOUNT still 0).
+    //
+    // A push happens when the MODEL changed — not when the native control
+    // differs from the model. The two are allowed to differ:
+    //
+    //   * `Dir()` fills the native list from the disk and deliberately
+    //     leaves `items` alone;
+    //   * the SDK's own mutators (AddItem / InsertItem / RemoveItem /
+    //     Clear) update the model and the native control together.
+    //
+    // So the trigger is "did `items` change since the last push". A
+    // comparison against the native control would instead rebuild the
+    // list on every pass and wipe a Dir() listing on the next layout —
+    // the state the caller asked for.
+    //
+    // The native control is diffed in place rather than rebuilt: a full
+    // CB_RESETCONTENT per push would drop the selection the code above
+    // just pushed (and flicker the drop list). Common-prefix/suffix rows
+    // are left alone; only the changed middle is deleted and re-inserted.
+    if (items != itemsPushed_) {
+        const LRESULT nativeCount = ::SendMessageW(hwnd, CB_GETCOUNT, 0, 0);
+        bool same = (nativeCount >= 0 && (size_t)nativeCount == items.size());
+        for (size_t i = 0; same && i < items.size(); ++i) {
+            LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)i, 0);
+            if (n < 0) { same = false; break; }
+            std::wstring s((size_t)n + 1, L'\0');
+            LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT, (WPARAM)i, (LPARAM)&s[0]);
+            if (got < 0) { same = false; break; }
+            s.resize((size_t)got);
+            if (s != items[i]) same = false;
+        }
+        if (!same) {
+            size_t head = 0;
+            while (head < items.size() && (LRESULT)head < nativeCount) {
+                LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)head, 0);
+                if (n < 0) break;
+                std::wstring s((size_t)n + 1, L'\0');
+                LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT, (WPARAM)head, (LPARAM)&s[0]);
+                if (got < 0) break;
+                s.resize((size_t)got);
+                if (s != items[head]) break;
+                ++head;
+            }
+            size_t tail = 0;
+            while (tail < items.size() - head &&
+                   tail < (size_t)nativeCount - head) {
+                const size_t mi = items.size() - 1 - tail;
+                const LRESULT ni = nativeCount - 1 - (LRESULT)tail;
+                LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)ni, 0);
+                if (n < 0) break;
+                std::wstring s((size_t)n + 1, L'\0');
+                LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT, (WPARAM)ni, (LPARAM)&s[0]);
+                if (got < 0) break;
+                s.resize((size_t)got);
+                if (s != items[mi]) break;
+                ++tail;
+            }
+            // CB_DELETESTRING does not touch the selection; restoring the
+            // model's index after the splice keeps the cursor on the same
+            // row instead of wherever the control happens to land.
+            // CB_DELETESTRING does NOT send CBN_SELCHANGE, so this splice
+            // is silent — a programmatic change is not a user action.
+            for (LRESULT i = nativeCount - 1 - (LRESULT)tail; i >= (LRESULT)head; --i)
+                ::SendMessageW(hwnd, CB_DELETESTRING, (WPARAM)i, 0);
+            for (size_t i = head; i + tail < items.size(); ++i)
+                ::SendMessageW(hwnd, CB_INSERTSTRING, (WPARAM)i, (LPARAM)items[i].c_str());
+            // The splice above can move the cursor, so the model's index
+            // is re-applied after it.
+            ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)want, 0);
+        }
+        // The model is now reflected in the native list — remember what it
+        // looked like, so the next pass only acts on a REAL change.
+        itemsPushed_ = items;
+    }
 }
 inline LRESULT ComboBox_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_COMMAND && HIWORD(w) == CBN_SELCHANGE && (HWND)l == hwnd) {
@@ -11875,7 +13804,7 @@ inline LRESULT ComboBox_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM
 // ───────────────────── ListBox ─────────────────────
 
 inline Size ListBox_::OnMeasure([[maybe_unused]] Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     const DensityMetrics& m = ActiveMetrics();
     prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : m.listWidth * 0.8;
     prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : m.listWidth * 0.7;
@@ -11912,6 +13841,9 @@ inline void ListBox_::OnCreate(HWND parent, HINSTANCE hi) {
     detail::UseModernVisualStyle(hwnd);
     for (auto& s : items) ::SendMessageW(hwnd, LB_ADDSTRING, 0, (LPARAM)s.c_str());
     if (selectedIndex >= 0) ::SendMessageW(hwnd, LB_SETCURSEL, selectedIndex, 0);
+    // The native list now matches the model — record that, so the first
+    // OnSync does not treat it as a pending model change and rebuild it.
+    itemsPushed_ = items;
 }
 inline void ListBox_::OnSync() {
     SyncPosAndEnable();
@@ -11929,6 +13861,75 @@ inline void ListBox_::OnSync() {
         ? selectedIndex : -1;
     LRESULT cur = ::SendMessageW(hwnd, LB_GETCURSEL, 0, 0);
     if ((int)cur != want) ::SendMessageW(hwnd, LB_SETCURSEL, (WPARAM)want, 0);
+    // LBS_EXTENDEDSEL is a creation-time style bit with no message
+    // behind it, so `multiSelect` has to be pushed by rewriting the
+    // style. It used to be a write-only field.
+    detail::ApplyStyleBits(hwnd, LBS_EXTENDEDSEL,
+                            multiSelect ? LBS_EXTENDEDSEL : 0);
+    // The item list is part of the model too (DESIGN.md §3.6): assigning
+    // `items` directly used to leave the native list where OnCreate put
+    // it (measured: 2 assigned, LB_GETCOUNT still 0).
+    //
+    // Same in-place diff as ComboBox_::OnSync: the common head/tail is
+    // left alone and only the changed middle is deleted and re-inserted,
+    // so a full LB_RESETCONTENT per push does not drop the selection the
+    // code above just pushed. LB_DELETESTRING sends no notification, so
+    // the splice is silent — a programmatic change is not a user action.
+    //
+    // The trigger is "did `items` change since the last push" — NOT "do
+    // the native list and the model differ". `Dir()` fills the native list
+    // from the disk and deliberately leaves `items` alone, so a
+    // difference is a legitimate state that must survive the sync.
+    if (items != itemsPushed_) {
+        const LRESULT nativeCount = ::SendMessageW(hwnd, LB_GETCOUNT, 0, 0);
+        bool same = (nativeCount >= 0 && (size_t)nativeCount == items.size());
+        for (size_t i = 0; same && i < items.size(); ++i) {
+            LRESULT n = ::SendMessageW(hwnd, LB_GETTEXTLEN, (WPARAM)i, 0);
+            if (n < 0) { same = false; break; }
+            std::wstring s((size_t)n + 1, L'\0');
+            LRESULT got = ::SendMessageW(hwnd, LB_GETTEXT, (WPARAM)i, (LPARAM)&s[0]);
+            if (got < 0) { same = false; break; }
+            s.resize((size_t)got);
+            if (s != items[i]) same = false;
+        }
+        if (!same) {
+            size_t head = 0;
+            while (head < items.size() && (LRESULT)head < nativeCount) {
+                LRESULT n = ::SendMessageW(hwnd, LB_GETTEXTLEN, (WPARAM)head, 0);
+                if (n < 0) break;
+                std::wstring s((size_t)n + 1, L'\0');
+                LRESULT got = ::SendMessageW(hwnd, LB_GETTEXT, (WPARAM)head, (LPARAM)&s[0]);
+                if (got < 0) break;
+                s.resize((size_t)got);
+                if (s != items[head]) break;
+                ++head;
+            }
+            size_t tail = 0;
+            while (tail < items.size() - head &&
+                   tail < (size_t)nativeCount - head) {
+                const size_t mi = items.size() - 1 - tail;
+                const LRESULT ni = nativeCount - 1 - (LRESULT)tail;
+                LRESULT n = ::SendMessageW(hwnd, LB_GETTEXTLEN, (WPARAM)ni, 0);
+                if (n < 0) break;
+                std::wstring s((size_t)n + 1, L'\0');
+                LRESULT got = ::SendMessageW(hwnd, LB_GETTEXT, (WPARAM)ni, (LPARAM)&s[0]);
+                if (got < 0) break;
+                s.resize((size_t)got);
+                if (s != items[mi]) break;
+                ++tail;
+            }
+            for (LRESULT i = nativeCount - 1 - (LRESULT)tail; i >= (LRESULT)head; --i)
+                ::SendMessageW(hwnd, LB_DELETESTRING, (WPARAM)i, 0);
+            for (size_t i = head; i + tail < items.size(); ++i)
+                ::SendMessageW(hwnd, LB_INSERTSTRING, (WPARAM)i, (LPARAM)items[i].c_str());
+            // The splice above can move the cursor, so the model's index
+            // is re-applied after it.
+            ::SendMessageW(hwnd, LB_SETCURSEL, (WPARAM)want, 0);
+        }
+        // The model is now reflected in the native list — remember what it
+        // looked like, so the next pass only acts on a REAL change.
+        itemsPushed_ = items;
+    }
 }
 inline LRESULT ListBox_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_COMMAND && HIWORD(w) == LBN_SELCHANGE && (HWND)l == hwnd) {
@@ -11942,7 +13943,7 @@ inline LRESULT ListBox_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM 
 // ───────────────────── ListView ─────────────────────
 
 inline Size ListView_::OnMeasure(Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     const DensityMetrics& m = ActiveMetrics();
     if (fixedWidthDip() > 0) prefW_ = fixedWidthDip();
     else                prefW_ = std::max(m.listWidth, available.w);
@@ -11953,11 +13954,23 @@ inline Size ListView_::OnMeasure(Size available) {
 inline void ListView_::OnArrange(Rect final) { bounds_ = final; }
 inline void ListView_::OnCreate(HWND parent, HINSTANCE hi) {
     DWORD style = WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS;
-    // Some MinGW headers still gate LVS_CHECKBOXES — define if missing.
-#ifndef LVS_CHECKBOXES
-#define LVS_CHECKBOXES 0x4
-#endif
-    if (checkboxes) style |= LVS_CHECKBOXES;
+    // NOTE: there is deliberately NO `LVS_CHECKBOXES` here.
+    //
+    // The check boxes come from the EXTENDED style (LVS_EX_CHECKBOXES,
+    // set below), which is the documented way to get them. The plain
+    // style has no check-box bit in modern Windows, and the constant
+    // MinGW exposes under that name is not one either.
+    //
+    // The SDK used to define the missing `LVS_CHECKBOXES` itself as 0x4
+    // — which is LVS_SINGLESEL. The effects were invisible and severe:
+    //
+    //   * `checkboxes = true` did nothing (the bit was already set as
+    //     LVS_SINGLESEL, so no check boxes appeared);
+    //   * any code that REWROTE the style with 0x4 in its mask CLEARED
+    //     the single-select bit, turning the list view multi-select —
+    //     which changed how the control reports selection changes and
+    //     broke the selection contract (a native selection change
+    //     stopped raising the signal).
     if (editable)   style |= LVS_EDITLABELS;  // in-place row label edit
     hwnd = CreateWindowDip(WS_EX_CLIENTEDGE, WC_LISTVIEWW, nullptr, style, bounds_, parent, hi);
     detail::UseModernVisualStyle(hwnd);
@@ -11989,6 +14002,11 @@ inline void ListView_::OnCreate(HWND parent, HINSTANCE hi) {
     for (int i = 0; i < (int)items.size(); ++i) {
         pushRowToHwnd(i, items[i]);
     }
+    // The native rows now match the model — record that, so the first
+    // OnSync does not treat it as a pending model change and rebuild them.
+    itemsPushed_ = items;
+    // The native columns match the model too — same reason.
+    columnsPushed_ = columns;
     // Resolve the column widths once the rows exist: an auto column can
     // only be measured against its cells, and the flex distribution needs
     // the final client width.
@@ -12174,10 +14192,184 @@ inline void ListView_::OnSync() {
         // row highlighted — clear it, so the two agree.
         ListView_SetItemState(hwnd, -1, 0, LVIS_SELECTED);
     }
+    // LVS_EDITLABELS is a creation-time style bit with no message behind
+    // it, so `editable` has to be pushed by rewriting the style. It used
+    // to be a write-only field: enabling it after construction left the
+    // control ignoring TVM_EDITLABEL, so the in-place rename never
+    // happened.
+    //
+    // The check boxes are NOT here: they come from the EXTENDED style
+    // (LVS_EX_CHECKBOXES), which is set at creation and lives in a
+    // different word of the window's style.
+    detail::ApplyStyleBits(hwnd, LVS_EDITLABELS,
+                            editable ? LVS_EDITLABELS : 0);
+    // The check boxes live in the EXTENDED style, and there IS a message
+    // for them (LVM_SETEXTENDEDLISTVIEWSTYLE) — so unlike the plain
+    // style bits they can be pushed without rewriting the style.
+    //
+    // `checkboxes` used to be a write-only field: assigning it after
+    // construction left the control without check boxes.
+    {
+        const DWORD curEx = (DWORD)::SendMessageW(hwnd, LVM_GETEXTENDEDLISTVIEWSTYLE, 0, 0);
+        const bool hasBoxes = (curEx & LVS_EX_CHECKBOXES) != 0;
+        if (hasBoxes != checkboxes) {
+            ::SendMessageW(hwnd, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
+                (LPARAM)(curEx ^ LVS_EX_CHECKBOXES));
+        }
+    }
+    // Mirror the model's `columns` into the native list view.
+    //
+    // `columns` is a PUBLIC vector, so it can be replaced wholesale, and
+    // the sync pass has to notice. It used to be a write-only field: the
+    // model said three columns, the native header still showed the one
+    // from OnCreate, and the two disagreed about what the list view had.
+    //
+    // The push is a rebuild rather than a diff. The native list view has
+    // no way to MOVE or REORDER a column — LVM_INSERTCOLUMN only appends
+    // — so any reorder would need a rebuild anyway. What the rebuild has
+    // to preserve is the COLUMN COUNT relationship with the rows: the
+    // rows are pushed separately, below, and a column count that
+    // disagreed with the rows would leave the extra cells unreachable.
+    //
+    // The trigger is "did `columns` change since the last push" — the
+    // same rule the rows use. Without the snapshot, every layout would
+    // rebuild the columns and wipe the header's own state (the sort
+    // indicator the user clicked, for one).
+    if (columns != columnsPushed_) {
+        // Delete the native columns from the right, so the remaining
+        // indices stay valid while the list shrinks.
+        const HWND hdr = (HWND)::SendMessageW(hwnd, LVM_GETHEADER, 0, 0);
+        if (hdr) {
+            const int have = (int)::SendMessageW(hdr, HDM_GETITEMCOUNT, 0, 0);
+            for (int i = have - 1; i >= 0; --i)
+                ListView_DeleteColumn(hwnd, i);
+        }
+        for (int i = 0; i < (int)columns.size(); ++i) {
+            LVCOLUMNW lc{};
+            lc.mask = LVCF_TEXT | LVCF_FMT;
+            switch (columns[i].align) {
+                case Align::Center: lc.fmt = LVCFMT_CENTER; break;
+                case Align::Right:  lc.fmt = LVCFMT_RIGHT;  break;
+                case Align::Left:
+                case Align::Stretch: lc.fmt = LVCFMT_LEFT;   break;
+            }
+            // LVCOLUMNW::cx is in PHYSICAL pixels, but `width` is
+            // expressed in DIPs like every other layout value in the SDK.
+            // Inserting the raw DIP value would make every column too
+            // narrow on a high-DPI display. The width itself is set by
+            // ApplyColumnLayout below, which resolves the flex model —
+            // so only a placeholder is needed here.
+            lc.cx = detail::DipToPx(columns[i].width);
+            if (lc.cx < 1) lc.cx = 1;
+            lc.pszText = const_cast<wchar_t*>(columns[i].text.c_str());
+            ListView_InsertColumn(hwnd, i, &lc);
+        }
+        columnsPushed_ = columns;
+    }
     // Re-resolve the column widths on every sync. The control may have
     // been resized since the last pass (a window resize, a DPI change),
     // and a flexible column has to follow the new width.
     ApplyColumnLayout(AvailableWidth());
+    // The row list is part of the model too (DESIGN.md §3.6): assigning
+    // `items` directly used to leave the native rows where OnCreate put
+    // them (measured: 2 assigned, LVM_GETITEMCOUNT still 0).
+    //
+    // Same in-place diff as ComboBox_::OnSync: the common head/tail of
+    // rows is left alone and only the changed middle is deleted and
+    // re-inserted — a full DeleteAllItems per push would drop the
+    // selection the code above just pushed. Both delete and insert send
+    // LVN_ITEMCHANGED, so the echo is suppressed for the duration of the
+    // splice (the same reason RemoveRow suppresses it): the handler would
+    // otherwise mirror "nothing is selected" back into the model before
+    // the selection is restored below.
+    //
+    // The trigger is "did `items` change since the last push" — NOT "do
+    // the native rows and the model differ". SortItems() reorders the
+    // native rows ONLY, on purpose: that is its documented behaviour, and
+    // a comparison would undo the sort on the next layout.
+    if (items != itemsPushed_) {
+        const LRESULT nativeCount = ::SendMessageW(hwnd, LVM_GETITEMCOUNT, 0, 0);
+        bool same = (nativeCount >= 0 && (size_t)nativeCount == items.size());
+        for (size_t i = 0; same && i < items.size(); ++i) {
+            const ListViewRow& r = items[i];
+            // A row that SHRANK has to be rebuilt, even when every cell
+            // the model still has matches.
+            //
+            // The native control has no "how many cells does this row
+            // have" query (there is no LVM_GETSUBITEMCOUNT), so the
+            // head/tail diff below cannot see the extra cells: it only
+            // compares the cells the model DOES have. A row that went from
+            // three cells to two would compare equal and keep its third
+            // cell — stale text from the old, wider row.
+            //
+            // The model-side evidence is the snapshot: if the row was
+            // wider in the last push and is narrower now, the extra
+            // columns have to go, and the only way to drop them is to
+            // delete the row and insert it again.
+            if (i < itemsPushed_.size() &&
+                r.cells.size() < itemsPushed_[i].cells.size()) {
+                same = false;
+                break;
+            }
+            for (size_t c = 0; same && c < r.cells.size(); ++c) {
+                const std::wstring native = readCellText((int)i, (int)c);
+                if (native != r.cells[c]) same = false;
+            }
+        }
+        if (!same) {
+            size_t head = 0;
+            while (head < items.size() && (LRESULT)head < nativeCount) {
+                const ListViewRow& r = items[head];
+                // The same shrink rule applies to the head scan: a row
+                // that narrowed cannot be kept.
+                if (head < itemsPushed_.size() &&
+                    r.cells.size() < itemsPushed_[head].cells.size())
+                    break;
+                bool rowSame = true;
+                for (size_t c = 0; rowSame && c < r.cells.size(); ++c) {
+                    if (readCellText((int)head, (int)c) != r.cells[c])
+                        rowSame = false;
+                }
+                if (!rowSame) break;
+                ++head;
+            }
+            size_t tail = 0;
+            while (tail < items.size() - head &&
+                   tail < (size_t)nativeCount - head) {
+                const size_t mi = items.size() - 1 - tail;
+                const LRESULT ni = nativeCount - 1 - (LRESULT)tail;
+                const ListViewRow& r = items[mi];
+                // And to the tail scan.
+                if (mi < itemsPushed_.size() &&
+                    r.cells.size() < itemsPushed_[mi].cells.size())
+                    break;
+                bool rowSame = true;
+                for (size_t c = 0; rowSame && c < r.cells.size(); ++c) {
+                    if (readCellText((int)ni, (int)c) != r.cells[c])
+                        rowSame = false;
+                }
+                if (!rowSame) break;
+                ++tail;
+            }
+            const bool wasSuppressed = suppressSelectionNotify;
+            suppressSelectionNotify = true;
+            for (LRESULT i = nativeCount - 1 - (LRESULT)tail; i >= (LRESULT)head; --i)
+                ListView_DeleteItem(hwnd, (WPARAM)i);
+            for (size_t i = head; i + tail < items.size(); ++i)
+                pushRowToHwnd((int)i, items[i]);
+            suppressSelectionNotify = wasSuppressed;
+            // The splice above can move the selection, so the model's
+            // index is re-applied after it.
+            if (valid) {
+                ListView_SetItemState(hwnd, selectedIndex, LVIS_SELECTED, LVIS_SELECTED);
+            } else {
+                ListView_SetItemState(hwnd, -1, 0, LVIS_SELECTED);
+            }
+        }
+        // The model is now reflected in the native rows — remember what it
+        // looked like, so the next pass only acts on a REAL change.
+        itemsPushed_ = items;
+    }
 }
   inline LRESULT ListView_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[maybe_unused]] WPARAM w, LPARAM l) {
       if (m == WM_NOTIFY) {
@@ -12336,7 +14528,7 @@ inline void ListView_::OnSync() {
 // ───────────────────── TreeView ─────────────────────
 
 inline Size TreeView_::OnMeasure(Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     const DensityMetrics& m = ActiveMetrics();
     if (fixedWidthDip() > 0) prefW_ = fixedWidthDip();
     else                 prefW_ = std::max(m.listWidth, available.w);
@@ -12486,10 +14678,127 @@ inline void TreeView_::OnCreate(HWND parent, HINSTANCE hi) {
     handleIndex.clear();
     for (auto& r : roots) detail::AddTreeNodeAndReturn(hwnd, TVI_ROOT, r);
     detail::RebuildTreeViewIndex(*this);
+    // The native tree now matches the model — record that, so the first
+    // OnSync does not treat it as a pending model change and rebuild it.
+    rootsPushed_ = roots;
 }
 inline void TreeView_::OnSync() {
     if (!hwnd) return;
     SyncPosAndEnable();
+    // TVS_CHECKBOXES and TVS_EDITLABELS are creation-time style bits
+    // with no message behind them, so `checkboxes` and `editable` have
+    // to be pushed by rewriting the style. They used to be write-only
+    // fields — enabling `editable` after construction left the control
+    // ignoring TVM_EDITLABEL, so the in-place rename never happened.
+    {
+        DWORD want = 0;
+        if (checkboxes) want |= TVS_CHECKBOXES;
+        if (editable)   want |= TVS_EDITLABELS;
+        detail::ApplyStyleBits(hwnd, TVS_CHECKBOXES | TVS_EDITLABELS, want);
+    }
+    // Mirror the model's `roots` into the native tree.
+    //
+    // `roots` is a PUBLIC vector, so it can be replaced wholesale — and
+    // replacing it is the only way to swap a whole set of nodes. It used
+    // to be a write-only field: the model said three nodes, the screen
+    // still showed the one from OnCreate, and the two disagreed about
+    // what the tree contained.
+    //
+    // The push is a full rebuild rather than a diff. A tree's nodes are
+    // nested, and the native tree view has no way to MOVE an item to a
+    // new parent or to reorder it — TreeView_InsertItem only appends.
+    // A diff would therefore have to rebuild every branch that moved
+    // anyway, and the only thing a careful diff buys is the selection
+    // and the expansion state — which are preserved here explicitly.
+    //
+    // The trigger is "did `roots` change since the last push" — the same
+    // rule the other list-like controls use. It matters because the
+    // SDK's OWN mutators (AddNode / RemoveNode / SetNodeText) already
+    // update the native tree and the model together; without the
+    // snapshot, the next layout would rebuild the tree from the model
+    // and throw away the expansion state the user had set.
+    if (roots != rootsPushed_) {
+        // Remember what the user had selected and expanded — a rebuild
+        // destroys both.
+        const HTREEITEM selBefore = TreeView_GetSelection(hwnd);
+        // Collect the EXPANDED items in DFS order. Only the expanded ones
+        // matter: expanding a collapsed node on the rebuild would change
+        // what the tree looks like, and the model does not track the
+        // user's expansion state.
+        //
+        // The DFS index of each expanded item is recorded directly (the
+        // index is the model's own address for that node), so the state
+        // can be restored onto the rebuilt tree without matching handles
+        // that no longer exist.
+        std::vector<int> expandedIndices;
+        {
+            int dfsIndex = 0;
+            // The DFS index of a handle, found through the lookup table
+            // the rebuild is about to replace.
+            auto indexOf = [&](HTREEITEM h) -> int {
+                for (size_t i = 0; i < nodeHandles.size(); ++i) {
+                    if (nodeHandles[i] == h) return (int)i;
+                }
+                return -1;
+            };
+            std::function<void(HTREEITEM)> visit = [&](HTREEITEM p) {
+                for (HTREEITEM c = TreeView_GetChild(hwnd, p); c;
+                     c = TreeView_GetNextItem(hwnd, c, TVGN_NEXT)) {
+                    ++dfsIndex;
+                    const bool isExpanded =
+                        (::SendMessageW(hwnd, TVM_GETITEMSTATE, (WPARAM)c,
+                                        TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
+                    if (isExpanded) {
+                        const int idx = indexOf(c);
+                        if (idx >= 0) expandedIndices.push_back(idx);
+                    }
+                    visit(c);
+                }
+            };
+            for (HTREEITEM r = TreeView_GetNextItem(hwnd, TVI_ROOT, TVGN_ROOT);
+                 r; r = TreeView_GetNextItem(hwnd, r, TVGN_NEXT)) {
+                ++dfsIndex;
+                const bool isExpanded =
+                    (::SendMessageW(hwnd, TVM_GETITEMSTATE, (WPARAM)r,
+                                    TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
+                if (isExpanded) {
+                    const int idx = indexOf(r);
+                    if (idx >= 0) expandedIndices.push_back(idx);
+                }
+                visit(r);
+            }
+        }
+        // The DFS index of the selected item, or -1.
+        int selIndex = -1;
+        if (selBefore) {
+            for (size_t i = 0; i < nodeHandles.size(); ++i) {
+                if (nodeHandles[i] == selBefore) { selIndex = (int)i; break; }
+            }
+        }
+        // Rebuild the native tree from the model.
+        nodeHandles.clear();
+        handleIndex.clear();
+        TreeView_DeleteAllItems(hwnd);
+        for (auto& r : roots) detail::AddTreeNodeAndReturn(hwnd, TVI_ROOT, r);
+        detail::RebuildTreeViewIndex(*this);
+        // Restore the expansion state. A node the MODEL says is expanded
+        // was already expanded by AddTreeNodeAndReturn; expanding it
+        // again is harmless.
+        for (int idx : expandedIndices) {
+            if (idx < 0 || (size_t)idx >= nodeHandles.size()) continue;
+            TreeView_Expand(hwnd, nodeHandles[(size_t)idx], TVE_EXPAND);
+        }
+        // Restore the selection. The native change must NOT be reported
+        // as a user action — the same rule every other programmatic
+        // selection change follows (DESIGN.md §3.6).
+        if (selIndex >= 0 && (size_t)selIndex < nodeHandles.size()) {
+            const bool wasSuppressed = suppressSelectNotify;
+            suppressSelectNotify = true;
+            TreeView_SelectItem(hwnd, nodeHandles[(size_t)selIndex]);
+            suppressSelectNotify = wasSuppressed;
+        }
+        rootsPushed_ = roots;
+    }
 }
 inline HTREEITEM TreeView_::AddNode(const TreeNode& n, HTREEITEM parent, int* parentRootIdx) {
     // The index is rebuilt here so RemoveNode (model-side) can find the
@@ -12529,6 +14838,11 @@ inline HTREEITEM TreeView_::AddNode(const TreeNode& n, HTREEITEM parent, int* pa
     if (!hwnd) return nullptr;
     HTREEITEM h = detail::AddTreeNodeAndReturn(hwnd, parent, n);
     detail::RebuildTreeViewIndex(*this);  // re-zip after insertion
+    // The model and the native tree were updated together, so the
+    // snapshot has to follow — otherwise the next sync would see a
+    // "change" and rebuild the whole tree, throwing away the expansion
+    // state the user had set.
+    rootsPushed_ = roots;
     return h;
 }
 inline void TreeView_::RemoveNode(HTREEITEM h) {
@@ -12604,6 +14918,10 @@ inline void TreeView_::RemoveNode(HTREEITEM h) {
     auto hit = std::find(nodeHandles.begin(), nodeHandles.end(), h);
     if (hit != nodeHandles.end()) nodeHandles.erase(hit);
     detail::RebuildTreeViewIndex(*this);
+    // The model and the native tree were updated together, so the
+    // snapshot has to follow — otherwise the next sync would see a
+    // "change" and rebuild the whole tree for nothing.
+    rootsPushed_ = roots;
 }
 
 // The model's DFS index space: index 0 is the first root, and each
@@ -12654,6 +14972,11 @@ inline void TreeView_::SetNodeText(int index, const std::wstring& text) {
         it.pszText = const_cast<wchar_t*>(text.c_str());
         ::SendMessageW(hwnd, TVM_SETITEM, 0, (LPARAM)&it);
     }
+    // The model and the native tree were updated together, so the
+    // snapshot has to follow — otherwise the next sync would see a
+    // "change" and rebuild the whole tree, throwing away the expansion
+    // state the user had set.
+    rootsPushed_ = roots;
 }
 
 inline std::wstring TreeView_::GetNodeText(int index) const {
@@ -12756,7 +15079,15 @@ inline LRESULT TreeView_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[mayb
   inline Size TabControl_::OnMeasure(Size available) {
       // Every size below is expressed in user-DIPs and multiplied by
       // detail::g_dpiScale only at SetWindowPos time.
-      growX_ = 1; growY_ = 1;
+      //
+      // A PINNED axis is not grown: `fixedWidth` means "exactly this wide",
+      // so the tab control must not be handed any leftover space on that
+      // axis. The VStack already honours a pinned WIDTH this way (see
+      // VStack::OnArrange), so the tab control has to agree — otherwise its
+      // own body box (which is derived from its size) does not match the
+      // box the body is measured against.
+      applyDefaultGrow(fixedWidthDip()  > 0 ? 0.0 : 1.0,
+                       fixedHeightDip() > 0 ? 0.0 : 1.0);
     if (fixedWidthDip() > 0) prefW_ = fixedWidthDip();
     else                 prefW_ = std::max(200.0, available.w);
     // The tab strip is accounted for explicitly, using the same constants
@@ -12777,20 +15108,62 @@ inline LRESULT TreeView_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[mayb
     // A TabControl is a fixed-chrome container: it shows ONE page at a time,
     // so its natural height is the tallest page plus the tab strip. That is
     // a bounded, meaningful number that a parent can plan around.
+    //
+    // The bodies are measured against the BODY box of the tab control's own
+    // (pinned, if any) size — the box the layout pass arranges them into.
+    // They used to be measured against the OFFERED box, so a TabControl
+    // pinned to 300 wide inside a 500-wide parent measured its bodies
+    // against 484 DIPs and then arranged them in 284 — two entirely
+    // different layouts.
+    //
+    // The UNPINNED height has to come from `available.h` — the box the
+    // parent offered — and NOT from `prefH_`.
+    //
+    // `prefH_` is the height the tab control REPORTS upward, and it is
+    // computed FROM the bodies' measurement (the tallest page plus the tab
+    // strip). Using it as the measurement input is circular: it starts at
+    // the default `bodyMinH + chromeH` (280), so the first measure pass
+    // measured every body against a 240-DIP box and the pages came out
+    // 240 tall regardless of what they contained.
+    //
+    // The height a parent OFFERS is also not the height the tab control
+    // will END UP with: a VStack measures its children with "what is left
+    // after the children before them" and then arranges them into that
+    // same slot, so the offered height IS the arranged height for the
+    // stack's own children. But the stack's cross-axis is the WIDTH — the
+    // tab control is STRETCHED to the stack's full content width during
+    // arrange, so its width (and therefore its body's width) is only known
+    // after the arrange pass.
+    //
+    // That is the real problem this fix addresses, and it is why the
+    // measurement is re-done in the arrange pass (see TabControl_::OnArrange
+    // and the body-task pass in Application::layoutRoot): the body has to
+    // be measured against the box it is finally placed in.
+    //
+    // So the measure pass measures against the offered box — a reasonable
+    // approximation, and the only thing knowable at that point — and the
+    // arrange pass re-measures against the FINAL box. Both passes then
+    // agree on the box that is actually used.
+    const double tcW = (fixedWidthDip()  > 0) ? fixedWidthDip()  : std::max(200.0, available.w);
+    const double tcH = (fixedHeightDip() > 0) ? fixedHeightDip() : available.h;
     double contentH = 0;
     for (auto& tp : tabs) {
         if (!tp.body) continue;
-        Size ps = tp.body->OnMeasure({ std::max(1.0, available.w -
-                                        detail::kTabBodyInsetL - detail::kTabBodyInsetR),
-                                      std::max(1.0, available.h - chromeH) });
-        contentH = std::max(contentH, ps.h);
+        detail::MeasureBodyInBox(tp.body.get(), detail::TabBodyBox(tcW, tcH));
+        contentH = std::max(contentH, tp.body->prefH_);
     }
     if (fixedHeightDip() > 0) prefH_ = fixedHeightDip();
     else                 prefH_ = std::max(bodyMinH + chromeH, contentH + chromeH);
 
-    // If parent offered less, accept that
-    if (prefW_ > available.w) prefW_ = available.w;
-    if (prefH_ > available.h) prefH_ = available.h;
+    // If parent offered less, accept that.
+    //
+    // A PINNED size is NOT clamped: the caller asked for that exact size, so
+    // the same rule every other widget follows applies here too (see
+    // Widget::fixedWidthDip). Clamping a pinned size to whatever the parent
+    // happened to offer made `fixedWidth` a no-op whenever the parent was
+    // smaller than the pin.
+    if (fixedWidthDip() <= 0 && prefW_ > available.w) prefW_ = available.w;
+    if (fixedHeightDip() <= 0 && prefH_ > available.h) prefH_ = available.h;
     minW_ = std::min(200.0, prefW_);
     minH_ = std::min(bodyMinH + chromeH, prefH_);
     return { prefW_, prefH_ };
@@ -12871,6 +15244,9 @@ inline void TabControl_::OnCreate(HWND parent, HINSTANCE hi) {
         TCITEMW t{}; t.mask = TCIF_TEXT; t.pszText = (LPWSTR)tabs[i].title.c_str();
         TabCtrl_InsertItem(hwnd, i, &t);
     }
+    // The native strip matches the model — record that, so the first
+    // OnSync does not treat it as a pending model change and rebuild it.
+    for (auto& p : tabs) tabsPushed_.push_back(p.title);
     // Create tab bodies. Parent each tab's body to the TabControl's own
     // hwnd (not the top-level window). This way:
     //   * body widgets are clipped to the TabControl's body region
@@ -12880,6 +15256,16 @@ inline void TabControl_::OnCreate(HWND parent, HINSTANCE hi) {
     //      bounds_ when arranging, see OnArrange below).
     for (auto& tp : tabs) {
         detail::CreateSubtree(tp.body.get(), hwnd, hi);
+    }
+    // Record the native windows each body owns, so they can be destroyed
+    // if the body is discarded later (see bodyWindows_).
+    bodyWindows_.assign(tabs.size(), {});
+    for (size_t i = 0; i < tabs.size(); ++i) {
+        if (tabs[i].body) {
+            bodyWindows_[i].body = tabs[i].body.get();
+            bodyWindows_[i].host = hwnd;
+            detail::CollectSubtreeWindows(tabs[i].body.get(), bodyWindows_[i].wins);
+        }
     }
     ShowWindow(hwnd, SW_SHOW);
     // Clamp selectedIndex for the initial show pass too.
@@ -12909,6 +15295,13 @@ inline void TabControl_::OnCreate(HWND parent, HINSTANCE hi) {
     if (i > (int)tabs.size()) i = (int)tabs.size();
     TabPage tp; tp.title = title; tp.body = nullptr;
     tabs.insert(tabs.begin() + i, std::move(tp));
+    // The model and the native strip are updated together below, so the
+    // snapshot has to follow — otherwise the next sync would see a
+    // "change" and rebuild the whole strip.
+    tabsPushed_.insert(tabsPushed_.begin() + i, title);
+    // The recorded body windows follow the insertion, so the mapping stays
+    // in step with `tabs`. The new tab has no body yet.
+    if (i <= (int)bodyWindows_.size()) bodyWindows_.insert(bodyWindows_.begin() + i, {});
     if (hwnd) {
         TCITEMW t{}; t.mask = TCIF_TEXT; t.pszText = (LPWSTR)tabs[i].title.c_str();
         TabCtrl_InsertItem(hwnd, i, &t);
@@ -12952,6 +15345,18 @@ inline void TabControl_::SetTabBody(int i, std::unique_ptr<Widget> body) {
     // to the tab control.
     Application* app = detail::g_currentApp;
     detail::CreateSubtree(tabs[i].body.get(), hwnd, app ? app->hInst : nullptr);
+    // A window created here is a BLANK SLATE: no font, no event-forwarding
+    // subclass, no tooltip. The creation pass (createAll) applies those,
+    // but it only runs once, at WM_CREATE time — so a body created later
+    // never got them. See the same note in detail::RefreshBodyWindows.
+    if (app) app->setupRecreatedWidget(tabs[i].body.get());
+    // Record the new body's windows, so they can be destroyed if the body
+    // is discarded later.
+    if (i >= (int)bodyWindows_.size()) bodyWindows_.resize(tabs.size());
+    bodyWindows_[i].body = tabs[i].body.get();
+    bodyWindows_[i].host = hwnd;
+    bodyWindows_[i].wins.clear();
+    detail::CollectSubtreeWindows(tabs[i].body.get(), bodyWindows_[i].wins);
 
     // Lay the body out and sync it. A freshly created body has never been
     // measured or arranged, so without this its widgets sit at (0,0) with
@@ -12985,6 +15390,13 @@ inline void TabControl_::RemoveTab(int i) {
     // renumbers every later tab.
     const int oldSel = selectedIndex;
     tabs.erase(tabs.begin() + i);
+    // The recorded body windows follow the removal, so the mapping stays
+    // in step with `tabs`.
+    if (i >= 0 && i < (int)bodyWindows_.size()) bodyWindows_.erase(bodyWindows_.begin() + i);
+    // The model and the native strip are updated together below, so the
+    // snapshot has to follow — otherwise the next sync would see a
+    // "change" and rebuild the whole strip.
+    if (i >= 0 && i < (int)tabsPushed_.size()) tabsPushed_.erase(tabsPushed_.begin() + i);
     if (hwnd) TabCtrl_DeleteItem(hwnd, i);
 
     // Keep `selectedIndex` pointing at the SAME TAB after the removal.
@@ -13031,6 +15443,10 @@ inline void TabControl_::RemoveTab(int i) {
 inline void TabControl_::SetTabTitle(int i, const std::wstring& title) {
     if (i < 0 || i >= (int)tabs.size()) return;
     tabs[i].title = title;
+    // The model and the native strip are updated together, so the
+    // snapshot has to follow — otherwise the next sync would see a
+    // "change" and rebuild the whole strip.
+    if (i < (int)tabsPushed_.size()) tabsPushed_[(size_t)i] = title;
     if (hwnd) {
         TCITEMW t{}; t.mask = TCIF_TEXT; t.pszText = (LPWSTR)title.c_str();
         TabCtrl_SetItem(hwnd, i, &t);
@@ -13075,6 +15491,178 @@ const int cur = TabCtrl_GetCurSel(hwnd);
 if (want != cur) {
     selectedIndex = want;
     ApplySelection();
+}
+// Mirror the model's `tabs` into the native tab strip.
+//
+// `tabs` is a PUBLIC vector, so it can be replaced wholesale, and the
+// sync pass has to notice. It used to be a write-only field: the model
+// said three tabs, the native strip still showed the one from OnCreate,
+// and the panel showed a body that did not belong to any of them.
+//
+// The push is a rebuild. The native tab control has no way to MOVE or
+// REORDER an item — TCM_INSERTITEM only appends — so any reorder needs
+// a rebuild anyway.
+//
+// The bodies need care. A tab's body is a widget tree that lives UNDER
+// the tab control's own hwnd, and it is created separately from the
+// strip. So the push has to do three things, in order:
+//
+//   1. destroy the native tabs that are going away (and the bodies that
+//      belong to them — they would otherwise linger as invisible
+//      windows under the tab control);
+//   2. create the bodies of the tabs that are new, and lay them out;
+//   3. insert the strip items.
+//
+// The trigger is "did the tab TITLES change since the last push" — the
+// same rule the other list-like controls use. It matters because the
+// SDK's OWN mutators (InsertTab / RemoveTab / SetTabTitle) already
+// update the native strip and the model together; without the snapshot,
+// every layout would rebuild the strip and the bodies with it.
+{
+    std::vector<std::wstring> titles;
+    titles.reserve(tabs.size());
+    for (auto& p : tabs) titles.push_back(p.title);
+    if (titles != tabsPushed_) {
+        // 0. Destroy the windows the OLD bodies owned.
+        //
+        //    `tabs` is a public vector, so replacing it destroys the old
+        //    TabPage objects — and with them the body widget trees. The
+        //    Application owns the native windows and only destroys them at
+        //    teardown, so the old bodies' windows SURVIVED the replacement:
+        //    they stayed in the window tree and stayed visible, floating
+        //    over the new pages.
+        //
+        //    Measured: after replacing one tab with three, the tab control
+        //    had FOUR visible child windows instead of three, and the old
+        //    page's label was still on screen.
+        //
+        //    The windows are the ones recorded at the last push
+        //    (bodyWindows_). Only the windows that are still valid are
+        //    destroyed: a handle can have been recycled by Windows in the
+        //    meantime, and DestroyWindow on a recycled handle would take
+        //    an unrelated window with it. The check is the PARENT — the
+        //    window has to still be a child of THIS tab control.
+        //
+        //    (The Application's own registry cannot be used for the check:
+        //    the old body widgets were destroyed by the vector assignment,
+        //    and their destructor unregistered their handles. The windows
+        //    themselves are still alive — that is the whole problem.)
+        for (const auto& rec : bodyWindows_) {
+            for (HWND wh : rec.wins) {
+                if (!wh || !IsWindow(wh)) continue;
+                if (::GetParent(wh) != hwnd) continue;
+                ::DestroyWindow(wh);
+            }
+        }
+        bodyWindows_.clear();
+        // 1. Tear the native strip down. The bodies of the tabs that are
+        //    going away are destroyed too — their windows live under this
+        //    control's hwnd and would otherwise linger forever.
+        const int have = (int)::SendMessageW(hwnd, TCM_GETITEMCOUNT, 0, 0);
+        for (int i = have - 1; i >= 0; --i)
+            TabCtrl_DeleteItem(hwnd, i);
+        // 2. Create the bodies that have no native windows yet. A body
+        //    that already has one (the common case — the tabs were
+        //    replaced but their bodies were carried over) is left alone.
+        Application* app = detail::g_currentApp;
+        const HINSTANCE hi = app ? app->hInst : nullptr;
+        for (auto& tp : tabs) {
+            if (!tp.body) continue;
+            bool needsCreate = false;
+            detail::Walk(tp.body.get(), [&](Widget& cw) {
+                if (!cw.hwnd) needsCreate = true;
+            });
+            if (needsCreate) {
+                detail::CreateSubtree(tp.body.get(), hwnd, hi);
+                // A window created here is a BLANK SLATE: no font, no
+                // event-forwarding subclass, no tooltip. The creation pass
+                // (createAll) applies those, but it only runs once, at
+                // WM_CREATE time — so a body created later never got them.
+                // See the same note in detail::RefreshBodyWindows.
+                if (app) app->setupRecreatedWidget(tp.body.get());
+            }
+        }
+        // Record the windows the new bodies own, so they can be destroyed
+        // the next time the model is replaced.
+        bodyWindows_.assign(tabs.size(), {});
+        for (size_t i = 0; i < tabs.size(); ++i) {
+            if (!tabs[i].body) continue;
+            bodyWindows_[i].body = tabs[i].body.get();
+            bodyWindows_[i].host = hwnd;
+            detail::CollectSubtreeWindows(tabs[i].body.get(), bodyWindows_[i].wins);
+        }
+        // 3. Insert the strip items.
+        for (int i = 0; i < (int)tabs.size(); ++i) {
+            TCITEMW t{};
+            t.mask = TCIF_TEXT;
+            t.pszText = (LPWSTR)tabs[i].title.c_str();
+            TabCtrl_InsertItem(hwnd, i, &t);
+        }
+        tabsPushed_ = titles;
+        // The strip was rebuilt, so the selection index may no longer
+        // point at the same tab, and the bodies have to be re-laid-out
+        // and re-shown.
+        if (selectedIndex >= (int)tabs.size()) selectedIndex = (int)tabs.size() - 1;
+        if (selectedIndex < 0) selectedIndex = 0;
+        ApplySelection();
+        if (app) app->relayout(this);
+    }
+    // Bring each tab's body windows in line with the body.
+    //
+    // `tabs[i].body` is a PUBLIC field, so a single tab's body can be
+    // replaced without the strip changing at all. The strip-rebuild branch
+    // above does not run in that case (the titles are unchanged), so
+    // without this the old page's window would stay on screen and the new
+    // page would never appear.
+    if (bodyWindows_.size() != tabs.size()) bodyWindows_.resize(tabs.size());
+    {
+        Application* app = detail::g_currentApp;
+        const HINSTANCE hi = app ? app->hInst : nullptr;
+        for (size_t i = 0; i < tabs.size(); ++i) {
+            detail::RefreshBodyWindows(bodyWindows_[i], tabs[i].body.get(), hwnd, hi, this);
+        }
+    }
+}
+// The tab strip's visual style bits are creation-time only, so they are
+// pushed by rewriting the style. `vertical`, `buttons`, `flatButtons`,
+// `hotTrack` and `ownerDrawFixed` used to be write-only fields.
+//
+// This control is the ONE place where the generic style-bit helper
+// cannot be used directly: SWP_FRAMECHANGED makes a tab control
+// re-run WM_NCCALCSIZE, and Windows then AUTO-RESIZES the window to
+// "fit" the tab strip — observed: the control jumped to (6,68) 551x373
+// instead of the requested (0,45) 1240x687.
+//
+// So the style is written here WITHOUT the frame change, and the layout
+// rectangle is re-asserted afterwards in case the strip re-laid out.
+{
+    DWORD wantStyle = TCS_TABS | TCS_FIXEDWIDTH;
+    if (vertical)       wantStyle |= TCS_VERTICAL;
+    if (buttons)        wantStyle |= TCS_BUTTONS;
+    if (flatButtons)    wantStyle |= TCS_FLATBUTTONS;
+    if (hotTrack)       wantStyle |= TCS_HOTTRACK;
+    if (ownerDrawFixed) wantStyle |= TCS_OWNERDRAWFIXED;
+    // The tab-control-specific bits all live in the LOW WORD; the high word
+    // holds the WS_* bits (WS_CHILD, WS_VISIBLE, WS_TABSTOP, ...) plus bits
+    // this SDK does not use. Masking the low word keeps the rest intact.
+    const DWORD mask = 0x0000FFFFu;
+    const DWORD curStyle = detail::WindowStyle(hwnd);
+    // Compare ONLY the masked bits.
+    //
+    // Comparing the whole style against `wantStyle` was always true — the
+    // current style carries the WS_* bits as well — so the style was
+    // rewritten, and the window repositioned, on EVERY sync pass. That
+    // made the push needlessly non-idempotent: every layout issued a
+    // SetWindowPos for a window that had not changed.
+    if ((curStyle & mask) != (wantStyle & mask)) {
+        ::SetWindowLongW(hwnd, GWL_STYLE,
+                         (LONG)((curStyle & ~mask) | (wantStyle & mask)));
+        // Refresh WITHOUT SWP_FRAMECHANGED (see above), then re-assert
+        // the layout rectangle in case the strip re-laid out.
+        ::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (bounds_.w > 0 && bounds_.h > 0) SetWindowPosDip(hwnd, bounds_);
+    }
 }
 
 // Body visibility is enforced in OnAfterSync (below) which runs
@@ -13186,7 +15774,7 @@ inline LRESULT TabControl_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[ma
 // ───────────────────── Slider / Progress / Scrollbar ─────────────────────
 
 inline Size Slider::OnMeasure([[maybe_unused]] Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     if (vertical) {
         prefW_ = 32;
         prefH_ = 120;
@@ -13256,6 +15844,36 @@ inline void Slider::OnSync() {
     }
     int cur = (int)::SendMessageW(hwnd, TBM_GETPOS, 0, 0);
     if (cur != value) ::SendMessageW(hwnd, TBM_SETPOS, TRUE, value);
+    // `tickFreq` is part of the model too: assigning it after creation
+    // used to leave the native tick spacing where OnCreate put it
+    // (measured: model 10, control still 101 ticks). TBM_SETTICFREQ
+    // takes effect whenever it is sent, so the push is safe here — but
+    // there is no TBM_GETTICFREQ to read back, hence the cached compare
+    // keeps a sync pass idempotent.
+    if (tickFreq != appliedTickFreq_) {
+        if (tickFreq > 0) ::SendMessageW(hwnd, TBM_SETTICFREQ, tickFreq, 0);
+        appliedTickFreq_ = tickFreq;
+    }
+    // The trackbar's style bits are creation-time only, so they are
+    // pushed by rewriting the style. `noThumb` was write-only: the
+    // thumb stayed draggable after `noThumb = true`.
+    {
+        DWORD want = 0;
+        if (ticksTop)    want |= TBS_TOP;
+        if (ticksBottom) want |= TBS_BOTTOM;
+        if (noThumb)        want |= TBS_NOTHUMB;
+        if (selectionRange) want |= TBS_ENABLESELRANGE;
+        // TBS_AUTOTICKS conflicts with TBS_TOP/BOTTOM — if the model wants
+        // manual side-positioned ticks, auto-ticks must be off.
+        if (!ticksTop && !ticksBottom && ticks) want |= TBS_AUTOTICKS;
+        // TBS_HORZ / TBS_VERT are mutually exclusive and share the low
+        // bit, so the orientation is written separately.
+        const DWORD orient = vertical ? TBS_VERT : TBS_HORZ;
+        detail::ApplyStyleBits(hwnd,
+            TBS_TOP | TBS_BOTTOM | TBS_NOTHUMB | TBS_ENABLESELRANGE |
+            TBS_AUTOTICKS | TBS_VERT | TBS_HORZ,
+            want | orient);
+    }
 }
 inline LRESULT Slider::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, LPARAM l) {
     if ((m == WM_HSCROLL || m == WM_VSCROLL) && (HWND)l == hwnd) {
@@ -13283,7 +15901,7 @@ inline LRESULT Slider::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w,
 }
 
 inline Size Progress::OnMeasure([[maybe_unused]] Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     if (vertical) {
         prefW_ = 18;
         prefH_ = 280;
@@ -13305,6 +15923,8 @@ inline void Progress::OnCreate(HWND parent, HINSTANCE hi) {
     detail::PushProgressRange(hwnd, minValue, maxValue);
     ::SendMessageW(hwnd, PBM_SETPOS, value, 0);
     if (marquee) ::SendMessageW(hwnd, PBM_SETMARQUEE, TRUE, marqueeMs);
+    marqueeApplied_ = marquee;
+    marqueeMsApplied_ = marquee ? marqueeMs : 0;
 }
   inline void Progress::OnSync() {
       if (!hwnd) return;
@@ -13351,10 +15971,52 @@ inline void Progress::OnCreate(HWND parent, HINSTANCE hi) {
       // window-message round trip).
       LRESULT cur = ::SendMessageW(hwnd, PBM_GETPOS, 0, 0);
       if ((int)cur != value) ::SendMessageW(hwnd, PBM_SETPOS, value, 0);
+      // `marquee` / `marqueeMs` are part of the model too: toggling them
+      // after creation used to leave the bar in its old mode (measured:
+      // model marquee=true, PBS_MARQUEE bit still 0).
+      //
+      // PBS_MARQUEE is a style bit, so the flip goes through
+      // SetWindowLong + SWP_FRAMECHANGED, then PBM_SETMARQUEE (re)starts
+      // the animation at the new interval; clearing it stops the
+      // animation first and removes the bit. The cached compare keeps a
+      // sync pass idempotent — re-issuing PBM_SETMARQUEE on every layout
+      // restarts the animation each time.
+      if (marquee != marqueeApplied_ ||
+          (marquee && marqueeMs != marqueeMsApplied_)) {
+          if (marquee) {
+              LONG style = ::GetWindowLongW(hwnd, GWL_STYLE);
+              if ((style & PBS_MARQUEE) == 0) {
+                  ::SetWindowLongW(hwnd, GWL_STYLE, style | PBS_MARQUEE);
+                  ::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+              }
+              ::SendMessageW(hwnd, PBM_SETMARQUEE, TRUE, marqueeMs);
+          } else {
+              ::SendMessageW(hwnd, PBM_SETMARQUEE, FALSE, 0);
+              LONG style = ::GetWindowLongW(hwnd, GWL_STYLE);
+              if ((style & PBS_MARQUEE) != 0) {
+                  ::SetWindowLongW(hwnd, GWL_STYLE, style & ~PBS_MARQUEE);
+                  ::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+              }
+          }
+          marqueeApplied_ = marquee;
+          marqueeMsApplied_ = marquee ? marqueeMs : 0;
+      }
+      // The orientation is a creation-time style bit, and it used to be a
+      // write-only field: assigning `vertical` left the native bar
+      // horizontal. Measured: a fresh vertical progress bar reads back
+      // PBS_VERTICAL, but after `vertical = true` plus a sync pass the
+      // style word still had the bit clear.
+      //
+      // The progress bar keeps a rewritten style (measured: the bit
+      // survives SetWindowLongW plus SWP_FRAMECHANGED and a repaint), so
+      // a style rewrite is enough — no rebuild.
+      detail::ApplyStyleBits(hwnd, PBS_VERTICAL, vertical ? PBS_VERTICAL : 0);
   }
 
 inline Size Scrollbar_::OnMeasure([[maybe_unused]] Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     if (vertical) {
         prefW_ = 18;
         prefH_ = 40;
@@ -13376,6 +16038,16 @@ inline void Scrollbar_::OnCreate(HWND parent, HINSTANCE hi) {
 inline void Scrollbar_::OnSync() {
     SyncPosAndEnable();
     if (!hwnd) return;
+    // The orientation is a creation-time style bit, and it used to be a
+    // write-only field: assigning `vertical` left the native scrollbar
+    // horizontal. Measured: a fresh vertical scrollbar reads back
+    // SBS_VERT, but after `vertical = true` plus a sync pass the style
+    // word still had the bit clear.
+    //
+    // Unlike the common controls, a plain SCROLLBAR keeps the rewritten
+    // style (measured: the bit survives SetWindowLongW plus
+    // SWP_FRAMECHANGED), so a style rewrite is enough — no rebuild.
+    detail::ApplyStyleBits(hwnd, SBS_VERT, vertical ? SBS_VERT : 0);
     // Range + page + position have to go out together through
     // SBM_SETSCROLLINFO.
     //
@@ -13443,7 +16115,7 @@ inline LRESULT Scrollbar_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARA
 // ───────────────────── Hotkey / DateTime / IpAddress / MonthCalendar ─────────────────────
 
 inline Size Hotkey::OnMeasure([[maybe_unused]] Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : 180.0;
     prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : 22.0;
     minW_ = prefW_; minH_ = prefH_;
@@ -13479,7 +16151,7 @@ inline LRESULT Hotkey::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w,
 }
 
 inline Size DateTimePicker::OnMeasure([[maybe_unused]] Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : 180.0;
     prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : 22.0;
     minW_ = prefW_; minH_ = prefH_;
@@ -13504,10 +16176,68 @@ inline void DateTimePicker::OnCreate(HWND parent, HINSTANCE hi) {
     // Apply custom format string after creation (only when user
     // provided one; default format is the locale-default).
     if (!customFormat.empty()) ::SendMessageW(hwnd, DTM_SETFORMAT, 0, (LPARAM)customFormat.c_str());
+    // The cache has to record what was actually applied, or the first
+    // sync pass would re-issue DTM_SETFORMAT for nothing.
+    formatApplied_ = customFormat;
 }
 inline void DateTimePicker::OnSync() {
     SyncPosAndEnable();
     if (!hwnd) return;
+    // The picker BEHAVIOUR bits are creation-time style bits:
+    // DTS_UPDOWN (spin buttons instead of a drop-down), DTS_SHOWNONE
+    // (the "no date" state) and DTS_RIGHTALIGN.
+    //
+    // They used to be write-only fields: assigning them after creation
+    // left the control with whatever OnCreate had set.
+    //
+    // They CANNOT be pushed with a style rewrite: SysDateTimePick32
+    // re-asserts its own style when it sees WM_STYLECHANGED, so the
+    // SetWindowLongW is silently undone. Measured: the style word reads
+    // back exactly as it was before the rewrite. The only way to change
+    // these bits is to create the control again — see
+    // detail::RecreateWidget.
+    {
+        DWORD want = 0;
+        if (kind_ == Kind::Time)         want |= DTS_TIMEFORMAT;
+        else if (kind_ == Kind::Date)     want |= (longFormat ? DTS_LONGDATEFORMAT : DTS_SHORTDATEFORMAT);
+        else                              want |= DTS_SHORTDATEFORMAT | DTS_TIMEFORMAT;
+        if (showUpDown) want |= DTS_UPDOWN;
+        if (showNone)   want |= DTS_SHOWNONE;
+        if (rightAlign) want |= DTS_RIGHTALIGN;
+
+        // Only the BEHAVIOUR bits force a rebuild. The format bits can be
+        // changed with DTM_SETFORMAT (a message), which is what the
+        // customFormat path below uses — so a plain `longFormat` flip
+        // does not have to recreate the window.
+        constexpr DWORD kBehaviour = DTS_UPDOWN | DTS_SHOWNONE | DTS_RIGHTALIGN;
+        const DWORD cur = detail::WindowStyle(hwnd);
+        if (((cur & kBehaviour) != (want & kBehaviour))) {
+            // Recreate with the new style. The model already holds
+            // everything the control needs (value, customFormat), and
+            // OnCreate applies them.
+            if (detail::RecreateWidget(*this, parentHwnd,
+                                        detail::g_currentApp ? detail::g_currentApp->hInst : nullptr)) {
+                // OnCreate pushed the value and the format already.
+                return;
+            }
+            // The rebuild failed — fall through and keep the old window.
+        }
+    }
+    // The display FORMAT is part of the model too. `customFormat` is
+    // pushed through DTM_SETFORMAT, which has a message behind it, so
+    // it does not need a style rewrite.
+    //
+    // It used to be write-only: assigning it after construction left the
+    // control on its creation-time format.
+    if (customFormat != formatApplied_) {
+        // An empty format means "the locale default". DTM_SETFORMAT with
+        // an empty string would produce an empty field, so the format is
+        // CLEARED with a null pointer instead — that is the documented
+        // way to go back to the default format.
+        ::SendMessageW(hwnd, DTM_SETFORMAT, 0,
+            customFormat.empty() ? (LPARAM)nullptr : (LPARAM)customFormat.c_str());
+        formatApplied_ = customFormat;
+    }
     // Mirrors the model into the control, both directions.
     //
     // Reading the control back first is what makes a sync pass cheap AND
@@ -13556,7 +16286,7 @@ inline LRESULT DateTimePicker::OnWin32Message([[maybe_unused]] HWND h, UINT m, [
 }
 
 inline Size IpAddress_::OnMeasure([[maybe_unused]] Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     // Composite widget: 4 edit fields + 3 dot separators + padding.
     // Honour an explicit fixedWidth / fixedHeight if the caller set one.
     //
@@ -13741,7 +16471,22 @@ inline void IpAddress_::OnSync() {
     // host — and it also dropped `acceptFiles`, which is only applied from
     // SyncAcceptFiles(). Both are now inherited from the shared path.
     SyncPosAndEnable();
-    // The four Edit fields are NOT synced from here.
+    // The octet values ARE pushed into the four fields here.
+    //
+    // Positioning and visibility of the fields are still left to the
+    // WalkDeepSync walk (see below) — but nothing in that walk maps
+    // a/b/c/d into the fields' `text`: direct assignment of the octets
+    // used to be write-only (model 10.0.0.1, first field still "0").
+    //
+    // SetValue assigns the same model values back (a no-op) and pushes
+    // each octet's text into its field, which also writes the HWND
+    // immediately — so the fields' own OnSync later in the same pass
+    // sees matching text and stays a no-op. And the push is silent: the
+    // EN_CHANGE echo SetText generates reads back the same text the
+    // field already holds, so no onChange fires for a programmatic set
+    // (§3.6: programmatic changes do not signal).
+    SetValue(a, b, c, d);
+    // The four Edit fields are NOT *positioned* from here.
     //
     // The composite pushes its private HStack (`row`) into its own `children`
     // vector, so Application::syncAll's WalkDeepSync reaches the four Edits
@@ -13783,7 +16528,7 @@ inline LRESULT IpAddress_::OnWin32Message(HWND /*h*/, UINT /*m*/, WPARAM /*w*/, 
 }
 
 inline Size MonthCalendar_::OnMeasure([[maybe_unused]] Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : 220;
     prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : 190;
     minW_ = prefW_; minH_ = prefH_;
@@ -13794,10 +16539,7 @@ inline void MonthCalendar_::OnCreate(HWND parent, HINSTANCE hi) {
     DWORD style = WS_CHILD | WS_VISIBLE | MCS_NOTODAY;
     if (multiSelect) style |= MCS_MULTISELECT;
     hwnd = CreateWindowDip(0, MONTHCAL_CLASS, nullptr, style, bounds_, parent, hi);
-    if (rangeMin.wYear && rangeMax.wYear) {
-        SYSTEMTIME range[2] = { rangeMin, rangeMax };
-        MonthCal_SetRange(hwnd, GDTR_MIN | GDTR_MAX, range);
-    }
+    ApplyRange();
     // Apply the initial selection.
     //
     // `value` is a documented field (it exists in Options and as a public
@@ -13806,11 +16548,71 @@ inline void MonthCalendar_::OnCreate(HWND parent, HINSTANCE hi) {
     // Options{ .value = someDate } was a no-op and the calendar opened on
     // TODAY instead of the requested month. SetSelection() appeared to work
     // only because it issues MCM_SETCURSEL itself.
-    if (value.wYear) ::SendMessageW(hwnd, MCM_SETCURSEL, 0, (LPARAM)&value);
+    //
+    // The message depends on the selection mode: MCM_SETCURSEL is ignored
+    // on a multi-select calendar (measured), so a multi-select control
+    // would open with no selection at all even though `value` was set.
+    if (multiSelect) {
+        if (value.wYear) {
+            SYSTEMTIME r[2] = { value, valueEnd.wYear ? valueEnd : value };
+            ::SendMessageW(hwnd, MCM_SETSELRANGE, 0, (LPARAM)r);
+        }
+    } else if (value.wYear) {
+        ::SendMessageW(hwnd, MCM_SETCURSEL, 0, (LPARAM)&value);
+    }
 }
 inline void MonthCalendar_::OnSync() {
     SyncPosAndEnable();
     if (!hwnd) return;
+    // MCS_MULTISELECT is a creation-time style bit with no message behind
+    // it, so `multiSelect` has to be pushed by changing the control's
+    // style — and it used to be a write-only field.
+    //
+    // It CANNOT be pushed with a style rewrite: SysMonthCal32 re-asserts
+    // its own style when it sees WM_STYLECHANGED, so the SetWindowLongW
+    // is silently undone. Measured: the style word reads back exactly as
+    // it was before the rewrite. The only way to change the bit is to
+    // create the control again — see detail::RecreateWidget.
+    {
+        const DWORD cur = detail::WindowStyle(hwnd);
+        const bool hasIt = (cur & MCS_MULTISELECT) != 0;
+        if (hasIt != multiSelect) {
+            // Recreate with the new style. The model already holds
+            // everything the control needs (value, range), and OnCreate
+            // applies them.
+            if (detail::RecreateWidget(*this, parentHwnd,
+                                        detail::g_currentApp ? detail::g_currentApp->hInst : nullptr)) {
+                return;    // OnCreate pushed the selection and range
+            }
+            // The rebuild failed — fall through and keep the old window.
+        }
+    }
+    // Mirror the model's `rangeMin` / `rangeMax` into the control.
+    //
+    // Both are public fields, and SetRange() writes them, so assigning
+    // them directly has to reach the control too — otherwise they are
+    // write-only fields. Measured: after a direct assignment MCM_GETRANGE
+    // still answered "no range", while SetRange() made it answer with
+    // the requested bounds.
+    //
+    // MCM_GETRANGE reports the bounds the control actually enforces, so
+    // the comparison keeps a sync pass idempotent — re-issuing
+    // MCM_SETRANGE on every layout would reset the scroll position.
+    {
+        SYSTEMTIME cur[2] = {};
+        const DWORD have = (DWORD)::SendMessageW(hwnd, MCM_GETRANGE, 0, (LPARAM)cur);
+        const bool wantMin = rangeMin.wYear != 0;
+        const bool wantMax = rangeMax.wYear != 0;
+        const bool same = (wantMin == ((have & GDTR_MIN) != 0)) &&
+                          (wantMax == ((have & GDTR_MAX) != 0)) &&
+                          (!wantMin || (cur[0].wYear == rangeMin.wYear &&
+                                        cur[0].wMonth == rangeMin.wMonth &&
+                                        cur[0].wDay == rangeMin.wDay)) &&
+                          (!wantMax || (cur[1].wYear == rangeMax.wYear &&
+                                        cur[1].wMonth == rangeMax.wMonth &&
+                                        cur[1].wDay == rangeMax.wDay));
+        if (!same) ApplyRange();
+    }
     // Mirror the model's `value` into the control, but only when it
     // actually DIFFERS.
     //
@@ -13821,6 +16623,26 @@ inline void MonthCalendar_::OnSync() {
     // comparing first keeps a sync pass idempotent (an unconditional
     // MCM_SETCURSEL on every layout pass would scroll the view back to the
     // selected month on every resize, undoing the user's browsing).
+    //
+    // Which message to use depends on the selection mode. MCM_GETCURSEL
+    // fails on a multi-select calendar and MCM_GETSELRANGE fails on a
+    // single-select one, so the wrong pairing reads back zeroed data and
+    // makes the sync look like a no-op (measured).
+    if (multiSelect) {
+        if (!value.wYear) return;               // nothing to apply
+        SYSTEMTIME cur[2] = {};
+        if (!::SendMessageW(hwnd, MCM_GETSELRANGE, 0, (LPARAM)cur))
+            return;                             // control refused to answer
+        const SYSTEMTIME wantEnd = valueEnd.wYear ? valueEnd : value;
+        if (cur[0].wYear == value.wYear && cur[0].wMonth == value.wMonth &&
+            cur[0].wDay == value.wDay &&
+            cur[1].wYear == wantEnd.wYear && cur[1].wMonth == wantEnd.wMonth &&
+            cur[1].wDay == wantEnd.wDay)
+            return;                             // already showing it
+        SYSTEMTIME r[2] = { value, wantEnd };
+        ::SendMessageW(hwnd, MCM_SETSELRANGE, 0, (LPARAM)r);
+        return;
+    }
     if (!value.wYear) return;               // nothing to apply
     SYSTEMTIME cur{};
     if (!::SendMessageW(hwnd, MCM_GETCURSEL, 0, (LPARAM)&cur))
@@ -13837,7 +16659,14 @@ inline LRESULT MonthCalendar_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [
         // *selected* date actually changes, avoiding duplicate onSelect
         // emissions.
         if (nm->hwndFrom == hwnd && nm->code == MCN_SELCHANGE) {
-            MonthCal_GetCurSel(hwnd, &value);
+            // Read the selection back in the mode the control is in.
+            // MonthCal_GetCurSel is ignored on a multi-select calendar, so
+            // using it there would leave `value` zeroed out — the model
+            // would lose the very selection the user just made.
+            SYSTEMTIME from{}, to{};
+            GetSelection(from, to);
+            value = from;
+            valueEnd = to;
             SelectEvent ev; ev.sender = this; ev.index = 0; onSelect.emit(ev);
             return 0;
         }
@@ -13848,7 +16677,7 @@ inline LRESULT MonthCalendar_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [
 // ───────────────────── Toolbar / Statusbar / Rebar / Pager / Animate ─────────────────────
 
 inline Size Toolbar_::OnMeasure(Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : std::max(100.0, available.w);
 
     // The height the toolbar's CONTENT needs.
@@ -13926,7 +16755,10 @@ inline void Toolbar_::EnsureButtonSize() {
     if (iconPx != wantIcon) {
         // The DPI changed (or the list was never built): re-render the
         // icons at the new size and rebuild the buttons that use them.
-        RebuildImageList();
+        //
+        // RebuildButtons() calls RebuildImageList() itself, so the list is
+        // NOT built here — doing it here as well built it twice on every
+        // DPI change (the second build throwing away the first list).
         RebuildButtons();
         return;
     }
@@ -14063,10 +16895,54 @@ inline void Toolbar_::RebuildButtons() {
         ::SendMessageW(hwnd, TB_ADDBUTTONS, (WPARAM)tbs.size(), (LPARAM)tbs.data());
     }
     ::SendMessageW(hwnd, TB_AUTOSIZE, 0, 0);
+    // The native row now matches the model — record that, so the next
+    // sync does not rebuild it for nothing. Every caller of this function
+    // has already updated the model, so the snapshot is taken here
+    // rather than at each call site.
+    buttonsPushed_ = Signature();
 }
 inline void Toolbar_::OnSync() {
     if (!hwnd) return;
     SyncPosAndEnable();
+    // TBSTYLE_LIST is a creation-time style bit, and it changes how the
+    // buttons are LAID OUT (the text moves from below the icon to beside
+    // it), so flipping it needs the buttons rebuilt afterwards.
+    //
+    // `textRightOfIcon` used to be a write-only field: assigning it
+    // after construction left the toolbar on the old layout.
+    {
+        const DWORD curStyle = detail::WindowStyle(hwnd);
+        const bool hasList = (curStyle & TBSTYLE_LIST) != 0;
+        if (hasList != textRightOfIcon) {
+            detail::ApplyStyleBits(hwnd, TBSTYLE_LIST,
+                                    textRightOfIcon ? TBSTYLE_LIST : 0);
+            // The existing buttons keep the OLD layout, so they have to
+            // be rebuilt for the new style to show.
+            RebuildButtons();
+        }
+    }
+    // Mirror the model's `buttons` into the native row.
+    //
+    // `buttons` is a PUBLIC vector, so it can be replaced wholesale, and
+    // the sync pass has to notice. It used to be a write-only field: the
+    // model said three buttons, the native row still showed the one
+    // from OnCreate.
+    //
+    // The push is a rebuild — the command ids are fixed at insert time,
+    // so a toolbar cannot be patched in place (see RebuildButtons).
+    //
+    // The trigger is "did the button set change since the last push" —
+    // the same rule the other list-like controls use. It matters because
+    // the SDK's OWN mutators (InsertButton / RemoveButton / the state
+    // setters) already update the native row and the model together;
+    // without the snapshot, every layout would rebuild the row.
+    {
+        const std::vector<ButtonSignature> sig = Signature();
+        if (sig != buttonsPushed_) {
+            RebuildButtons();
+            buttonsPushed_ = sig;
+        }
+    }
     // TB_AUTOSIZE re-lays-out the toolbar's buttons to fit the new
     // bounds. Without this, after a window resize the toolbar keeps
     // its old button-row size and leaves a blank row or clips.
@@ -14100,6 +16976,11 @@ inline LRESULT Toolbar_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM 
             if ((bs & (BTNS_CHECK | BTNS_CHECKGROUP)) != 0) {
                 buttons[idx].checked =
                     ::SendMessageW(hwnd, TB_ISBUTTONCHECKED, (WPARAM)CmdId(idx), 0) != 0;
+                // The model now matches the native row (the control
+                // toggled itself), so the snapshot has to follow —
+                // otherwise the next sync would see a "change" and
+                // rebuild the whole row, undoing the user's click.
+                buttonsPushed_ = Signature();
             }
             if (!buttons[idx].onClick.empty()) {
                 ClickEvent ev; ev.sender = this;
@@ -14133,7 +17014,7 @@ inline LRESULT Toolbar_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM 
 }
 
 inline Size Statusbar_::OnMeasure(Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : std::max(100.0, available.w);
     prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : 20.0;
     minW_ = prefW_; minH_ = prefH_;
@@ -14238,7 +17119,7 @@ inline void Statusbar_::OnSync() {
 }
 
 inline Size Rebar_::OnMeasure(Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : std::max(100.0, available.w);
     prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : 56.0;
     minW_ = prefW_; minH_ = prefH_;
@@ -14291,20 +17172,130 @@ inline void Rebar_::OnCreate(HWND parent, HINSTANCE hi) {
     }
 }
 
-// Insert the native bands for every band that does not have one yet.
+// Bring the native bands in line with the model.
 //
-// Split out of OnSync so it can also be called after a band is added at
-// runtime. `inserted_` counts the bands already handed to the native
-// control, so the loop only ever adds what is new and never re-inserts
-// an existing band (which would duplicate it).
-inline void Rebar_::InsertPendingBands() {
+// `bands` is a PUBLIC vector, so a caller can replace it wholesale. It
+// used to be a write-only field: `inserted_` only ever counted FORWARD,
+// so a replaced band list left the native rebar showing the OLD bands and
+// the new ones were never inserted at all.
+//
+// The native rebar can insert and delete bands but cannot REORDER them
+// and cannot change a band's child, so the sync is a diff:
+//
+//   * a band whose (title, child) is unchanged keeps its native band;
+//   * a band that is new is inserted;
+//   * a band that is gone is deleted;
+//   * a band that MOVED is deleted and re-inserted at its new index.
+//
+// The comparison is by (title, child): the title is what the gripper
+// shows, and the child is the band itself. The sizes are NOT part of the
+// identity, so changing a band's width does not throw the band away.
+inline void Rebar_::SyncBands() {
     if (!hwnd) return;
-    while (inserted_ < (int)bands.size()) {
-        RebarBand& band = bands[(size_t)inserted_];
-        ++inserted_;
+    const std::vector<BandSignature> sig = Signature();
+    const int nativeCount = (int)::SendMessageW(hwnd, RB_GETBANDCOUNT, 0, 0);
+    // Nothing to do when the model and the native control agree.
+    if (sig == bandsPushed_ && nativeCount == (int)bands.size()) return;
+
+    // The native band count is the starting point. It can be larger than
+    // the model's band count (a band was removed) or smaller (a band was
+    // added).
+    //
+    // Rebuild from the model, keeping the native bands that did not move.
+    //
+    // The simplest correct approach is to work out the longest common
+    // prefix and the longest common suffix of the pushed and the current
+    // signature lists, and rebuild only the middle. Everything outside the
+    // middle keeps its native band, so a band that did not change is never
+    // destroyed — and destroying it would destroy its CHILD WINDOW too,
+    // because the child is parented to the rebar.
+    size_t prefix = 0;
+    while (prefix < sig.size() && prefix < bandsPushed_.size() &&
+           sig[prefix] == bandsPushed_[prefix]) {
+        ++prefix;
+    }
+    size_t suffix = 0;
+    while (suffix < sig.size() - prefix &&
+           suffix < bandsPushed_.size() - prefix &&
+           sig[sig.size() - 1 - suffix] == bandsPushed_[bandsPushed_.size() - 1 - suffix]) {
+        ++suffix;
+    }
+    // The bands in the middle are gone: delete their native bands.
+    //
+    // The deletion runs from the BACK, so the index of a band that is still
+    // to be deleted does not shift when an earlier one goes. Going from the
+    // front deleted the WRONG bands: removing three native bands deleted
+    // the ones at indices 0, 1 and 2 of a SHRINKING list — which is the
+    // band at 0 twice and the band at 1 — leaving the last band in place.
+    //
+    // RB_DELETEBAND removes the BAND but leaves the band's CHILD WINDOW
+    // alone: the child is parented to the rebar, not to the band, so
+    // deleting the band does not destroy it. The window then survives as
+    // an orphan — still in the window tree, still on screen, floating over
+    // whatever replaced the band.
+    //
+    // So the removed children's windows are destroyed explicitly. They are
+    // recorded at the last push (bandChildWindows_), and only the ones
+    // that are still children of THIS rebar are destroyed (a handle can
+    // have been recycled by Windows, and destroying a recycled handle
+    // would take an unrelated window with it).
+    const int oldMiddle = (int)(bandsPushed_.size() - prefix - suffix);
+    for (int i = oldMiddle - 1; i >= 0; --i) {
+        const int at = (int)prefix + i;
+        if (at < (int)bandChildWindows_.size()) {
+            for (HWND wh : bandChildWindows_[(size_t)at]) {
+                if (!wh || !IsWindow(wh)) continue;
+                if (::GetParent(wh) != hwnd) continue;
+                ::DestroyWindow(wh);
+            }
+        }
+        if (at < nativeCount) {
+            ::SendMessageW(hwnd, RB_DELETEBAND, (WPARAM)at, 0);
+        }
+    }
+    // The recorded windows are re-indexed to follow the model: the
+    // unchanged prefix and suffix keep their records, the new middle gets
+    // fresh ones.
+    //
+    // (Rebuilding the whole vector instead would lose the records of the
+    // bands that did NOT change — and those are exactly the ones whose
+    // windows would then be orphaned when they are removed later.)
+    {
+        std::vector<std::vector<HWND>> nextWindows(bands.size());
+        for (size_t i = 0; i < prefix && i < bandChildWindows_.size(); ++i) {
+            nextWindows[i] = bandChildWindows_[i];
+        }
+        for (size_t i = 0; i < suffix; ++i) {
+            const size_t from = bandsPushed_.size() - suffix + i;
+            const size_t to   = sig.size() - suffix + i;
+            if (from < bandChildWindows_.size() && to < nextWindows.size()) {
+                nextWindows[to] = bandChildWindows_[from];
+            }
+        }
+        bandChildWindows_ = std::move(nextWindows);
+    }
+    // The bands in the middle are new: insert them at their place.
+    for (size_t i = prefix; i < sig.size() - suffix; ++i) {
+        RebarBand& band = bands[i];
+        // A band with no child still needs a native band (it is a spacer
+        // with a title), but REBARBANDINFO needs a child window to host.
+        // A band without a child is skipped — there is nothing to show.
         if (!band.child) continue;
         Widget* b = band.child.get();
-        if (!b->hwnd) continue;
+        if (!b->hwnd) {
+            // The child's window does not exist yet (the band was added
+            // after the rebar was created). Create it now, parented to the
+            // rebar — the same host OnCreate uses.
+            Application* app = detail::g_currentApp;
+            detail::CreateSubtree(b, hwnd, app ? app->hInst : nullptr);
+            if (!b->hwnd) continue;
+            // A window created here is a BLANK SLATE: no font, no
+            // event-forwarding subclass, no tooltip. The creation pass
+            // (createAll) applies those, but it only runs once, at
+            // WM_CREATE time — so a band child created later never got
+            // them. See the same note in detail::RefreshBodyWindows.
+            if (app) app->setupRecreatedWidget(b);
+        }
         REBARBANDINFO rb{}; rb.cbSize = sizeof(rb);
         rb.fMask = RBBIM_STYLE | RBBIM_CHILD | RBBIM_CHILDSIZE | RBBIM_SIZE | RBBIM_TEXT;
         rb.fStyle = RBBS_CHILDEDGE | RBBS_GRIPPERALWAYS;
@@ -14317,28 +17308,36 @@ inline void Rebar_::InsertPendingBands() {
         // like every other size in the SDK — so they are converted
         // on the way out. Passing the raw DIP value would make
         // every band half as wide on a 200%-DPI display.
-        rb.cxMinChild = detail::DipToPx(band.minWidth   > 0 ? band.minWidth   : 200);
-        rb.cyMinChild = detail::DipToPx(band.minHeight  > 0 ? band.minHeight  : 24);
-        rb.cx        = detail::DipToPx(band.initialCx  > 0 ? band.initialCx  : 400);
+        rb.cxMinChild = detail::DipToPx(band.minWidth  > 0 ? band.minWidth  : 200);
+        rb.cyMinChild = detail::DipToPx(band.minHeight > 0 ? band.minHeight : 24);
+        rb.cx        = detail::DipToPx(band.initialCx > 0 ? band.initialCx : 400);
         // Per-band title. If the user didn't set one, fall back to
         // "Band N" so it's still descriptive — never L"" which
         // RBS_UNDOC_CHEVRON-styles would render as an ugly blank
         // gripper.
         std::wstring titleText = band.title;
-        if (titleText.empty()) {
-            titleText = L"Band";
-        }
+        if (titleText.empty()) titleText = L"Band";
         rb.lpText = (LPWSTR)titleText.c_str();
-        ::SendMessageW(hwnd, RB_INSERTBAND, -1, (LPARAM)&rb);
+        ::SendMessageW(hwnd, RB_INSERTBAND, (WPARAM)(INT_PTR)i, (LPARAM)&rb);
+        // Record the windows the band's child owns, so they can be
+        // destroyed when the band is removed.
+        bandChildWindows_[i].clear();
+        detail::CollectSubtreeWindows(b, bandChildWindows_[i]);
     }
+    bandsPushed_ = sig;
 }
 inline void Rebar_::OnSync() {
     SyncPosAndEnable();
     if (!hwnd) return;
+    // Bring the native bands in line with the model.
+    //
     // The bands go in here, not in OnCreate: by now the rebar has been
     // given its real size, which is what RB_INSERTBAND needs to accept a
     // band. See the note in OnCreate.
-    InsertPendingBands();
+    //
+    // This is also what makes `bands` (a PUBLIC vector) reach the native
+    // control when it is replaced wholesale.
+    SyncBands();
     SyncBandChildBounds();
 }
 
@@ -14399,14 +17398,20 @@ inline int Rebar_::AddBand(std::unique_ptr<Widget> child, const std::wstring& ti
         if (c && !c->hwnd) {
             Application* app = detail::g_currentApp;
             detail::CreateSubtree(c, hwnd, app ? app->hInst : nullptr);
+            // A window created here is a BLANK SLATE: no font, no
+            // event-forwarding subclass, no tooltip. The creation pass
+            // (createAll) applies those, but it only runs once, at
+            // WM_CREATE time — so a band child created later never got
+            // them. See the same note in detail::RefreshBodyWindows.
+            if (app && c->hwnd) app->setupRecreatedWidget(c);
         }
-        InsertPendingBands();
+        SyncBands();
     }
     return idx;
 }
 
 inline Size Pager_::OnMeasure(Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     prefW_ = std::max(100.0, available.w);
     prefH_ = 48;
     // Respect explicit fixedHeight / fixedWidth so callers can
@@ -14416,6 +17421,29 @@ inline Size Pager_::OnMeasure(Size available) {
     // scrollable viewport that never scrolls because the body fits).
     if (fixedWidthDip() > 0) prefW_ = fixedWidthDip();
     if (fixedHeightDip() > 0) prefH_ = fixedHeightDip();
+
+    // The CONTENT is measured here.
+    //
+    // It used to never be measured at all: the Pager reported a hard-coded
+    // 48-DIP height and the content was only ever ARRANGED (by
+    // Application::layoutRoot's body pass). So the content's own size was
+    // never known, and the pager's scroll position — which is derived from
+    // the content's measured extent (see SendPagerPos) — had nothing to
+    // report.
+    //
+    // The content is measured against the CONTENT box (the pager's own box
+    // minus its chrome), which is the box the body pass arranges it into.
+    if (content) {
+        // Measured through the shared helper, so the content is measured
+        // ONCE per box — the body-task pass in layoutRoot measures it
+        // again only if the box it is arranged into is different.
+        detail::MeasureBodyInBox(content.get(), { std::max(1.0, prefW_),
+                                                  std::max(1.0, prefH_) });
+        // The content's natural size is what the pager scrolls over. It is
+        // recorded on the widget so SendPagerPos can report it.
+        contentSize_ = Size{ content->prefW_, content->prefH_ };
+    }
+
     minW_ = prefW_; minH_ = prefH_;
     return { prefW_, prefH_ };
 }
@@ -14428,6 +17456,13 @@ inline void Pager_::OnCreate(HWND parent, HINSTANCE hi) {
     // messages they send it.
     detail::InstallNotifyForwarder(hwnd);
     detail::CreateSubtree(content.get(), hwnd, hi);
+    // Record the windows the content owns, so a content REPLACED at
+    // runtime can have its old windows destroyed. See
+    // detail::RefreshBodyWindows.
+    contentWindows_.body = content.get();
+    contentWindows_.host = hwnd;
+    contentWindows_.wins.clear();
+    detail::CollectSubtreeWindows(content.get(), contentWindows_.wins);
     // Tell the pager where the content is.
     //
     // A pager control does NOT show its child windows until it is given a
@@ -14505,12 +17540,52 @@ inline void Pager_::OnArrange(Rect final) {
 inline void Pager_::OnSync() {
     if (!hwnd) return;
     SyncPosAndEnable();
+    // PGS_HORZ / PGS_VERT is a creation-time style bit, and it decides
+    // which axis the pager scrolls on — so `horizontal` used to be a
+    // write-only field: assigning it after construction left the pager
+    // scrolling the way it was created.
+    //
+    // It CANNOT be pushed with a style rewrite: the pager control
+    // re-asserts its own style when it sees WM_STYLECHANGED, so the
+    // SetWindowLongW is silently undone. The only way to change the axis
+    // is to create the control again — see detail::RecreateWidget.
+    {
+        const DWORD cur = detail::WindowStyle(hwnd);
+        const bool isHorz = (cur & PGS_HORZ) != 0;
+        if (isHorz != horizontal) {
+            // The pager OWNS its content: the content widgets are children
+            // of the pager's window, so they die with it. Their stale
+            // HWNDs have to be cleared, or the creation path would skip
+            // them and the new pager would come up empty.
+            if (detail::RecreateWidget(*this, parentHwnd,
+                                        detail::g_currentApp ? detail::g_currentApp->hInst : nullptr,
+                                        [this] {
+                                            if (!content) return;
+                                            detail::WalkDeep(content.get(), [](Widget& cw) {
+                                                cw.hwnd = nullptr;
+                                            });
+                                        })) {
+                return;    // OnCreate rebuilt the content subtree
+            }
+            // The rebuild failed — fall through and keep the old window.
+        }
+    }
     // The content is NOT synced from here.
     //
     // WalkDeepSync (the OnSync walk) already descends into Pager::content,
     // so walking it here too ran every content widget's OnSync twice per
     // frame. The old comment claimed WalkDeep did not recurse into
     // `content`; it does — see detail::WalkDeep.
+    //
+    // Bring the content's windows in line with the content.
+    //
+    // `content` is a PUBLIC field, so it can be replaced at runtime. The
+    // creation pass only runs once, so a content assigned later has no
+    // native window at all and never appears; and the OLD content's
+    // windows survive the replacement as orphans, still on screen.
+    detail::RefreshBodyWindows(contentWindows_, content.get(), hwnd,
+                                detail::g_currentApp ? detail::g_currentApp->hInst : nullptr,
+                                this);
     //
     // Re-report the position: the pager decides whether its children are
     // visible from this message, so it has to be sent again whenever the
@@ -14519,7 +17594,7 @@ inline void Pager_::OnSync() {
 }
 
 inline Size Animate_::OnMeasure([[maybe_unused]] Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : 200;
     prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : 80;
     minW_ = prefW_; minH_ = prefH_;
@@ -14563,14 +17638,28 @@ inline void Animate_::OnSync() {
         // The new clip starts at frame 0, so the autoplay state has to be
         // re-asserted — otherwise a control that was autoplaying silently
         // stops after a path change.
+        if (autoPlay) { Animate_Play(hwnd, 0, -1, -1); playingApplied_ = true; }
+        else          { playingApplied_ = false; }
+    }
+    // `autoPlay` itself is a public, mutable field, and ACS_AUTOPLAY is a
+    // creation-time style bit with no message behind it — so flipping the
+    // field after construction left the control stopped.
+    //
+    // The style bit alone is not enough: ACS_AUTOPLAY tells the control to
+    // start when a clip is opened, but it does not start a clip that is
+    // already open. So the play/stop call has to follow the style change.
+    if (autoPlay != playingApplied_) {
+        detail::ApplyStyleBits(hwnd, ACS_AUTOPLAY, autoPlay ? ACS_AUTOPLAY : 0);
         if (autoPlay) Animate_Play(hwnd, 0, -1, -1);
+        else          Animate_Stop(hwnd);
+        playingApplied_ = autoPlay;
     }
 }
 
 // ───────────────────── RichEdit ─────────────────────
 
 inline Size RichEdit_::OnMeasure([[maybe_unused]] Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : 300;
     prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : 190;
     minW_ = prefW_; minH_ = prefH_;
@@ -14622,19 +17711,68 @@ hwnd = CreateWindowDip(WS_EX_CLIENTEDGE, cls, text.c_str(), style, bounds_, pare
 inline void RichEdit_::OnSync() {
     SyncPosAndEnable();
     if (!hwnd) return;
+    // Mirror model -> native text.
+    //
+    // This is the same mirror `Edit::OnSync` performs, with the same
+    // `applyingModel` guard: SetWindowTextW replaces the whole text and
+    // drops the caret, so a sync running mid-echo must not rewrite the
+    // control.
+    //
+    // Without this, `text` was write-only: assigning it after the widget
+    // existed left the native control showing the old text. Measured:
+    //
+    //     rich->text = L"hello rich";  sync
+    //     model "hello rich"   native ""
+    //
+    // The text goes out BEFORE the runs below: the run-application is
+    // keyed on the text length, so a changed text invalidates the cache
+    // and the runs are re-applied onto the new content.
+    if (!applyingModel) {
+        if (detail::WindowCaption(hwnd) != text) SetWindowTextW(hwnd, text.c_str());
+    }
+    // `readOnly` is part of the model too. ES_READONLY is a creation-time
+    // style bit that cannot be flipped with SetWindowLong, but
+    // EM_SETREADONLY toggles the same behaviour at runtime — the same
+    // push `Edit::OnSync` performs.
+    {
+        const LONG style = ::GetWindowLongW(hwnd, GWL_STYLE);
+        const bool nativeRO = (style & ES_READONLY) != 0;
+        if (nativeRO != readOnly) {
+            ::SendMessageW(hwnd, EM_SETREADONLY, readOnly ? TRUE : FALSE, 0);
+        }
+    }
     // Apply `runs` formatting. Until the control has a real non-zero size,
     // EM_SETCHARFORMAT against the empty/unparsed buffer silently no-ops
     // the b/i/u attributes — so we wait until bounds_ is settled.
     //
-    // Once applied, the runs stay correct as long as the text length has
-    // not changed. So we re-apply only on text-length change OR if we have
-    // never applied them; this is also correct when the user subsequently
-    // edits the text in-place via RichEdit's own UI (EN_CHANGE re-enters
-    // OnWin32Message and updates `text`, which is what bumps the length).
+    // The runs are re-applied when EITHER the model changed OR the text
+    // changed under them:
+    //
+    //   * the model changed — the caller reassigned `runs` (bold off, a new
+    //     underline, a different font). The old condition keyed on the text
+    //     length alone, so a formatting-only change was never pushed and
+    //     `runs` was a write-only field;
+    //   * the text changed — the user edited the control in place, which
+    //     bumps `text` (and its length) without touching `runs`.
     bool mustApplyRuns = bounds_.w > 0 && bounds_.h > 0
         && !runs.empty()
-        && (!runsApplied_ || runsAppliedForTextLen_ != text.size());
+        && (runs != runsPushed_ || runsAppliedForTextLen_ != text.size() || !runsApplied_);
     if (mustApplyRuns) {
+        // Clear the formatting of the whole text first, so the new runs are
+        // applied onto a clean base. Without this a run that shrank or lost
+        // its attributes would keep the old ones (a bold run that is now
+        // plain would stay bold).
+        if (runs != runsPushed_ && runsApplied_) {
+            CHARRANGE whole{ 0, (LONG)text.size() };
+            ::SendMessageW(hwnd, EM_EXSETSEL, 0, (LPARAM)&whole);
+            CHARFORMAT2W clear{};
+            clear.cbSize = sizeof(clear);
+            clear.dwMask = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_FACE | CFM_SIZE;
+            clear.dwEffects = 0;
+            clear.yHeight = 0;
+            clear.szFaceName[0] = L'\0';
+            ::SendMessageW(hwnd, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&clear);
+        }
         for (const auto& r : runs) {
             if (r.end <= r.start) continue;
             int s = std::max(0, r.start);
@@ -14657,6 +17795,7 @@ inline void RichEdit_::OnSync() {
             ::SendMessageW(hwnd, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
         }
         ::SendMessageW(hwnd, EM_SETSEL, 0, 0);
+        runsPushed_ = runs;
         runsApplied_ = true;
         runsAppliedForTextLen_ = text.size();
     }
@@ -14713,7 +17852,7 @@ inline LRESULT RichEdit_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM
 // ───────────────────── MenuBar ─────────────────────
 
 inline Size MenuBar_::OnMeasure(Size available) {
-    growX_ = 0; growY_ = 0;
+    applyDefaultGrow(0, 0);
     prefW_ = std::max(100.0, available.w);
     prefH_ = 0;
     minW_ = prefW_; minH_ = 0;
@@ -14721,6 +17860,32 @@ inline Size MenuBar_::OnMeasure(Size available) {
 }
 inline void MenuBar_::OnArrange(Rect final) { bounds_ = final; }
 inline void MenuBar_::OnCreate(HWND parent, [[maybe_unused]] HINSTANCE hi) {
+    // The menu lives on the TOP-LEVEL window, not on a child control, so
+    // the MenuBar widget itself has no HWND of its own.
+    //
+    // `menuParent_` records where the menu was installed, so a later
+    // rebuild can put it back in the same place.
+    menuParent_ = parent;
+    RebuildMenu();
+    menuSignature_ = Signature();
+}
+
+// Build the native menu from the model and install it.
+//
+// Split out of OnCreate so the SAME code can run again when the model
+// changes: `menus` is a public, mutable field, and the menu used to be
+// built exactly once, so assigning to it after construction did
+// nothing — a write-only field.
+void MenuBar_::RebuildMenu() {
+    if (!menuParent_) return;
+
+    // The old menu has to go first, or the window would keep showing it.
+    // DestroyMenu also destroys the popup submenus it owns.
+    if (HMENU old = ::GetMenu(menuParent_)) {
+        ::SetMenu(menuParent_, nullptr);
+        ::DestroyMenu(old);
+    }
+
     HMENU hMenu = CreateMenu();
     for (size_t i = 0; i < menus.size(); ++i) {
         HMENU hSub = CreatePopupMenu();
@@ -14743,10 +17908,28 @@ inline void MenuBar_::OnCreate(HWND parent, [[maybe_unused]] HINSTANCE hi) {
         }
         AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hSub, menus[i].text.c_str());
     }
-    SetMenu(parent, hMenu);
-    DrawMenuBar(parent);
+    ::SetMenu(menuParent_, hMenu);
+    ::DrawMenuBar(menuParent_);
 }
-inline void MenuBar_::OnSync() {}
+
+inline void MenuBar_::OnSync() {
+    // Rebuild the menu when the model changed.
+    //
+    // The model is compared by CONTENT, not by identity: the caller
+    // usually assigns a fresh vector, so the same menu would look
+    // "changed" every pass and the menu would be rebuilt (and flicker)
+    // on every layout.
+    //
+    // The comparison covers the text of every menu and every item — the
+    // text is what the user sees, and what the id is derived from. The
+    // item SIGNALS are not compared: the handler lives in the caller's
+    // own closure, and the dispatch is by id, so the connection does not
+    // depend on the native menu object.
+    const MenuSignature sig = Signature();
+    if (sig == menuSignature_) return;
+    RebuildMenu();
+    menuSignature_ = sig;
+}
 
 // A handful of widgets declare OnWin32Message in gui.hpp without a
 // dedicated implementation here (they don't need to handle any custom

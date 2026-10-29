@@ -756,6 +756,12 @@ virtual void  OnArrange(Rect final);      // 写入 bounds_
 4. 收集容器 body 的 arrange 任务（`GroupBox` / `TabControl` / `Pager`），
    在最后统一执行——容器 body 的坐标是**容器本地**的。
 
+**每个子控件每个 pass 只测一次。** arrange pass 需要子控件的尺寸，但它
+**不再测一遍**——它复用 measure pass 缓存下来的那一份。两个 pass 给子
+控件的可用尺寸是不同的（measure 给"前面控件占掉之后剩下的"，arrange 给
+"整个盒子"），测两遍就会得到两个答案，而两个 pass 描述的将是两个不同
+的布局。详见 §4.8.1。
+
 ### 4.2 容器
 
 | 容器 | 行为 |
@@ -799,6 +805,27 @@ arrange，于是保留 2×2 的默认矩形——不可见、点不到，而和�
 网格**：measure 按请求的格子给行分配高度，arrange 却把控件放到了另一个
 格子——控件就落进一个高度为 0 的行里。共用一份解析结果消灭了这种分歧。
 
+`Grid` 的 measure 和 arrange **还共用同一份子控件测量结果**
+（`detail::ChildSizeCache`，见 §4.8.1）。两个 pass 都只测一次子控件，
+然后用**同一批数字**给轨道（track）分配尺寸。
+
+这一点特别重要，因为以前两个 pass 用的是**两个不同的数**：
+
+| pass | 种子来源 | 后果 |
+|---|---|---|
+| measure | 子控件的**首选**尺寸 | 轨道按内容高度分配 |
+| arrange | 子控件的**最小**尺寸（`minH_`） | 轨道按 0 分配 |
+
+`minH_` 对一个 `VStack` 来说是**故意**为 0 的（这样它才能被压缩），所以
+**格子里的 VStack 被分配到了 0 高度**——控件直接消失。
+
+而且 arrange pass 以前还会**再测一遍**子控件：measure pass 用的是网格
+**被提供**的盒子，arrange pass 用的是网格**实际拿到**的盒子。网格嵌在
+栈里时这两个数不同（栈给子控件的是"前面控件占掉之后剩下的高度"），于是
+一个"按给定高度的比例返回高度"的控件会得到两个答案。
+
+现在两个 pass 读的是同一份缓存，轨道尺寸和控件位置因此永远一致。
+
 容器 chrome 的度量值（GroupBox inset、TabControl body rect 等）是
 `detail::` 里的**单一常量**，measure / arrange / `layoutRoot` 三处读同一个值，
 不会各自漂移。
@@ -825,7 +852,52 @@ sync 包在一个 `BeginDeferWindowPos`/`EndDeferWindowPos` 批次里，为的�
 `OnAfterSync` 用的是完整 `WalkDeep`：可见性必须**每个控件都收到一次**，
 包括 ScrollView 的 body。
 
-### 4.4 `visible` 的唯一出口
+### 4.4 运行时替换 body 必须补一次 layout
+
+`GroupBox_::body`、`TabControl_::tabs[i].body`、`ScrollView_::body`、
+`Pager_::content` 都是**公开字段**，可以在运行时整体换掉。替换要发生两件事：
+
+1. 旧 body 的原生窗口要销毁（否则变成孤儿窗口，还留在屏幕上）；
+2. 新 body 的原生窗口要**创建**，并且要**排版**。
+
+第 1 件事由 `detail::RefreshBodyWindows()` 负责，它比对「当前 body」和
+「上次记录的 body」，不同就销毁旧窗口、创建新窗口。
+
+第 2 件事有个坑：**替换是在 sync pass 里发现的，而 layout pass 跑在
+sync pass 之前**。所以新 body 的窗口建出来了，可它自己**从来没被
+measure / arrange 过**——子控件停留在构造时的 bounds，也就是 `(0,0)`、
+没有尺寸。
+
+实测（GroupBox 运行时换 body，然后重新排版）：
+
+```
+新 label 的窗口：2x2，在容器的原点
+```
+
+窗口在、文本也对，但内容被压成角落里一个 2x2 的小点。
+
+修法是让 `syncAll()` 自己在发现「有 body 被替换」时**补跑一次 layout**：
+
+- `RefreshBodyWindows()` 发现替换时，把容器所在的**窗口**打上
+  `bodyNeedsLayout` 标志（打在窗口上而不是容器上，是因为 layout 是按窗口
+  做的，而且容器可能在下一趟之前就被销毁了）；
+- `syncAll()` 跑完一轮后检查这个标志：有就清掉标志、补一次
+  `layoutRoot()`，然后再 sync 一轮，把刚量好的 body 摆到位置上。
+
+`syncDepth_` 防止这个循环**嵌套增殖**：sync pass 本身可能触发另一次
+sync（TabControl 重建 strip 时会从 `OnSync` 里调 `relayout`），内层那次
+负责干活，外层这次不能再循环，否则两者相乘。轮数也有上限（4 轮），
+挡住「每次 sync 都换 body」这种病态模型。
+
+同样的道理，`GroupBox_::OnCreate()` 现在也会记录 body 的窗口
+（`bodyWindows_`）——其他三个容器一直都记，只有 GroupBox 漏了，导致它
+第一次 `OnSync` 时把「没换过」误判成「换过了」。
+
+还有第三件事：**新建的窗口得补上窗口自己的字体**。新建的原生窗口是
+张白纸（没有字体、没有消息转发子类、没有 tooltip），而 `createAll`
+只跑一次——运行期建出来的 body 拿不到那些设置。详见 §12.8。
+
+### 4.5 `visible` 的唯一出口
 
 `visible` 是 `Widget` 上的公开字段，语义是「下一次 sync pass 生效」。
 把标志推给原生窗口只有两条路，二者都汇到 `SyncOwnVisibility()`：
@@ -849,7 +921,7 @@ TabControl 在 `OnAfterSync` 里按「哪个页被选中」再覆盖一次，后
 
 ---
 
-### 4.5 尺寸约定
+### 4.6 尺寸约定
 
 - `fixedWidth` / `fixedHeight` 定义在 **基类 `Widget`** 上，所以每个控件
   （包括容器）都能用。只有一个真源。
@@ -865,7 +937,7 @@ TabControl 在 `OnAfterSync` 里按「哪个页被选中」再覆盖一次，后
   `OnArrange`）都必须经由这两个访问器读取尺寸，直接读裸字段会把两种
   单位混在一起，导致控件被缩放两次或一次都没缩放。
 
-### 4.6 伸缩
+### 4.7 伸缩
 
 `setFlexGrow(ratio)` / `setFlexGrowY(ratio)` 按**比例**分配剩余空间，
 所以 `1 : 3` 会让一个控件拿到约三倍。
@@ -882,7 +954,39 @@ extra = freeSpace * (child->growX_ / totalGrow);
  悄悄覆盖 `fixedWidth`——同一行里的两个滚动条都被撑满，然后盖住下面
 的内容。
 
-### 4.7 溢出收缩
+#### 调用方的伸缩提示**不能**被控件自己的测量覆盖
+
+每个控件的 `OnMeasure` 都会发布一个**自己的默认伸缩比**（`Button` 的
+`expandWidth`、`VStack` 的"占满宽度"）。这个默认值和**调用方的请求**是
+两回事，必须分开存：
+
+| 字段 | 含义 | 谁写 |
+|---|---|---|
+| `callerGrowX_` | 调用方要的（`setFlexGrow`） | 只有调用方 |
+| `defaultGrowX_` | 控件自己想要的 | `OnMeasure` |
+| `growX_` | **生效值** = 两者取大 | 布局引擎读这个 |
+
+以前每个 `OnMeasure` 开头都写 `growX_ = 0; growY_ = 0;`——那是控件
+**自己的默认值**（"我不想拉伸"），但它**无条件执行**，于是把调用方的
+`setFlexGrow(2)` 一起抹掉了。等到父容器的 arrange pass 读 `growX_`
+时，调用方的请求早就没了：控件拿不到任何剩余空间，而这次请求**无声
+无息地消失**，没有任何报错。
+
+实测：
+
+```cpp
+Label l; l.setFlexGrow(2.0);
+// 布局之后：
+l.growX_ == 0     // 请求被抹掉了
+```
+
+现在生效值是"调用方的请求"和"控件的默认"里**较大**的那个，所以：
+
+- 调用方说了 `setFlexGrow(2)` → 控件至少要 2 份；
+- 控件自己默认要 1 份（`expandWidth`）→ 仍然照旧生效；
+- 调用方没说话 → 用控件自己的默认值。
+
+### 4.8 溢出收缩
 
 容器的高度不够时，VStack 会分三轮收缩子控件：
 
@@ -893,7 +997,216 @@ extra = freeSpace * (child->growX_ / totalGrow);
 之所以要区分前两轮：几乎所有控件的 `OnMeasure` 都会设 `minH_ = prefH_`，
 所以"收缩到声明的最小值"其实是一个空池，什么也压不下去。
 
-### 4.8 ScrollView
+### 4.8.1 子控件只测一次：两个 pass 读同一份测量结果
+
+`VStack` / `HStack` / `Grid` 的子控件**每个布局 pass 只测一次**。
+
+容器有两个阶段：measure 问每个子控件"你想要多大"，arrange 给每个子控件
+最终矩形。arrange 需要子控件的尺寸（用来算收缩预算或轨道尺寸），最直接
+的做法是**再测一遍**。但两个 pass 给的是**不同的可用尺寸**：
+
+```
+VStack measure:  { availW, availH - totalFixedH }   <- 前面控件占掉之后剩下的
+VStack arrange:  { innerW, remaining }               <- 整个盒子
+```
+
+所以一个**相对于给定盒子定尺寸**的控件（按比例返回高度的、换行的）
+会得到**两个不同的答案**——而 arrange 的答案生效，因为它才是决定位置的
+那个。measure 的答案却是容器算自己首选尺寸时用的，于是两个 pass 描述
+的是**两个不同的布局**：
+
+```
+VStack 里两个"返回给定高度一半"的控件：
+
+  child 0: measure 拿到 365.0，arrange 拿到 365.0
+  child 1: measure 拿到 182.5，arrange 拿到 365.0   <- 两个答案不同
+```
+
+修复方式：**一份解，两个 pass 共读**。
+
+- `detail::ChildSizeCache` 缓存 measure pass 算出的子控件尺寸；
+  arrange pass 直接复用，不再测第二次。
+- 缓存同时记录**子控件指针**，所以子控件列表变了（运行时新增 / 替换）
+  时缓存自动作废——不会用一份过期的尺寸去回答一个新的子控件。
+- `HStack` 的换行模式更进一步：**换行位置**（哪几个控件在哪一行）
+  也由 measure pass 算好并缓存。arrange pass 如果自己重算，用的是
+  **arrange 后的宽度**——另一个数——于是可能在和 measure pass 不同的
+  地方断行，容器自己的首选高度（各行高度之和）描述的就不是它正在
+  显示的布局。
+- `Grid` 除了不重测，还必须让两个 pass 用**同一批数字**给轨道分配尺寸。
+  以前 measure pass 用子控件的**首选**尺寸，arrange pass 用子控件的
+  **最小**尺寸（`minH_`）——对 `VStack` 来说那个最小值是**故意**为 0 的
+  （好让栈能被压缩），于是**格子里的 VStack 被分配到了 0 高度**。
+  详见 §4.2。
+
+> 规律：**凡是"两个 pass 必须给出同一个答案"的地方，就只算一次，
+> 缓存下来给两个 pass 共读。** `Grid` 的单元格解析
+> （`detail::ResolveGridCells`）、`Grid` 的轨道尺寸
+> （`detail::GridSizer::Resolve`）、以及这里的子控件尺寸，都是同一条
+> 规律的三个实例。
+
+### 4.8.2 内边距属于容器，不属于内容盒
+
+所有带内边距的容器，**子控件住在"盒子减去内边距"的内容盒里**。
+measure pass 必须拿**内容盒**去量子控件，arrange pass 必须把子控件
+**放进内容盒**——两个 pass 用的是**同一个盒子**。
+
+以前 measure pass 拿的是**整个盒子**（内边距算在里面），arrange pass
+放的是**内容盒**，于是"相对于给定盒子定尺寸"的控件得到两个不同的答案：
+
+```
+VStack（左右各 12 DIP 内边距，盒子 200 宽）：
+  measure 给了子控件 200.0  ->  子控件量出 200.0
+  arrange 把子控件放进 176.0 ->  同一个子控件其实只占 176.0
+```
+
+这条契约覆盖 `VStack`、`HStack`（含换行模式）、`Grid`、`GroupBox`，
+以及所有带 body 的容器：
+
+| 容器 | 内容盒 |
+|---|---|
+| `VStack` / `HStack` | `w - paddingLeft - paddingRight` |
+| `Grid` | 同上 |
+| `GroupBox` | `w - 2 * kGroupBoxSideInset`，`h - kGroupBoxChrome` |
+| `TabControl` | `w - kTabBodyInsetL - kTabBodyInsetR`，`h - kTabBodyInsetT - kTabBodyInsetB` |
+| `Pager` | Pager 自己的盒子（内容铺满） |
+| `ScrollView` | 视口减去滚动条 gutter |
+
+`GroupBox` 和 `TabControl` 的内容盒有**专门的 helper**
+（`detail::GroupBoxBodyBox()` / `detail::TabBodyBox()`）——measure 和
+arrange 读的是同一个函数，两边不可能各自漂移。
+
+两处配套的修正：
+
+- **容器的首选尺寸要把内边距算回去。** 内容盒是 `w - padding`，
+  所以容器的首选宽度是"内容宽度 **+** 内边距"。少算内边距，父容器就会
+  把容器量小，里面的内容被挤掉。
+- **`HStack` 换行模式按内容盒断行。** 断行位置是内容宽度的函数，
+  而内容盒才是子控件真正住的地方。一个 200 DIP 宽、左右各 10 DIP
+  内边距的换行 `HStack`，内容盒只有 180 DIP；按 200 断行会把第四个
+  50 DIP 的子控件排到 x=160..210——**越过右内边距 20 DIP**。
+  而且容器自己的首选高度（各行高度之和）描述的是**一行**，
+  arrange 实际需要**两行**。
+
+> 规律：**容器负责内边距。measure 量内容盒，arrange 放内容盒，
+> 首选尺寸把内边距加回去。** 三者说的是同一个几何。
+
+#### 内边距只能减一次：`fixedWidth` 是**总**尺寸
+
+`fixedWidth` / `fixedHeight` 是容器的**总**尺寸（**含**内边距）。
+所以固定尺寸的容器，其内容盒是 `fixedWidth - paddingLeft - paddingRight`
+——内边距**只能减一次**。
+
+以前 `VStack` / `HStack` 的 measure pass 是这么写的：
+
+```cpp
+if (fixedWidthDip() > 0) availW = fixedWidthDip() - paddingLeft - paddingRight;
+...
+availW -= paddingLeft + paddingRight;      // 又减了一次
+```
+
+结果子控件被量到的盒子比 arrange pass 真正放进去的盒子**窄了 2 倍内边距**：
+
+```
+VStack（左右各 10 DIP 内边距，fixedWidth = 200）：
+  measure 给了子控件 160.0  ->  内容盒其实是 180.0
+```
+
+垂直方向同理（`fixedHeight` 的分支减了 `paddingTop + paddingBottom`，
+而子控件的高度预算又减了一次）。
+
+#### 固定尺寸的容器必须用**固定尺寸**去量子控件
+
+固定尺寸的容器最终会被 arrange 进那个固定盒子，所以它的子控件必须
+对着**那个盒子的内容盒**去量。拿"父容器给的尺寸"去量是错的：
+
+| 容器 | 以前（错） | 现在（对） |
+|---|---|---|
+| `Grid` | 用 offered 尺寸量子控件 | 用 `fixedWidth` 量子控件 |
+| `GroupBox` | 用 offered 尺寸量 body | 用 `fixedWidth` 量 body |
+| `TabControl` | 用 offered 尺寸量页面 body | 用 `fixedWidth` 量页面 body |
+| `ScrollView` | 用 offered 尺寸算视口和测量预算 | 用 `fixedWidth` 算视口和测量预算 |
+
+实测（固定 300 宽，父容器给 500 宽）：
+
+```
+GroupBox  body 被量到 472.0  ->  实际 body 盒只有 284.0
+TabControl body 被量到 484.0  ->  实际 body 盒只有 284.0
+ScrollView body 被量到 484.0  ->  实际视口只有 284.0
+```
+
+同样地，`TabControl` 的固定尺寸**不能**被父容器给的尺寸裁掉——
+`fixedWidth` 的语义是"就这个大小"，不是"最多这么大"。
+
+#### 换行模式的 `HStack` 也要按**内容高度**量子控件
+
+换行分支以前用整个高度去量子控件，不换行分支用内容高度——同一个函数
+里两条路径给出不同答案。两条路径现在统一用内容高度
+（`availH - paddingTop - paddingBottom`）。
+
+#### 容器的 body 要在**最终盒子**里再量一次
+
+上面这些规则都建立在"容器知道自己会被 arrange 进哪个盒子"的前提上。
+这个前提在**横轴**上不成立。
+
+容器的 `OnMeasure` 跑在它被 arrange **之前**，所以它知道的盒子是父容器
+**提供**的盒子——而提供��盒子不一定是它最终**拿到**的盒子：
+
+```
+VStack 会把子控件**拉满**自己的内容宽度，
+但它量子控件时给的是"提供的宽度"。
+
+GroupBox 在一个 300 宽的 VStack 里：
+  measure  拿到 body 盒 284.0 x 348.0   <- 用的是父容器提供的宽度
+  arrange  拿到 body 盒 284.0 x 174.0   <- 用的是它实际拿到的高度
+```
+
+两个 pass 因此描述了两个不同的布局，而"相对于给定盒子定尺寸"的
+body（按比例返回高度的、换行的）会得到**两个不同的答案**。
+
+修复方式：**body 的最终测量发生在 arrange 之后**，而且用的是它将要被
+放进去的那个矩形：
+
+| 容器 | 在哪里再量一次 |
+|---|---|
+| `GroupBox` | `GroupBox_::OnArrange`（它自己安排 body） |
+| `TabControl` / `Pager` | `Application::layoutRoot` 的 body 任务 pass |
+
+这不是"重复测量"——两次测量的**输入不同**：第一次对着临时盒子
+（用来算出容器自己该多大），第二次对着最终盒子（就是屏幕上那个）。
+最终的那次赢，因为它才是布局用的那个。
+
+> 规律：**子控件按它**最终所在**的盒子来量。** 只有当容器在被 arrange
+> 之前就知道自己最终会被放进哪个盒子时（固定尺寸、单轴拉伸），它才能
+> 在 measure pass 里一次量对。
+
+#### 每个盒子只量一次
+
+两次测量的**盒子一样**时（容器的尺寸本来就已知，比如顶层的 `Pager`），
+第二次测量是多余的——那就是 §4.8.1 禁止的重复测量。
+
+所以 body 记录**它上次被量的盒子**，盒子相同就跳过。
+
+这个记录**只在一次 layout pass 内有效**：body 必须**每一趟**都重新量，
+因为它的**内容**可能变了（一个 Label 的文字、一个 ListView 的行数），
+而**盒子没变**。所以记录里带一个 layout pass 的代号，每趟 pass 代号加一。
+
+`detail::MeasureBodyInBox()` 是这条规则的**唯一实现**，所以 `GroupBox`
+和 `layoutRoot` 的 body 任务 pass 不可能对它有分歧。
+
+#### body 的矩形在**任务运行时**才算，不在收集时
+
+body 任务的矩形以前是在**收集**任务的时候算的，用的是容器当时的
+`bounds_`。但收集 pass 跑在容器的 `OnArrange` **之前**（`GroupBox`
+自己安排 body），所以那个矩形来自**上一帧**的 bounds——差一帧。
+
+首次布局时 bounds 还是 `(0,0,0,0)`，body 被放进一个零尺寸的矩形里，
+于是**第一帧不可见**，要等下一帧才出现。
+
+现在矩形在任务**运行时**从容器**最终**的 bounds 算出来，所以它永远和
+容器实际被 arrange 进去的盒子一致。
+
+### 4.9 ScrollView
 
 - `body` 是被滚动的内容，`viewport` 是一个普通的 `STATIC` 窗口，负责承载
   和裁剪 body 子控件。它**不是**滚动条。
@@ -952,7 +1265,7 @@ shrink pass 又**按 `contentW_`** 决定要不要压缩子控件。如果按视
 比视口还小 → 判定「没东西可滚」。`VStack` 返回的是 `{ minW_, prefH_ }`
 且 `minW_ = prefW_`，所以竖直方向没暴露；水平方向一测就现形。
 
-### 4.9 滚动条的配色
+### 4.10 滚动条的配色
 
 Win32 的 `SCROLLBAR` 类控件（不走 comctl32 主题化）**用 `WM_CTLCOLORSCROLLBAR`
 返回的刷子画轨道**，而滑块和两端的箭头按钮用系统按钮面色（`COLOR_BTNFACE`）。
@@ -1049,7 +1362,12 @@ struct Widget {
     Rect bounds_{};
     double minW_ = 0, minH_ = 0;
     double prefW_ = 0, prefH_ = 0;
-    double growX_ = 0, growY_ = 0;
+
+    // 伸缩提示：生效值 = 调用方的请求和控件自己的默认里较大的那个。
+    // 分开存是为了让控件的 OnMeasure 覆盖不到调用方的请求——见 4.7。
+    double growX_ = 0, growY_ = 0;         // 生效值（布局引擎读这个）
+    double defaultGrowX_ = 0, defaultGrowY_ = 0;  // 控件自己的默认
+    double callerGrowX_ = 0, callerGrowY_ = 0;    // 调用方的请求
 
     int  fixedWidth = 0, fixedHeight = 0;
 
@@ -1446,6 +1764,15 @@ PE 头是否仍然完整。
 | `Image` | `OnSync` 只调 `SyncPosAndEnable()` | `filePath` / `resourceName` 是只写字段：赋值并 sync 之后画面还是空的 |
 | `TabControl_` | `OnSync` 不推选中项 | `selectedIndex` 是只写字段：赋值后原生标签条不动，旧页的正文也还留在屏幕上 |
 | `Animate_` | `OnCreate` 读一次 `filePath` | 换路径后控件还在放**旧**动画 |
+| `Edit` | `OnSync` 只推 `text` | `placeholder` / `maxChars` / `readOnly` 是只写字段：赋值并 sync 之后提示横幅、原生长度上限、`ES_READONLY` 都不变 |
+| `RichEdit_` | `OnSync` 只应用 `runs` | `text` 是只写字段：赋值后原生控件仍显示旧文本（`runs` 的应用又以文本长度为键，文本不推上去则格式也无从谈起） |
+| `Slider` | `OnSync` 不推刻度频率 | `tickFreq` 是只写字段：赋值后原生轨道刻度密度不变（`TBM_GETTICFREQ` 不存在，所以要缓存已推的值来保持幂等） |
+| `Progress` | `OnCreate` 只在创建时设一次 marquee | `marquee` / `marqueeMs` 是只写字段：赋值后动画不启动，样式位 `PBS_MARQUEE` 也没装上 |
+| `IpAddress_` | `OnSync` 只调 `SyncPosAndEnable()` | 四个八位组从不进字段控件：模型是 `10.0.0.1`，第一个字段仍显示 `0` |
+| `Statusbar_` | 分区文本只在 `OnCreate` 落一次 | `parts[i].text` 是只写字段：赋值后状态栏仍显示旧文本 |
+| `GroupBox_` | 标题只在 `OnCreate` 落一次 | `title` 是只写字段：赋值后分组框标题不变 |
+| `ComboBox_` / `ListBox_` / `ListView_` | `OnSync` 只推选中项，条目只在 `OnCreate` 落一次 | `items` 是只写字段：直接赋值后原生控件里一条都没有（`CB_GETCOUNT` / `LB_GETCOUNT` / `LVM_GETITEMCOUNT` 都是 0） |
+| 各类控件的样式位 | `OnCreate` 把 `style` 拼好，之后再也不动 | `number` / `triState` / `primary` / `dropListOnly` / `multiSelect` / `noThumb` / `vertical` … 全是只写字段：赋值后原生控件的样式位不变（详见 §13.2） |
 
 正确的形态是**读回再比**：
 
@@ -1466,7 +1793,86 @@ SendMessageW(hwnd, MCM_SETCURSEL, 0, (LPARAM)&value);
 3. **setter 要同步模型**。`Clear()` 这种只发原生消息不改字段的写法，
    在「`OnSync` 会重推模型」的前提下必然被回滚。
 
-### 12.1 互斥的控件：推模型时要把整个组一起推
+### 12.1 集合字段：整体重建会丢掉选中态
+
+`items` 这类**集合**字段不能照搬标量字段的「读回再比」——它们是整张
+列表，不是单个值。两条路可选：
+
+- **整体重建**（`CB_RESETCONTENT` + 逐条 `CB_ADDSTRING`）：简单，但会
+  把原生控件的当前选中项一并清掉。于是「模型说选中第 2 项」这条在重建
+  之后就没有落地时机了——除非重建完再把模型的索引推回去。
+- **原地比对**：读回原生控件的条目，和模型逐条比；相同的前缀和后缀
+  原地不动，只把变了的那一段删掉重插。
+
+`ComboBox_` / `ListBox_` / `ListView_` 走第二条。理由不只是省事：
+重建会发出 `LVN_ITEMCHANGED`（ListView），通知处理会把「什么都没选中」
+回写成模型——`RemoveRow` 早就为这一条踩过坑（它显式压掉了通知）。
+原地比对把「重建」缩小成一次局部替换，选中态因此得以保留：
+改一个靠前的条目、往列表尾部追加一条，都不会让光标跑掉。
+
+这条有两个边界值得写下来：
+
+- **空值是合法状态**。`placeholder` 清空、`selectedIndex = -1`、
+  `marquee = false` 都得能推下去。守卫条件写成
+  `if (!placeholder.empty())` 之类的形式，会让「关掉提示」永远无法表达。
+
+### 12.2 集合字段：推送的触发条件是「模型变了」，不是「两边不一致」
+上面那条「原地比对」有个陷阱，踩过一次。
+
+比对的前提是**原生控件是模型的镜像**。它不是。有的 API **只改原生、
+不改模型**，而且这是它们的**语义**：
+
+| API | 改原生 | 改模型 | 语义 |
+|---|---|---|---|
+| `ComboBox_::Dir()` | 是 | 否 | 从磁盘填列表，`items` 保持为空 |
+| `ListView_::SortItems()` | 是 | 否 | 按比较函数重排原生行，模型顺序不动 |
+
+这两条都让「原生 ≠ 模型」成为**合法状态**。如果拿「两边不一致」
+当作推送条件，那么每次 layout 都会：
+
+- 把 `Dir()` 填进去的列表抹成空（`CB_GETCOUNT` 回到 0）；
+- 把 `SortItems()` 排好的序撤销。
+
+而且这种「不一致」每次 sync 都会被重新发现，于是**每帧重建一次**——
+代价（闪烁、丢选中态）比不做还糟。
+
+正确的触发条件是**「模型相对上次推送变了吗」**。所以每个控件留一份
+快照（`itemsPushed_`），推送完就更新它：
+
+```cpp
+if (items != itemsPushed_) {     // 模型变了 → 推
+    ...原地 diff...
+    itemsPushed_ = items;        // 记下这次推的是什么
+}
+```
+
+注意这份快照**不是**「原生控件的样子」。SDK 自己的 mutator
+（`AddItem` / `InsertItem` / `RemoveItem` / `Clear`）**同时**改模型和
+原生控件，所以它们之后模型和原生是一致的——快照过期了，下一次 sync
+重新比对，判定为「相同」，什么也不做。效果是对的，但多了一次无用
+的读回。要省掉它，可以给 mutator 也更新快照。
+
+#### `ListView` 的行变窄：快照是唯一的证据
+
+原生控件**不报告一行有几列**（没有 `LVM_GETSUBITEMCOUNT`）。所以
+「这一行的第三列还留着旧文本」这件事，从原生侧**读不出来**——比对
+只能看模型有的格子。一个从三格变两格的行，逐格比下来是「相同」的，
+多出来的那一列旧内容就永远留在控件里。
+
+证据只能来自模型侧：**这一行在上次推送时比现在宽**。快照正好有这个
+信息，于是比对前先查一句：
+
+```cpp
+if (i < itemsPushed_.size() &&
+    r.cells.size() < itemsPushed_[i].cells.size()) {
+    same = false;      // 变窄了 → 这一行必须重建
+}
+```
+
+代价是重建这一行（`DeleteItem` + 插入）会丢掉该行的其它状态——
+目前 SDK 的行上除了单元格没有别的状态，所以这个代价是零。
+
+### 12.3 互斥的控件：推模型时要把整个组一起推
 
 `Radio` 组的互斥是**原生控件的行为**，而且只在**用户点击**时发生：
 
@@ -1491,7 +1897,7 @@ A 已选中；程序改选 B
 实测（修复前）：`ra->checked = true; sync;` 然后
 `rb->checked = true; sync;` —— B 没有被选中。
 
-### 12.2 「模型说选中」和「用户点了」是两回事
+### 12.4 「模型说选中」和「用户点了」是两回事
 
 `Checkbox` 的 `OnSync` 既有推送（模型 → 控件）又有读回（控件 → 模型），
 读回的那一步会把模型**归一到屏幕**。这意味着：
@@ -1503,6 +1909,114 @@ A 已选中；程序改选 B
 
 两种情况都不产生反馈回路，因为 `BM_SETCHECK` 不发 `BN_CLICKED`，而读回
 只在状态**真的**变了时才回写绑定目标。
+
+### 12.5 「同一个控件，两套消息」——多选日历是这一类的典型
+
+`MonthCalendar` 的选区在**单选**和**多选**下要用**不同的消息**：
+
+| | `MCM_GETCURSEL` / `MCM_SETCURSEL` | `MCM_GETSELRANGE` / `MCM_SETSELRANGE` |
+|---|---|---|
+| 单选 | 正常 | **返回 0（无效）** |
+| 多选（`MCS_MULTISELECT`） | **恒失败 / 被静默忽略** | 正常 |
+
+实测：
+
+```text
+多选日历：GETCURSEL 恒返回 0，SETCURSEL 写进去毫无反应；
+          GETSELRANGE / SETSELRANGE 一切正常。
+单选日历：GETCURSEL / SETCURSEL 正常；SETSELRANGE 返回 0。
+```
+
+用错消息的后果不是「报错了」，而是**静默地什么都不发生**：
+
+- `OnCreate` 里发 `MCM_SETCURSEL` → 多选日历开出来是空的，
+  `Options{ .value = 某天 }` 变成了空操作；
+- `OnSync` 里用 `MCM_GETCURSEL` 读回再比较 → 永远读不到 →
+  **提前 return** → `value` 从此再也不会推下去；
+- `SetSelection()` 发 `MCM_SETCURSEL` → 多选模式下完全无效；
+- `MCN_SELCHANGE` 时用 `MonthCal_GetCurSel` 回写模型 → `value` 被写成
+  **全零**，用户刚点出来的选区从模型里消失了。
+
+所以 `MonthCalendar_` 的读写必须**先看 `multiSelect`** 再选消息，
+模型也要能表达一个**跨天**的区间：`value` 是起点，`valueEnd` 是终点
+（单选模式下 `valueEnd` 恒等于 `value`）。
+
+`MCM_SETSELRANGE` 的两个参数是**一对** `SYSTEMTIME`，而且两个 flag 是
+**互斥**的：只发 `GDTR_MIN` 会**清掉上界**，只发 `GDTR_MAX` 会清掉下界，
+两个都不发（flag 为 0）会**清掉整个区间**。所以「一端无界」必须用
+「只发对应的那一个 flag」来表达，而不是发一个全零的 `SYSTEMTIME`——
+后者让控件去 clamp 到 0 年，而 0 年是它表达不出来的。
+
+### 12.6 不是所有控件的样式位都能事后改写
+
+§13.2 说样式位可以事后改写，那句话有个前提：**控件得肯留下这个改动**。
+
+实测三类控件，三种结果：
+
+| 控件 | `SetWindowLongW` + `SWP_FRAMECHANGED` 之后 |
+|---|---|
+| `SCROLLBAR`（普通窗口类） | **留下**——`SBS_VERT` 改得动 |
+| `PROGRESS_CLASS` / `TRACKBAR_CLASS` | **留下**——`PBS_VERTICAL` / `TBS_VERT` 改得动 |
+| `SysDateTimePick32` / `SysMonthCal32` | **不留下**——控件在 `WM_STYLECHANGED` 里把自己的 style 重新写回去 |
+
+前两类的行为位（方向）在 `OnSync` 里改写 style 就行。后两类的
+**行为位**（`DTS_UPDOWN` / `DTS_SHOWNONE` / `DTS_RIGHTALIGN` /
+`MCS_MULTISELECT`）只能**重建控件**——`detail::RecreateWidget`。
+
+实测读回：
+
+```text
+SysMonthCal32：SetWindowLongW 之后 style 立刻变回原值，
+                连 SWP_FRAMECHANGED 都拦不住。
+ScrollBar   ：SetWindowLongW 之后 SBS_VERT 稳稳地留着。
+```
+
+### 12.7 「不是样式位」的东西不能靠改写 style 推
+
+`Edit::spin` 不是样式位——它是一个**子窗口**（`UPDOWN_CLASS`）。所以
+`spin = true` 之后光改 style 什么也不会发生，得**真的建那个子窗口**；
+`spin = false` 之后也得**真的销毁它**。
+
+`Edit::wantReturn`（`ES_WANTRETURN`）相反：它是纯**行为**位（Enter 是
+插入换行还是触发默认按钮），不影响控件几何，所以可以事后改写。
+
+而 `ES_MULTILINE` / `WS_VSCROLL` **不行**——它们改变控件的**高度**和
+滚动条，改了以后控件得重新测量、重新布局。这两个（以及 `Label::link`，
+它决定的是**窗口类**）是**创建期属性**，在文档里写明（§13.2）。
+
+### 12.8 新建的原生窗口是一张白纸
+
+`CreateWindowExW` 造出来的窗口**只有 Win32 自己知道的那点东西**：没有字体、
+没有消息转发子类、没有 tooltip、没有拖放目标。这些是 `createAll` 在窗口
+建好**之后**一条条补上去的。
+
+所以**每一条绕过 `createAll` 新建窗口的路径，都得自己补一遍**：
+
+| 路径 | 谁建的窗口 |
+|---|---|
+| `createAll` | 整棵树——字体、子类、tooltip、拖放都在这里 |
+| `detail::RecreateWidget` | 重建的控件（`SysDateTimePick32` / `SysMonthCal32` / `SysPager`） |
+| `detail::CreateSubtree` | 运行期替换的容器 body、运行期加的 rebar band |
+
+漏掉的后果实测有两个：
+
+```text
+重建 DateTimePicker 之前：字体 = 窗口自己的字体
+重建 DateTimePicker 之后：字体 = DEFAULT_GUI_FONT（系统 8pt _stock）
+
+运行期替换 GroupBox 的 body：新 Label 的字体 = NULL（完全没有字体）
+```
+
+第二个更隐蔽：**布局是拿窗口自己的字体去量的**，所以新 body 的框和框里
+的文字对不上——框是按 SDK 字体量的，文字却是用系统字体画的。
+
+补的办法统一走 `Application::setupRecreatedWidget`：它按 §12.8 的清单
+（字体、事件转发子类、tooltip、拖放）对**整棵子树**重新应用一遍，
+和 `createAll` 做的是同一件事。
+
+子树的**根**通常自己没有窗口（body 是 `VStack` 这种布局容器，它没有
+HWND），所以窗口是**顺着后代**找到的：`GetAncestor(cw.hwnd, GA_ROOT)`。
+
 
 
 
@@ -1547,6 +2061,92 @@ SDK 自己定义了一个 `TBSTATE_DISABLED = 0x04`，而 0x04 正是 `TBSTATE_E
 2. **不要自己造 Win32 常量。** 缺的常量（MinGW 的 `<commctrl.h>` 确实缺 `TBSTATE_CHECKED`）可以补，但补的值
    必须和 Win32 一致；造出一个「看起来对但其实是另一个常量」的值，比缺一个常量危险得多——
    缺常量会编译报错，撞常量会静默出错。
+
+### 13.1 MinGW 的常量不只是「缺」，它还会「错」
+
+上面两条讲的是**缺常量**。还有一种更隐蔽的形态：**MinGW 声明了这个常量，
+但值是错的**。
+
+`LVS_CHECKBOXES` 就是这样：
+
+| | 值 |
+|---|---|
+| 真实 Windows | `LVS_CHECKBOXES = 0x80` |
+| MinGW `<commctrl.h>` | **没有这个常量**；0x80 被标成了 `LVS_NOLABELWRAP` |
+
+SDK 于是自己补了一个 `#define LVS_CHECKBOXES 0x4`——而 **0x4 是
+`LVS_SINGLESEL`**。
+
+后果有两条，都不报错：
+
+1. **`checkboxes = true` 什么也没做。** 那个位在创建时已经作为
+   `LVS_SINGLESEL` 置上了，所以 OR 进去没有任何变化，控件从来不会出现
+   复选框。
+2. **任何重写窗口 style 的代码，只要掩码里带着 0x4，就会清掉单选位**，
+   把列表控件变成多选。这会改变控件报告选中变化的方式——原生选中变化
+   不再发信号，§3.6 的选择契约就破了。
+
+真正的复选框功能其实一直在**扩展 style** 里（`LVS_EX_CHECKBOXES`，
+值 0x4——注意它和错的那个 `LVS_CHECKBOXES` 完全是两回事）。修法是
+**删掉那个错误的常量定义**，复选框统一走扩展 style：
+
+```cpp
+// 扩展 style 有专门的开关消息，不需要重写窗口 style
+const DWORD curEx = ::SendMessageW(hwnd, LVM_GETEXTENDEDLISTVIEWSTYLE, 0, 0);
+if (((curEx & LVS_EX_CHECKBOXES) != 0) != checkboxes) {
+    ::SendMessageW(hwnd, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
+        (LPARAM)(curEx ^ LVS_EX_CHECKBOXES));
+}
+```
+
+教训再加一条：
+
+3. **补常量的值要用运行时行为验证，不要凭印象。** 这次的值是查出来的，
+   查法是「把候选值分别设上去，看控件的行为变不变」：0x80 让列表变成
+   多选，说明它是 `LVS_SINGLESEL`；0x80 之外的位则什么也没变。
+   **一个错误的常量值不会让程序崩溃，它只会让某个功能悄悄地不工作。**
+
+### 13.2 样式位是「创建期属性」，但可以事后改写
+
+样式位没有对应的消息，但也不是不能改——`SetWindowLong(GWL_STYLE)`
+加上 `SWP_FRAMECHANGED` 就能改。SDK 里有一批字段正是在 `OnCreate`
+里被写进 style 的，赋值给它们之后原本是**只写字段**：
+
+| 控件 | 字段 |
+|---|---|
+| `Edit` | `number` / `password` / `lower` / `upper` |
+| `Checkbox` | `triState` / `leftText` |
+| `Radio` | `leftText` |
+| `Button` | `primary` |
+| `ComboBox_` | `dropListOnly` / `simple` |
+| `ListBox_` | `multiSelect` |
+| `ListView_` | `editable` |
+| `TreeView_` | `editable` |
+| `Slider` | `noThumb` / `ticks` / `ticksTop` / `ticksBottom` |
+| `TabControl_` | `vertical` / `buttons` / `flatButtons` / `hotTrack` |
+| `Label` | `frame*` / `align` |
+
+改写样式位有两个坑：
+
+- **类型位要整体替换，不能 OR 进去。** `BS_AUTO3STATE` 是 0x11，
+  `BS_AUTOCHECKBOX` 是 0x03——两个位**重叠**，所以 `(style & 0x11) != 0`
+  这个判断在普通复选框上也是成立的（0x03 & 0x11 = 0x01 ≠ 0），
+  会给出**假的通过**。正确做法是把类型字段掩出来**精确比较**。
+  `CBS_DROPDOWN` 是 0x02 而 `CBS_DROPDOWNLIST` 是 0x03——后者**包含**
+  前者的位，同理。
+- **掩码不能越界。** `CBS_AUTOHSCROLL` 是 0x40，在类型字段（低 2 位）
+  之外；掩码写成 0x0F 就会把它清掉。
+
+`TabControl_` 是唯一的例外：`SWP_FRAMECHANGED` 会让它重跑
+`WM_NCCALCSIZE`，而 Windows 随后会**自动调整控件尺寸**去贴合标签条
+（实测：从请求的 (0,45) 1240x687 跳到 (6,68) 551x373）。所以那里
+只改 style 位、不带 `SWP_FRAMECHANGED`，改完再把布局给的矩形重新
+断言一遍。
+
+有些字段**不能**这样改，因为它们决定的是控件的**结构**而不是外观：
+`ES_MULTILINE` / `WS_VSCROLL` 改变控件的高度和滚动条，
+`Label.link` 决定用哪个**窗口类**（SysLink vs STATIC）——后者只能在
+重建控件时换。这类字段保持「创建期属性」，并在文档里写明。
 
 
 ## 14. 消息参数的形状
