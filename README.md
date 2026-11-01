@@ -1034,6 +1034,7 @@ powershell -ExecutionPolicy Bypass -File tools\make_assets.ps1
 | `tools/check_manifest.cpp` | reads an `.exe`'s RT_MANIFEST resource and reports whether it declares ComCtl32 v6 and Per-Monitor-V2 |
 | `tools/verify_manifest.cpp` | probes whether **the running process** got ComCtl32 v6 |
 | `tools/avinfo.cpp` | dumps an AVI's headers (frame rate, geometry, codec) |
+| `tools/strip_comments.cpp` | writes a comment-free, blank-line-free copy of a header that still compiles and behaves the same |
 | `tools/smoke.cpp` | launches a sample and reports whether its window and controls exist |
 | `tools/snap.cpp` | launches a sample and writes a PNG of its window |
 | `tools/snap.ps1` | the same, as a PowerShell script that can also crop and scale the capture |
@@ -1098,6 +1099,11 @@ symptom is "something is subtly wrong" rather than "it does not compile".
 run_probes.bat
 ```
 
+The probe list lives in `probe_list.txt` — one name per line. It is a file
+rather than a `set` variable because it is a long line, and a long `set`
+line is exactly the kind of thing `cmd` truncates. `run_probes_min.bat`
+reads the same file, so the two runners can never drift apart.
+
 | Probe | What it pins down |
 |---|---|
 | `probe_observable` | destroying an `Observable` from inside its own `notify()` must not read freed memory |
@@ -1156,6 +1162,7 @@ run_probes.bat
 | `probe_sync_repaint_idempotent` | an unchanged tree paints nothing on a sync pass, and a changed caption, check state, alignment or size does paint |
 | `probe_sync_cache` | an unchanged tree neither repaints nor moves its controls, a changed layout does both, and the caption comparison is correct for a short and a long caption |
 | `probe_sync_bench` | measures an idempotent layout+sync pass (the numbers in DESIGN.md §16.40 come from it) |
+| `probe_strip_comments` | the comment stripper's edge cases: a `//` inside a string literal, a `/*` inside a string, a division that is not a comment, a raw string that spans lines, a `#if` block's nesting |
 
 The probes are built with `-D_GLIBCXX_ASSERTIONS`, so an out-of-bounds
 `std::vector` access aborts instead of silently corrupting the heap.
@@ -1242,6 +1249,53 @@ gui::detail::FlushDbgLog();  // make the log readable without exiting
 Lines are buffered and flushed in blocks, so enabling tracing is far cheaper
 than writing one line per child, but it is still real I/O — leave it off in
 normal builds.
+
+### The stripped header
+
+`gui.hpp` carries a lot of prose: the reasoning behind a fix, the Win32
+behaviour that was measured, the alternatives that were rejected. That
+prose is worth keeping in the repository — but it is not worth shipping
+to a machine that only compiles the header.
+
+`build_min_header.bat` produces a **comment-free, blank-line-free copy**:
+
+```bat
+build_min_header.bat
+```
+
+The result is a drop-in replacement — same declarations, same behaviour,
+no comments and no empty lines:
+
+| | lines | bytes |
+|---|---|---|
+| `gui.hpp` | 24 686 | 1 215 185 |
+| `gui_min.hpp` | 10 990 | 440 112 |
+
+The stripper tokenizes the source rather than pattern-matching, so it
+knows the difference between a comment and a `//` inside a string
+literal, a `/` inside a division, or a `/*` inside a raw string. The
+preprocessor directives are copied verbatim, because the preprocessor
+does not understand `//` and an `#if`/`#endif` block has to keep its
+nesting.
+
+`run_probes_min.bat` builds and runs the whole probe suite against the
+stripped copy — the same 174 probes, the same checks, only a different
+`gui.hpp` on the include path. That is what makes the claim "the
+stripped header behaves identically" a tested one rather than a hopeful
+one.
+
+`gui_min.hpp` is a build artefact, so it is not checked in — run
+`build_min_header.bat` to produce it.
+
+**To use it**, drop it next to your project and include it under the same
+name, or include it directly:
+
+```cpp
+#include "gui_min.hpp"   // instead of "gui.hpp"
+```
+
+Nothing else changes — the namespace, the widget names and the whole API
+are identical.
 
 ## Design notes
 

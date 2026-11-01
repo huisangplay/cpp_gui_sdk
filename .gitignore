@@ -4,6 +4,11 @@
 *.obj
 *.pdb
 
+# The stripped header is a build artefact, not a source file.
+# Regenerate it with build_min_header.bat.
+gui_min.hpp
+_minbuild/
+
 # windres output from the resource probes (tools\probe_image_resource.rc)
 tools/*_res.o
 
