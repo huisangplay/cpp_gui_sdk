@@ -1,4 +1,4 @@
-﻿// gui.hpp — header-only modern C++ Win32 GUI SDK.
+// gui.hpp — header-only modern C++ Win32 GUI SDK.
 //
 // A single header containing both the public API and its implementation.
 //
@@ -117,7 +117,10 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <cwchar>
+#include <cwctype>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -505,6 +508,89 @@ namespace detail {
         return sel;
     }
 
+    // Is this list box in multi-select mode, as the NATIVE control sees it?
+    //
+    // The STYLE bit is the authority, not the SDK's `multiSelect` field:
+    // LBS_EXTENDEDSEL is a creation-time bit, and the field can be out of
+    // step with the native style for a moment (the field is set first, the
+    // style is rewritten on the next sync pass). Asking the window which
+    // mode it is in keeps the message choice and the control's actual
+    // behaviour in step — a message that is valid for one mode and fails
+    // in the other is a silent bug.
+    inline bool ListBoxIsMulti(HWND hwnd) {
+        return hwnd && (::GetWindowLongW(hwnd, GWL_STYLE) & LBS_EXTENDEDSEL) != 0;
+    }
+
+    // Is a native list control's content the SAME as the model's?
+    //
+    // The collection widgets keep a snapshot of what was last pushed to
+    // the native control ("itemsPushed_"), and the sync pass uses it to
+    // decide whether there is anything to push. The SDK's own mutators
+    // advance that snapshot after they push their one item — but that is
+    // only correct when the native list was IN SYNC with the model
+    // beforehand.
+    //
+    // `items` is a PUBLIC vector, so a caller can assign it wholesale,
+    // and that assignment does NOT reach the native control (the next
+    // layout pass does that). So the native list can be stale when a
+    // mutator runs:
+    //
+    //     cb->items = { L"Apple", L"Banana" };   // model has 2, native has 0
+    //     cb->AddItem(L"Cherry");               // native gets "Cherry" -> 1
+    //     // the snapshot now claims {Apple, Banana, Cherry} == the model
+    //     // so the next sync pass sees "no change" and pushes NOTHING
+    //     // -> the native list stays [Cherry] FOREVER
+    //
+    // The snapshot LIES in that case, and no layout pass ever repairs it.
+    //
+    // So a mutator may only advance the snapshot when the native list
+    // really did match the model before the mutation. This helper answers
+    // that question.
+    //
+    // `getCount` / `getText` are the two native accessors, so the same
+    // helper serves the combo box (CB_*) and the list box (LB_*).
+    template <class CountFn, class TextFn>
+    inline bool NativeListMatchesModel(CountFn getCount, TextFn getText,
+                                       const std::vector<std::wstring>& model) {
+        const LRESULT n = getCount();
+        if (n < 0 || (size_t)n != model.size()) return false;
+        for (LRESULT i = 0; i < n; ++i) {
+            std::wstring s = getText((int)i);
+            if (s != model[(size_t)i]) return false;
+        }
+        return true;
+    }
+
+    // Put the CARET (the current item) of a list box on `index`.
+    //
+    // A multi-select list box IGNORES LB_SETCURSEL: the message FAILS
+    // (it returns LB_ERR) and the caret does not move at all. Measured:
+    //
+    //     LBS_EXTENDEDSEL, 3 items
+    //         LB_SETCURSEL 2      -> returns LB_ERR, LB_GETCURSEL still 0
+    //
+    // The caret of a multi-select list box is moved with LB_SETCARETINDEX
+    // instead, which is the documented message for it. The single-select
+    // control has the opposite problem: LB_SETCARETINDEX moves the caret
+    // but leaves the SELECTION alone (LB_GETCURSEL stays -1), so there the
+    // selection and the caret are the same thing and LB_SETCURSEL is the
+    // right message.
+    //
+    // Getting this wrong is invisible in the single-select case and
+    // breaks the multi-select case completely, so the choice is made
+    // here, once, instead of at every call site.
+    inline void SetListBoxCaret(HWND hwnd, int index) {
+        if (!hwnd) return;
+        if (ListBoxIsMulti(hwnd)) {
+            // The second parameter is the scroll flag: TRUE scrolls the
+            // caret into view. It is passed as MAKELPARAM(0, 1) because
+            // the message reads the HIGH word of lParam for the flag.
+            ::SendMessageW(hwnd, LB_SETCARETINDEX, (WPARAM)index, MAKELPARAM(0, 1));
+        } else {
+            ::SendMessageW(hwnd, LB_SETCURSEL, (WPARAM)index, 0);
+        }
+    }
+
     // A DIP rectangle converted to physical pixels, ready to be handed to
     // CreateWindowExW (which takes x, y, w, h as four separate ints).
     //
@@ -579,8 +665,38 @@ namespace detail {
 
     // True when the window's caption differs from `want` — i.e. when the
     // caller should write it. Uses the length-accurate read above.
+    //
+    // This is the ALLOCATION-FREE variant, and it is the one that runs on
+    // the sync hot path: every widget that owns a caption calls it once
+    // per sync pass, so a layout pass over an unchanged tree paid a heap
+    // allocation and a deallocation per widget — for a comparison that
+    // almost always answers "no change".
+    //
+    // The comparison is done in three steps, cheapest first:
+    //
+    //   1. The LENGTHS are compared. A different length is a different
+    //      caption, and this needs no read at all.
+    //   2. A short caption is read into a STACK buffer and compared with
+    //      memcmp. This covers every realistic caption — the vast majority
+    //      are well under the stack buffer's size.
+    //   3. A long caption falls back to the heap-allocating read, so
+    //      correctness never depends on the buffer's size.
     inline bool CaptionNeedsUpdate(HWND h, const std::wstring& want) {
-        return WindowCaption(h) != want;
+        if (!h) return !want.empty();
+        const int len = ::GetWindowTextLengthW(h);
+        if (len != (int)want.size()) return true;
+        if (len == 0) return false;
+        // Short captions: read into a stack buffer, no heap involved.
+        constexpr int kStack = 256;
+        if (len < kStack) {
+            wchar_t buf[kStack] = {};
+            const int got = ::GetWindowTextW(h, buf, kStack);
+            if (got != len) return true;
+            return ::memcmp(buf, want.data(), (size_t)len * sizeof(wchar_t)) != 0;
+        }
+        // Long captions: the heap path. Rare, and correct.
+        const std::wstring s = WindowCaption(h);
+        return s != want;
     }
 
     // The file paths carried by a DROPFILES payload.
@@ -693,8 +809,64 @@ enum Modifier : uint16_t {
 
 struct ClickEvent  { Widget* sender = nullptr; Point screenPos{}; uint16_t modifiers = 0; };
 struct ChangeEvent { Widget* sender = nullptr; };
-struct SelectEvent { Widget* sender = nullptr; int index = -1; int subIndex = -1; };
+struct SelectEvent { Widget* sender = nullptr; int index = -1; int subIndex = -1;
+                    // For the check-box signals (ListView::onItemCheck,
+                    // TreeView::onNodeCheck): the item's NEW check state.
+                    // Meaningless for the other selection signals.
+                    bool checked = false; };
 struct ScrollEvent { Widget* sender = nullptr; int value = 0; int code = 0; };
+
+// A key press.
+//
+// `vkey` is the Win32 virtual-key code (VK_*), so a handler can compare
+// it against the constants the platform already defines:
+//
+//     if (e.vkey == VK_ESCAPE) { /* ... */ }
+//
+// `char` is the UNICODE character the key produced, or 0 when the key
+// produces none (the function keys, the arrow keys, the modifier keys
+// themselves). It is what a text handler wants: `e.char` is the letter
+// the user actually typed, with the keyboard layout applied.
+//
+// `repeat` is 1 when the key is being auto-repeated (the user held it
+// down), 0 for a fresh press.
+//
+// The modifiers held at the moment of the key are in `modifiers`, with
+// the same values as every other event (see Modifier).
+struct KeyEvent {
+    Widget* sender = nullptr;
+    int  vkey = 0;
+    wchar_t ch = 0;
+    bool repeat = false;
+    uint16_t modifiers = 0;
+};
+
+// The mouse pointer entered or left a widget.
+//
+// `inside` is true for the ENTER and false for the LEAVE.
+//
+// `screenPos` is the pointer's position in SCREEN coordinates, the same
+// convention the click event uses.
+struct HoverEvent {
+    Widget* sender = nullptr;
+    Point screenPos{};
+    uint16_t modifiers = 0;
+    bool inside = false;
+};
+
+// A widget gained or lost the keyboard focus.
+//
+// `focused` is true when the widget GAINED the focus and false when it
+// lost it.
+//
+// `viaTab` says whether the focus change came from the keyboard (Tab /
+// Shift+Tab) or from the mouse. It is the difference between "the user
+// is tabbing through the form" and "the user clicked this field".
+struct FocusEvent {
+    Widget* sender = nullptr;
+    bool focused = false;
+    bool viaTab = false;
+};
 
 // Signal: one-to-many observer. connect() accepts any callable (lambda,
 // std::bind, or raw function pointer). emit() fires all handlers.
@@ -705,9 +877,16 @@ struct ScrollEvent { Widget* sender = nullptr; int value = 0; int code = 0; };
 // in-flight event) and the bounds are re-checked on every step (so a handler
 // that calls disconnect() and shrinks the vector ends the loop instead of
 // reading freed storage). Since disconnect() is all-or-nothing, there is no
-// case where surviving handlers shift down mid-loop. This removes one
-// allocation plus one std::function copy per handler from every click,
-// keystroke and scroll event.
+// case where surviving handlers shift down mid-loop.
+//
+// The callable itself is COPIED to a local before it is invoked, and that
+// copy is what the loop calls through — see the comment inside emit()
+// for the two ways the direct call ran off a destroyed object.
+//
+// The copy replaces the "one allocation plus one std::function copy per
+// handler" that the old comment described, and it costs nothing in the
+// common case: a handler usually captures a pointer or two, which fits
+// std::function's small-object buffer and does not allocate.
 template<class T> struct Signal {
     std::vector<std::function<void(const T&)>> handlers;
     template<class F> void connect(F&& f) {
@@ -717,7 +896,24 @@ template<class T> struct Signal {
         const size_t n = handlers.size();
         for (size_t i = 0; i < n; ++i) {
             if (i >= handlers.size()) break;   // cleared during dispatch
-            if (handlers[i]) handlers[i](ev);
+            if (!handlers[i]) continue;
+            // Call through a LOCAL copy of the callable: the handler may
+            // destroy or move the slot it is running through.
+            //
+            //   * `disconnect()` calls `handlers.clear()`, which DESTROYS
+            //     the very std::function whose operator() is on the stack —
+            //     the call would continue through a destroyed callable.
+            //   * `connect()` calls `emplace_back()`, which may REALLOCATE
+            //     the vector — the std::function reference the loop was
+            //     calling through would become dangling.
+            //
+            // The copy is cheap in practice: a handler usually captures a
+            // pointer or two, which fits std::function's small-object
+            // buffer and does not allocate. Observable::notify, which has
+            // to survive the same abuse, takes a whole-vector snapshot and
+            // pays one allocation per dispatch — this is strictly cheaper.
+            auto fn = handlers[i];
+            fn(ev);
         }
     }
     bool empty() const { return handlers.empty(); }
@@ -1048,6 +1244,122 @@ struct BodyWindowRecord {
 
 } // namespace detail
 
+// ───────────────────── Clipboard ─────────────────────
+//
+// The Windows clipboard, in the two forms an application actually wants:
+// text in and text out.
+//
+// The clipboard is a SHARED, GLOBAL resource: it belongs to the window
+// station and the desktop, not to the application. So the two calls that
+// matter are guarded:
+//
+//   * OpenClipboard can fail because ANOTHER application holds the
+//     clipboard open. The SDK retries a few times before giving up —
+//     the holder releases it in a moment, and a single failed attempt
+//     would make a copy command fail at random.
+//   * OpenClipboard must be paired with CloseClipboard on EVERY path,
+//     including the early returns — a leaked open clipboard blocks
+//     every other application on the desktop.
+//
+// The text is exchanged as CF_UNICODETEXT, which is what every modern
+// Windows application uses. The data is put on the clipboard as a
+// GLOBAL memory block whose ownership passes to the system — the
+// application must NOT free it.
+namespace Clipboard {
+    // How many times OpenClipboard is retried before giving up.
+    //
+    // Each attempt waits a little, so a clipboard held by another
+    // application for a moment does not fail the operation.
+    inline constexpr int kOpenRetries = 5;
+
+    // Open the clipboard, retrying a few times.
+    //
+    // Returns true when the clipboard is open — the caller MUST then
+    // call CloseClipboard.
+    inline bool Open() {
+        for (int attempt = 0; attempt < kOpenRetries; ++attempt) {
+            if (::OpenClipboard(nullptr)) return true;
+            // Another application holds the clipboard. Wait a little and
+            // try again.
+            ::Sleep(10);
+        }
+        return false;
+    }
+
+    // Put text on the clipboard. Returns true on success.
+    //
+    // An empty string CLEARS the clipboard's text — that is what a
+    // "cut" with nothing selected does, and it is what the platform
+    // does too.
+    inline bool SetText(const std::wstring& text) {
+        if (!Open()) return false;
+        bool ok = false;
+        if (::EmptyClipboard()) {
+            // An empty string CLEARS the clipboard: there is no text
+            // on the clipboard any more, so no format is registered
+            // and HasText() reports false.
+            if (text.empty()) {
+                ok = true;
+            } else {
+                // The data must be a MOVEABLE global memory block: the
+                // system takes ownership of it, and the application must
+                // not free it.
+                const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+                HGLOBAL hMem = ::GlobalAlloc(GMEM_MOVEABLE, bytes);
+                if (hMem) {
+                    void* p = ::GlobalLock(hMem);
+                    if (p) {
+                        ::memcpy(p, text.c_str(), bytes);
+                        ::GlobalUnlock(hMem);
+                        if (::SetClipboardData(CF_UNICODETEXT, hMem)) {
+                            // The system owns the memory now.
+                            ok = true;
+                        } else {
+                            // SetClipboardData failed, so the memory is
+                            // still ours to free.
+                            ::GlobalFree(hMem);
+                        }
+                    } else {
+                        ::GlobalFree(hMem);
+                    }
+                }
+            }
+        }
+        ::CloseClipboard();
+        return ok;
+    }
+
+    // Read text from the clipboard.
+    //
+    // Returns an empty string when the clipboard holds no text (or
+    // could not be opened) — the caller cannot tell "no text" from "the
+    // clipboard was busy", and neither is an error worth reporting.
+    inline std::wstring GetText() {
+        if (!Open()) return {};
+        std::wstring out;
+        if (::IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+            HANDLE hData = ::GetClipboardData(CF_UNICODETEXT);
+            if (hData) {
+                const wchar_t* p = (const wchar_t*)::GlobalLock(hData);
+                if (p) {
+                    out = p;
+                    ::GlobalUnlock(hData);
+                }
+            }
+        }
+        ::CloseClipboard();
+        return out;
+    }
+
+    // Is there text on the clipboard?
+    inline bool HasText() {
+        if (!Open()) return false;
+        const bool has = ::IsClipboardFormatAvailable(CF_UNICODETEXT) != FALSE;
+        ::CloseClipboard();
+        return has;
+    }
+}
+
 // ───────────────────── Widget base ─────────────────────
 //
 // All widgets are public-data aggregates for designated-initializer syntax,
@@ -1060,6 +1372,123 @@ struct BodyWindowRecord {
 // Children are stored as std::vector<std::unique_ptr<Widget>>; we expose
 // Add(...) helpers (variadic) for ergonomic construction.
 
+
+// One item of a menu.
+//
+// The plain form is a text and a click handler:
+//
+//     MenuItem{ L"Save", [](const ClickEvent&){ ... } }
+//
+// The flags add the states a native menu can be in:
+//
+//   * `checked`  — the item shows a check mark (or a radio dot, with
+//     `radio`).
+//   * `radio`    — the item's check mark is a RADIO dot, and the item
+//     belongs to a group: only one item of a group can be checked at a
+//     time, and picking one unchecks the others.
+//   * `disabled` — the item is greyed out and cannot be picked.
+//   * `separator`— the item is a horizontal rule, not a command. It has
+//     no text, no handler, and cannot be picked.
+struct MenuItem {
+    std::wstring text;
+    Signal<ClickEvent> onClick;
+    // The item shows a check mark.
+    bool checked = false;
+    // The check mark is a radio dot.
+    bool radio = false;
+    // The item is greyed out.
+    bool disabled = false;
+    // The item is a separator (a horizontal rule).
+    bool separator = false;
+
+    // A separator: no text, no handler, not disabled.
+    MenuItem() = default;
+    MenuItem(std::wstring t, Signal<ClickEvent> handler = {})
+        : text(std::move(t)), onClick(std::move(handler)) {}
+    // A checked item.
+    MenuItem(std::wstring t, bool isChecked, Signal<ClickEvent> handler = {})
+        : text(std::move(t)), onClick(std::move(handler)), checked(isChecked) {}
+};
+
+namespace detail {
+    // The size of a tab control's close button, in PHYSICAL pixels.
+    //
+    // The button is a small square X at the RIGHT of the tab, and it is
+    // the same size on every tab.
+    //
+    // The size is derived from the DPI, not from the tab's height: the
+    // tab strip's height depends on the font, and a button as tall as
+    // the tab would swallow the tab's whole right half — a click on the
+    // tab's text would have closed it.
+    inline int TabCloseButtonSize() {
+        // 10 DIPs at the current scale. At 96 DPI that is 10 pixels.
+        return std::max(6, DipToPx(10));
+    }
+
+    // Draw the close button (a small X) on a tab control's canvas.
+    //
+    // The tab control's own close-button support (TCS_EX_CLOSEBUTTON) is
+    // RESERVED BUT NOT IMPLEMENTED by Windows: the bit is accepted, the
+    // control stores it, and no X is ever drawn. Measured: a tab strip
+    // with the bit set and the Explorer theme applied rendered pixel for
+    // pixel like one without it.
+    //
+    // So the X is drawn here, by the SDK, over the tab's own rendering.
+    //
+    // `rect` is the button's square, in the DC's coordinates (the tab
+    // control's client coordinates).
+    inline void DrawTabCloseButton(HDC dc, const RECT& rect, COLORREF color) {
+        const int w = rect.right - rect.left;
+        const int h = rect.bottom - rect.top;
+        if (w <= 2 || h <= 2) return;
+        // The X is inset a little, so it does not touch the tab's border.
+        const int inset = std::max(1, (std::min(w, h)) / 6);
+        const int x1 = rect.left + inset;
+        const int y1 = rect.top + inset;
+        const int x2 = rect.right - inset - 1;
+        const int y2 = rect.bottom - inset - 1;
+        if (x2 <= x1 || y2 <= y1) return;
+        HPEN pen = ::CreatePen(PS_SOLID, std::max(1, DipToPx(1)), color);
+        if (!pen) return;
+        HGDIOBJ oldPen = ::SelectObject(dc, pen);
+        ::MoveToEx(dc, x1, y1, nullptr);
+        ::LineTo(dc, x2, y2);
+        ::MoveToEx(dc, x2, y1, nullptr);
+        ::LineTo(dc, x1, y2);
+        ::SelectObject(dc, oldPen);
+        ::DeleteObject(pen);
+    }
+}
+
+namespace detail {
+    // TCS_EX_CLOSEBUTTON — the tab control EXTENDED style bit that draws
+    // a small X on every tab.
+    //
+    // This is NOT a `TCS_*` style bit. It lives in the tab control's
+    // EXTENDED style, which is a separate word set with
+    // TCM_SETEXTENDEDSTYLE — and it is a Windows Vista+ feature.
+    //
+    // The old code called it `TCS_CLOSEBUTTON` and used the value
+    // 0x0001, which is WRONG on both counts:
+    //
+    //   * 0x0001 in the ordinary TCS_* style is TCS_SCROLLOPPOSITE —
+    //     "the scroll buttons are on the opposite side". So the SDK was
+    //     not drawing an X at all; it was silently flipping the tab
+    //     strip's scroll buttons.
+    //   * Even with the right value, an ordinary style bit does not
+    //     work: the X is only drawn when the EXTENDED style carries
+    //     TCS_EX_CLOSEBUTTON.
+    //
+    // The value is the one from the Windows SDK's own commctrl.h:
+    // TCS_EX_CLOSEBUTTON == 0x4. MinGW's header defines
+    // TCS_EX_FLATSEPARATORS (0x1) and TCS_EX_REGISTERDROP (0x2) but
+    // stops there, so the SDK spells this one out.
+    //
+    // NOTE: even with the bit set, Windows draws no X — the feature is
+    // reserved but not implemented. The SDK draws the button itself; see
+    // `detail::DrawTabCloseButton`.
+    inline constexpr DWORD kTcsExCloseButton = 0x0004;
+}
 struct Widget {
     // geometry / layout
     Rect bounds_{};
@@ -1118,6 +1547,38 @@ struct Widget {
     // the TabControl's own show/hide pass and made hidden tab bodies
     // flicker on each layout.
     bool visibleApplied_ = true;
+    // Tracks the rectangle that was last pushed down to the native HWND,
+    // in PIXELS (the space SetWindowPos works in).
+    //
+    // SetWindowPos to the position the window is already at is not free
+    // — it costs ~6.7 us — and SyncPosAndEnable() used to issue it for
+    // every widget on every sync pass. A layout pass over an unchanged
+    // tree therefore paid that cost for nothing.
+    //
+    // It starts INVALID (all -1) so the first sync always pushes the
+    // real rectangle: a freshly created window sits at (0,0) with an
+    // unknown size, and a cache that claimed otherwise would leave the
+    // control unmoved and unsized.
+    detail::RectPx posApplied_{ -1, -1, -1, -1 };
+    // False until the FIRST SyncPosAndEnable() has pushed a rectangle.
+    //
+    // A freshly created window sits at (0,0) with an unknown size, so a
+    // cache that claimed otherwise would leave the control unmoved and
+    // unsized. The sentinel values in `posApplied_` cannot express
+    // "never pushed" on their own — (0,0,0,0) is a legal rectangle.
+    bool posAppliedValid_ = false;
+    // True when the LAST SyncPosAndEnable() changed the window's SIZE (as
+    // opposed to only moving it).
+    //
+    // A size change is what makes the update region PARTIAL: the old
+    // client rectangle and the new one are different rectangles, and the
+    // union can leave pixels of the client area outside the region. Those
+    // pixels are never painted — the "hole" the full invalidate exists to
+    // prevent (see `detail::RepaintIfChanged`).
+    //
+    // A pure MOVE leaves the region empty (measured), so it does not need
+    // the full invalidate.
+    bool sizeChanged_ = false;
     bool enabled = true;
     std::wstring tooltip;
     int cursor = 0;  // OCR_* res index, e.g. IDC_HAND=32649; 0=default
@@ -1150,6 +1611,82 @@ struct Widget {
     // position. If the handler is empty the SDK still calls the standard
     // Edit/SysLink context-menu (Windows default).
     Signal<ClickEvent> onContextMenu;
+    // ── keyboard ────────────────────────────────────────────────────────
+    //
+    // The three keyboard signals are fired by the top-level window's
+    // dispatcher, which sees WM_KEYDOWN / WM_CHAR / WM_KEYUP for the
+    // focused child control.
+    //
+    // `onKeyDown` fires for the key going down. `onChar` fires for the
+    // CHARACTER the key produced — the letter, with the keyboard layout
+    // applied. `onKeyUp` fires for the key coming up.
+    //
+    // A handler that wants "the user pressed Enter" uses `onKeyDown` and
+    // tests `vkey`. A handler that wants "the user typed a" uses
+    // `onChar` and reads `ch`.
+    Signal<KeyEvent> onKeyDown;
+    Signal<KeyEvent> onChar;
+    Signal<KeyEvent> onKeyUp;
+    // ── focus ───────────────────────────────────────────────────────────
+    //
+    // Fired when the widget gains or loses the keyboard focus.
+    //
+    // The focus events are fired by the top-level window's dispatcher,
+    // which sees WM_SETFOCUS / WM_KILLFOCUS for the child control.
+    Signal<FocusEvent> onFocus;
+    Signal<FocusEvent> onBlur;
+    // ── mouse hover ─────────────────────────────────────────────────────
+    //
+    // Fired when the mouse pointer enters or leaves the widget.
+    //
+    // The control has to ask for these: WM_MOUSELEAVE is only delivered
+    // to a window that called TrackMouseEvent with TME_LEAVE, so the SDK
+    // asks for it on the widget's behalf the first time the pointer
+    // enters.
+    Signal<HoverEvent> onMouseEnter;
+    Signal<HoverEvent> onMouseLeave;
+    // ── the popup (context) menu ───────────────────────────────────────
+    //
+    // A right-click menu that appears where the user clicked.
+    //
+    // The menu is a MODEL, exactly like the menu bar's: a list of items,
+    // each with a text, a handler and a state. The SDK builds the native
+    // HMENU from it, shows it with TrackPopupMenu and dispatches the
+    // pick back to the item's handler.
+    //
+    // Before this existed, `onContextMenu` only REPORTED the right-click
+    // — the application had to build the menu and call TrackPopupMenu
+    // itself, with all the Win32 boilerplate that implies.
+    std::vector<MenuItem> contextMenu;
+    // Show the context menu at the given SCREEN position.
+    //
+    // The position is in screen coordinates, the same convention the
+    // click event uses — so a handler can pass `e.screenPos` straight
+    // through.
+    //
+    // The call is BLOCKING: it runs a modal loop until the user picks
+    // an item or dismisses the menu. The picked item's handler runs
+    // before the call returns.
+    //
+    // Returns the index of the item that was picked, or -1 when the menu
+    // was dismissed.
+    int ShowContextMenu(const Point& screenPos);
+
+    // ── the widget's own timer ──────────────────────────────────────────
+    //
+    // A timer that belongs to THIS widget: it fires every `intervalMs`
+    // milliseconds, and it is stopped automatically when the widget is
+    // destroyed.
+    //
+    // The automatic stop matters: a timer whose widget has been deleted
+    // would call a callback that dereferences freed memory on the next
+    // tick.
+    //
+    // The returned id identifies the timer; `StopTimer` takes it.
+    UINT_PTR SetTimer(UINT intervalMs, std::function<void()> callback);
+    // Stop one of this widget's timers.
+    bool StopTimer(UINT_PTR id);
+
     // When true, this widget's fixedWidth/fixedHeight are treated as
     // PHYSICAL pixels and do NOT participate in user-DIP scaling.
     // Default false keeps the usual user-DIP semantics.
@@ -1214,6 +1751,25 @@ struct Widget {
         growY_ = std::max(callerGrowY_, defaultGrowY_);
     }
 
+    // The measure step shared by the widgets that have a FIXED default
+    // size: a caller's `fixedWidth` / `fixedHeight` wins, otherwise the
+    // widget's own default applies.
+    //
+    // `Hotkey` and `DateTimePicker` both used to spell this out — and
+    // their two `OnMeasure` bodies were byte-identical, which is two
+    // chances to drift apart. The helper keeps them one implementation.
+    //
+    // The minimum size is the same as the preferred size: neither widget
+    // may be squeezed below the size its control needs to be usable.
+    Size measureFixedDefault(double defW, double defH) {
+        applyDefaultGrow(0, 0);
+        prefW_ = fixedWidthDip()  > 0 ? fixedWidthDip()  : defW;
+        prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : defH;
+        minW_ = prefW_;
+        minH_ = prefH_;
+        return { prefW_, prefH_ };
+    }
+
     // Apply the properties every widget understands.
     //
     // Called by each widget's `Options` constructor, so that
@@ -1247,6 +1803,14 @@ struct Widget {
     // owns this control?" without traversing the unique_ptr children
     // vector.
     HWND parentHwnd = nullptr;
+    // The WIDGET that owns this one, or null for a root.
+    //
+    // `parentHwnd` answers "which native window do I live in"; this
+    // answers "which widget am I a child of". It is what lets a widget
+    // find its SIBLINGS before any native window exists — `Radio` uses
+    // it to work out its radio group at construction time, when the
+    // group has no HWNDs to walk yet.
+    Widget* parentWidget_ = nullptr;
 
     // The native window this widget's CHILDREN must be parented to.
     //
@@ -1386,7 +1950,12 @@ struct Widget {
         }
         // The new child may need a native window of its own if this
         // container is already on screen — see detail::OnChildAdded.
-        if (added) detail::OnChildAdded(this, added);
+        if (added) {
+            // Record the parent so the child can find its siblings
+            // before any native window exists (see Radio).
+            added->parentWidget_ = this;
+            detail::OnChildAdded(this, added);
+        }
     }
     template<class W, class... Ws>
     Widget& Add(W&& w, Ws&&... ws) {
@@ -1403,6 +1972,9 @@ struct Widget {
         if (w) {
             Widget* added = w.get();
             children.push_back(std::move(w));
+            // Record the parent so the child can find its siblings
+            // before any native window exists (see Radio).
+            added->parentWidget_ = this;
             detail::OnChildAdded(this, added);
             detail::BeginBatch();
             detail::g_batchParent = this;
@@ -2128,6 +2700,52 @@ struct ScrollView_ : Widget {
     bool syncing_ = false;
     int  scrollX_ = 0, scrollY_ = 0;       // current scroll offset, DIPs
 
+    // The visibility state that was last pushed onto the two native
+    // windows.
+    //
+    // `ApplyVisible` is called from OnSync — i.e. on EVERY sync pass — and
+    // it used to issue an unconditional SetWindowPos(SWP_SHOWWINDOW /
+    // SWP_HIDEWINDOW) plus EnableWindow plus DragAcceptFiles for BOTH the
+    // viewport and the bar. A no-op SetWindowPos costs ~6.7 us, so an
+    // idempotent layout pass paid ~13 us per ScrollView for nothing.
+    //
+    // The cache is per-window: the viewport and the bar are separate
+    // HWNDs, and each has to be tracked on its own.
+    //
+    // Neither the VISIBILITY nor the ENABLED half of the cache is
+    // consulted — the native state is READ BACK instead (see
+    // ApplyVisible). Both are states that Win32 changes behind the
+    // widget's back:
+    //
+    //   * `WM_SETREDRAW TRUE` (which OnSync sends to the viewport)
+    //     RESURRECTS the WS_VISIBLE bit on a hidden window.
+    //   * `SBM_SETSCROLLINFO` (which OnSync sends to the bar) CLEARS
+    //     the WS_DISABLED bit.
+    //
+    // A cache would be a lie in both cases. The cache is only used for
+    // `acceptFiles`, which nothing else in the SDK changes behind the
+    // widget's back.
+    struct AppliedState {
+        bool valid = false;
+        bool acceptFiles = false;
+    };
+    AppliedState viewportApplied_;
+    AppliedState barApplied_;
+
+    // The rectangles that were last pushed onto the viewport and the bar.
+    //
+    // A no-op SetWindowPos costs ~6.7 us (measured), and the sync pass
+    // issued TWO of them per ScrollView on EVERY layout — so an unchanged
+    // scroll view paid ~13 us per frame for nothing.
+    //
+    // The rectangles are kept in PIXELS, the space SetWindowPos works in,
+    // so the comparison cannot drift from what was actually pushed. They
+    // start INVALID so the first sync always pushes the real rectangle.
+    detail::RectPx viewportPos_{};
+    bool viewportPosValid_ = false;
+    detail::RectPx barPos_{};
+    bool barPosValid_ = false;
+
     // Width of the standard vertical scrollbar in DIPs. Used to size the
     // viewport (which subtracts it from one axis) and the scrollbar
     // sibling. Centralised so OnMeasure / OnCreate / OnSync agree.
@@ -2230,6 +2848,19 @@ struct Button : Widget {
         bool primary = false;
         bool expandWidth = false;
         bool expandHeight = false;
+        // Bind the caption to a model, in the same expression that builds
+        // the button.
+        //
+        // The alternative is to call `bind()` after construction, which
+        // is two statements and leaves the widget briefly out of sync
+        // with the model. Here the binding is established by the
+        // constructor, so the button shows the model's value from the
+        // moment it exists.
+        //
+        // The binding OVERRIDES `text`: the model's value wins, because
+        // a bound widget's content is the model's business, not the
+        // caller's.
+        Observable<std::wstring>* bindText = nullptr;
     };
 
     Button() = default;
@@ -2239,6 +2870,11 @@ struct Button : Widget {
         primary = o.primary;
         expandWidth = o.expandWidth;
         expandHeight = o.expandHeight;
+        // The model owns the caption once the button is bound, so the
+        // constructor does not copy the model's value into `text` here —
+        // `bind()` does that, immediately, with the model's CURRENT
+        // value.
+        if (o.bindText) bind(o.bindText);
     }
 
     std::wstring text;
@@ -2255,7 +2891,18 @@ struct Button : Widget {
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
 
     // Set text + sync to HWND; safe to call before hwnd exists
-    void SetText(const std::wstring& s) { SetCaptionText(text, s); }
+    void SetText(const std::wstring& s) {
+        const bool changed = (text != s);
+        text = s;
+        // The model follows a programmatic change too — a bound model
+        // OWNS the caption, so a change made in code has to reach it. The
+        // same rule as `Slider::SetValue`.
+        if (changed && bindText) bindText->set_if_different(text);
+        if (hwnd) {
+            ::SetWindowTextW(hwnd, s.c_str());
+            requestRelayout();
+        }
+    }
     Button& bind(Observable<std::wstring>* obs) {
         bindText = obs;
         return static_cast<Button&>(Widget::bind<std::wstring>(obs,
@@ -2296,8 +2943,49 @@ struct TextEditBase : Widget {
     // is mid-echo must not rewrite the control either.
     bool applyingModel = false;
 
+    // The cue banner that was last pushed onto the native control.
+    //
+    // EM_SETCUEBANNER was sent on EVERY sync pass while the field was
+    // empty — a cross-process message round trip per frame, per empty
+    // Edit, for a banner that was already showing.
+    //
+    // The banner's lifetime is tied to the field's content, and Win32
+    // hides it as soon as the control has text — and it does not come
+    // back on its own when the text is cleared programmatically. So
+    // `cueBannerSuppressed_` records "the field moved off the banner's
+    // state since the banner was last asserted" — which is what makes
+    // the banner reappear.
+    std::wstring cueBannerApplied_;
+    bool cueBannerSuppressed_ = false;
+
     void SetText(const std::wstring& s) {
+        const bool changed = (text != s);
         text = s;
+        // The cue banner's lifetime is tied to the field's content, and a
+        // programmatic change moves the field off the banner's state in
+        // BOTH directions:
+        //
+        //   * the text became NON-empty -> Win32 hides the banner, and it
+        //     has to be re-asserted when the field is emptied again;
+        //   * the text became EMPTY -> the banner is eligible again, and
+        //     has to be re-asserted right away, or the user is left
+        //     staring at a blank box with no hint.
+        //
+        // Either way the next sync pass re-asserts it.
+        if (changed) cueBannerSuppressed_ = true;
+        // The model follows a programmatic change too — a bound model
+        // OWNS the text, so a change made in code has to reach it. The
+        // same rule as `Slider::SetValue`.
+        //
+        // This happens BEFORE the `applyingModel` check below, because
+        // the flag means "this value came FROM the model" — the model
+        // obviously already has it, so writing it back would be a no-op
+        // at best and a loop at worst.
+        if (changed && bindText && !applyingModel) {
+            applyingModel = true;
+            bindText->set_if_different(text);
+            applyingModel = false;
+        }
         if (!hwnd) return;
         // The value already IS what the control shows (it came from the
         // user typing, and we are echoing it back) — rewriting it would
@@ -2427,6 +3115,13 @@ struct Edit : TextEditBase {
         int minValue = 0;
         int maxValue = 100;
         bool expandWidth = false;
+        // Bind the text to a model, in the same expression that builds the
+        // edit.
+        //
+        // See `Button::Options::bindText` for the reasoning. For an Edit
+        // the binding is TWO-WAY: the model owns the text, and the edit
+        // writes the user's typing back into it.
+        Observable<std::wstring>* bindText = nullptr;
     };
 
     Edit() = default;
@@ -2446,6 +3141,9 @@ struct Edit : TextEditBase {
         minValue = o.minValue;
         maxValue = o.maxValue;
         expandWidth = o.expandWidth;
+        // The model owns the text once the edit is bound — `bind()`
+        // applies the model's CURRENT value immediately.
+        if (o.bindText) bind(o.bindText);
     }
 
     std::wstring placeholder;
@@ -2466,6 +3164,18 @@ struct Edit : TextEditBase {
     // idempotent — the same reason Slider caches `appliedTickFreq_`.
     int  spinRangeMin_ = 0, spinRangeMax_ = 0;
     bool spinRangeSet_ = false;
+    // The character limit as it was last pushed to the native control.
+    //
+    // EM_GETLIMITTEXT reports the limit, but it reports the CONTROL's
+    // default (30000) when no limit was ever set — and it reports the
+    // "unlimited" sentinel differently for a single-line and a
+    // multi-line field (0x7FFFFFFE vs 0xFFFFFFFF). So the applied value
+    // is CACHED here instead of read back: the cache holds exactly the
+    // model's intent, which is what the push is about.
+    //
+    // It starts at -1 ("nothing pushed yet") so the first sync pass
+    // pushes the limit even when the model says 0.
+    int  limitApplied_ = -1;
     const wchar_t* kind() const override { return L"Edit"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
@@ -2487,7 +3197,15 @@ struct Edit : TextEditBase {
     // affect the live HWND.
     void SetMaxLength(int max) {
         maxChars = (max < 0) ? 0 : max;
-        if (hwnd) ::SendMessageW(hwnd, EM_LIMITTEXT, maxChars, 0);
+        if (hwnd) {
+            // EM_LIMITTEXT with wParam == 0 lifts the cap (the control
+            // then reports 0x7FFFFFFE single-line / 0xFFFFFFFF
+            // multi-line). Sending 0 is therefore NOT a no-op — it is
+            // how "no limit" is expressed. Skipping it left the old cap
+            // frozen on the HWND.
+            ::SendMessageW(hwnd, EM_LIMITTEXT, (WPARAM)maxChars, 0);
+            limitApplied_ = maxChars;
+        }
     }
     void SetPasswordChar(wchar_t c) { if (hwnd) ::SendMessageW(hwnd, EM_SETPASSWORDCHAR, c, 0); }
     void HidePasswordChar() { SetPasswordChar(0); }
@@ -2526,6 +3244,28 @@ struct Label : Widget {
         bool frameEtchedVert = false;
         bool link = false;
         std::wstring linkUrl = {};
+        // Wrap the text at the width the layout gives the label.
+        //
+        // A plain STATIC control does NOT auto-wrap: it draws the string
+        // in ONE DrawText call and clips whatever does not fit (verified
+        // against a real STATIC: the same long string in a wide box and
+        // in a narrow box both painted exactly one row of text).
+        //
+        // So `wrap` makes the SDK break the text ITSELF, at word
+        // boundaries, and push the pre-broken text to the control - a
+        // STATIC honours an explicit "\r\n" as a line break (also
+        // verified), so the control then draws the lines the SDK chose.
+        //
+        // This keeps everything the native control already did - the
+        // icon, the frame style, the alignment and the hyperlink
+        // behaviour all keep working. An owner-drawn control would have
+        // had to re-implement all of them.
+        bool wrap = false;
+        // Bind the caption to a model, in the same expression that builds
+        // the label.
+        //
+        // See `Button::Options::bindText` for the reasoning.
+        Observable<std::wstring>* bindText = nullptr;
     };
 
     Label() = default;
@@ -2541,6 +3281,11 @@ struct Label : Widget {
         frameEtchedVert = o.frameEtchedVert;
         link = o.link;
         linkUrl = o.linkUrl;
+        wrap = o.wrap;
+        // The model owns the caption once the label is bound — `bind()`
+        // applies the model's CURRENT value immediately, so `text` must
+        // NOT be copied from the model here as well.
+        if (o.bindText) bind(o.bindText);
     }
 
     std::wstring text;
@@ -2553,7 +3298,61 @@ struct Label : Widget {
     bool frameEtchedVert = false;
     bool link = false;             // SS_NOTIFY
     std::wstring linkUrl;
+    // Wrap the text at the width the layout gives the label.
+    //
+    // See the comment on `Options::wrap` - the SDK breaks the text itself
+    // and pushes the pre-broken text, because the native STATIC does not
+    // auto-wrap.
+    bool wrap = false;
     Signal<ClickEvent> onClick;  // for SysLink
+    // The model this label is bound to.
+    //
+    // A Label is a READ-ONLY mirror: it shows what the model says and
+    // never writes back. The field exists so that `Label` has the SAME
+    // shape as `Edit` / `Button` / `ComboBox_`, which all carry a
+    // `bindText` pointer - a caller can therefore write the same code for
+    // every widget, and a generic helper can set the binding without
+    // caring which widget it is holding.
+    //
+    // `Label::bind` sets it, exactly like the other widgets' `bind` do.
+    // Nothing ever WRITES to it, because a label has no user input to
+    // write back.
+    Observable<std::wstring>* bindText = nullptr;
+    // The width the text was WRAPPED at during the last measure pass.
+    //
+    // The wrapped text is pushed to the native control by OnSync, which
+    // runs AFTER the arrange pass - so the label could work out the wrap
+    // width from its final `bounds_.w`. But the HEIGHT the measure pass
+    // computed came from wrapping at a possibly DIFFERENT width, and a
+    // mismatch between the two makes the label claim a height its own
+    // text does not need (a gap below it) or need more than it claims
+    // (the last line is clipped).
+    //
+    // So the measure pass records the width it used, and OnSync wraps at
+    // exactly that width. One resolution, read by both passes - the same
+    // rule the Grid and the stacks follow for their track sizes.
+    double wrapWidth_ = 0.0;
+    // The cached WRAPPING result.
+    //
+    // Breaking the text is expensive: a word split plus a text measurement
+    // per word. A sync pass over an unchanged tree paid all of it for
+    // every wrapping label, every frame - even though the result cannot
+    // have changed.
+    //
+    // The cache is keyed on BOTH the text and the width, so a resize or a
+    // model change invalidates it.
+    std::wstring wrapCacheText_;
+    std::wstring wrapCacheResult_;
+    double wrapCacheWidth_ = -1.0;
+    // The DPI scale the cached wrapping was computed at.
+    //
+    // `WrapText` measures the text in PIXELS and converts back to DIPs, so
+    // the result is scale-independent in principle — but the MEASURE FONT
+    // is per-window, and a window on a different monitor can have a
+    // slightly different metric set. The scale is part of the key so a
+    // DPI change always re-breaks the text.
+    double wrapCacheScale_ = -1.0;
+    bool wrapCacheValid_ = false;
     const wchar_t* kind() const override { return L"Label"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
@@ -2582,6 +3381,7 @@ struct Label : Widget {
         requestRelayout();
     }
     Label& bind(Observable<std::wstring>* obs) {
+        bindText = obs;
         return static_cast<Label&>(Widget::bind<std::wstring>(obs,
             [this](const std::wstring& s) { SetText(s); }));
     }
@@ -2688,6 +3488,13 @@ struct Checkbox : Widget {
         bool triState = false;
         bool leftText = false;
         int checkState = 0;
+        // Bind the checked state to a model, in the same expression that
+        // builds the checkbox.
+        //
+        // See `Button::Options::bindText` for the reasoning. The binding
+        // is TWO-WAY: the model owns the state, and the checkbox writes
+        // the user's click back into it.
+        Observable<bool>* bindValue = nullptr;
     };
 
     Checkbox() = default;
@@ -2698,6 +3505,9 @@ struct Checkbox : Widget {
         triState = o.triState;
         leftText = o.leftText;
         checkState = o.checkState;
+        // The model owns the state once the checkbox is bound — `bind()`
+        // applies the model's CURRENT value immediately.
+        if (o.bindValue) bind(o.bindValue);
     }
 
     std::wstring text;
@@ -2724,6 +3534,10 @@ struct Checkbox : Widget {
         checked = v;
         checkState = v ? 1 : 0;     // keep the state field in sync
         if (hwnd) ::SendMessageW(hwnd, BM_SETCHECK, v ? BST_CHECKED : BST_UNCHECKED, 0);
+        // The model follows a programmatic change too — a bound model
+        // OWNS the state, so a change made in code has to reach it.
+        // The same rule as `Slider::SetValue`.
+        if (bindValue) bindValue->set_if_different(v);
     }
     // Tristate setter. Pass 0 (unchecked), 1 (checked), or 2
     // (indeterminate — only effective when triState=true).
@@ -2737,6 +3551,13 @@ struct Checkbox : Widget {
         if (st == 2 && !triState) st = 0;
         checkState = st;
         checked = (checkState == 1);
+        // The model follows a programmatic change too — a bound model
+        // OWNS the state, so a change made in code has to reach it.
+        // The same rule as `Slider::SetValue`.
+        //
+        // An INDETERMINATE state maps to false in the bool binding, by
+        // the same convention the notification handler uses.
+        if (bindValue) bindValue->set_if_different(checked);
         if (!hwnd) return;
         WORD v = (checkState == 1 ? BST_CHECKED
                 : checkState == 2 ? BST_INDETERMINATE
@@ -2759,6 +3580,11 @@ struct Radio : Widget {
         bool checked = false;
         bool leftText = false;
         bool groupStart = false;
+        // Bind the checked state to a model, in the same expression that
+        // builds the radio.
+        //
+        // See `Button::Options::bindText` for the reasoning.
+        Observable<bool>* bindValue = nullptr;
     };
 
     Radio() = default;
@@ -2768,6 +3594,9 @@ struct Radio : Widget {
         checked = o.checked;
         leftText = o.leftText;
         groupStart = o.groupStart;
+        // The model owns the state once the radio is bound — `bind()`
+        // applies the model's CURRENT value immediately.
+        if (o.bindValue) bind(o.bindValue);
     }
 
     std::wstring text;
@@ -2797,9 +3626,43 @@ struct Radio : Widget {
     // disagreeing.
     void ClearSiblingsInGroup();
 
+    // Is this radio the START of its group?
+    //
+    // The group is the run of Radio siblings between WS_GROUP boundaries:
+    // a radio with `groupStart` starts a new group, and the group runs
+    // until the NEXT radio with `groupStart`. A run of radios with no
+    // `groupStart` at all is one implicit group — so the FIRST radio of
+    // such a run is its start.
+    //
+    // This is the SAME rule `ClearSiblingsInGroup` uses, so the tab stop
+    // and the mutual exclusion always agree about where a group begins.
+    //
+    // It matters for the keyboard: a radio group is ONE tab stop (Tab
+    // steps past the whole group, the arrow keys move inside it), so
+    // WS_TABSTOP goes on the group's start radio only.
+    bool IsGroupStart() const;
+
     void SetChecked(bool v) {
         checked = v;
         if (hwnd) ::SendMessageW(hwnd, BM_SETCHECK, v ? BST_CHECKED : BST_UNCHECKED, 0);
+        // Checking a radio clears the OTHER radios in its group — and
+        // that has to happen for a PROGRAMMATIC change too.
+        //
+        // Win32 only clears the siblings when the USER clicks the radio.
+        // BM_SETCHECK does not, so `rb->SetChecked(true)` left the
+        // sibling's native control still showing as selected:
+        //
+        //     ra->SetChecked(true); rb->SetChecked(true);
+        //     ra.checked == true   rb.checked == true   <- both!
+        //
+        // The screen showed two selected radios while the model claimed
+        // one. `ClearSiblingsInGroup` is the same helper the click path
+        // uses, so both paths now agree.
+        if (v) ClearSiblingsInGroup();
+        // The model follows a programmatic change too — a bound model
+        // OWNS the state, so a change made in code has to reach it.
+        // The same rule as `Slider::SetValue`.
+        if (bindValue) bindValue->set_if_different(v);
     }
     void SetText(const std::wstring& s) { SetCaptionText(text, s); }
     Radio& bind(Observable<bool>* obs) {
@@ -2819,6 +3682,24 @@ struct ComboBox_ : Widget {
         int selectedIndex = -1;
         bool dropListOnly = false;
         bool simple = false;
+        // Keep the drop list sorted.
+        //
+        // The native combo box sorts its OWN list (CBS_SORT) — the items
+        // are re-ordered by the control as they are added, and the
+        // control's list is what the user sees.
+        //
+        // This is a NATIVE behaviour, not a model one: the model keeps
+        // the caller's order, and the control keeps its own sorted copy.
+        // That is deliberate — the same reason `Dir()` fills the native
+        // list from the disk and leaves `items` alone.
+        bool sort = false;
+        // Bind the selected item's TEXT to a model, in the same expression
+        // that builds the combo box.
+        //
+        // See `Button::Options::bindText` for the reasoning. The binding
+        // is TWO-WAY: the model owns the selection's text, and the combo
+        // box writes the user's pick back into it.
+        Observable<std::wstring>* bindText = nullptr;
     };
 
     ComboBox_() = default;
@@ -2828,12 +3709,22 @@ struct ComboBox_ : Widget {
         selectedIndex = o.selectedIndex;
         dropListOnly = o.dropListOnly;
         simple = o.simple;
+        sort = o.sort;
+        // The model owns the selection once the combo box is bound —
+        // `bind()` applies the model's CURRENT value immediately.
+        if (o.bindText) bind(o.bindText);
     }
 
     std::vector<std::wstring> items;
     int selectedIndex = -1;
     bool dropListOnly = false;     // CBS_DROPDOWNLIST
     bool simple = false;           // CBS_SIMPLE
+    // Keep the native drop list sorted — CBS_SORT.
+    //
+    // The model's `items` keeps the caller's order; the CONTROL keeps
+    // its own sorted copy. The same split `Dir()` uses: the native
+    // list is allowed to differ from the model.
+    bool sort = false;
     // A snapshot of `items` as they were when the native list was last
     // pushed.
     //
@@ -2873,50 +3764,372 @@ struct ComboBox_ : Widget {
     void SetSelectedIndex(int i) {
         const bool valid = (i >= 0 && i < (int)items.size());
         selectedIndex = valid ? i : -1;
-        if (hwnd) ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)selectedIndex, 0);
+        // The native ROW that shows the model item — with CBS_SORT the
+        // two are different numbers, and selecting the model's index in
+        // the control would highlight the wrong item.
+        if (hwnd) {
+            const int row = NativeRowOfModelIndex(selectedIndex);
+            ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)row, 0);
+        }
+        // The model follows a programmatic change too — a bound model
+        // OWNS the selection, so a change made in code has to reach it.
+        // The same rule as `Slider::SetValue`.
+        //
+        // The combo binds a TEXT, not an index, so the model gets the
+        // selected item's caption — or the empty string when nothing is
+        // selected.
+        if (bindText) {
+            const std::wstring t =
+                (selectedIndex >= 0 && selectedIndex < (int)items.size())
+                    ? items[(size_t)selectedIndex] : std::wstring();
+            bindText->set_if_different(t);
+        }
     }
     // The currently selected index, or -1 when nothing is selected.
     //
     // Reads the NATIVE control when there is one, so the answer is what
     // the user actually sees. Before the control exists the model's value
     // is returned.
+    //
+    // The index is the MODEL's index, not the native row's — see
+    // ModelIndexOfNativeRow.
     int GetSelectedIndex() const {
-        return hwnd ? (int)::SendMessageW(hwnd, CB_GETCURSEL, 0, 0) : selectedIndex;
+        if (!hwnd) return selectedIndex;
+        return ModelIndexOfNativeRow((int)::SendMessageW(hwnd, CB_GETCURSEL, 0, 0));
     }
+
+    // Is the NATIVE drop list sorted?
+    //
+    // The STYLE BIT is the authority, not the SDK's `sort` field: CBS_SORT
+    // is a creation-time bit, so the field and the style can be out of
+    // step for a moment (the field is set first, the style is rewritten on
+    // the next sync pass). Asking the window which mode it is in keeps
+    // the index mapping and the control's actual behaviour in step — a
+    // mapping that is wrong in one direction names the wrong item, and one
+    // that is wrong in the other names nothing at all.
+    bool NativeIsSorted() const {
+        if (!hwnd) return sort;
+        return (::GetWindowLongW(hwnd, GWL_STYLE) & CBS_SORT) != 0;
+    }
+
+    // The MODEL's index of the item shown in native row `nativeRow`.
+    //
+    // With CBS_SORT the control keeps its OWN sorted copy of the list,
+    // so the native row order and the model's order are DIFFERENT.
+    // The user picks the third row of the drop list and the model has
+    // to say which ITEM that was — by the model's own index.
+    //
+    // Measured before the fix, with items = {Zebra, Apple, Mango} and
+    // sort = true (so the drop list reads Apple, Mango, Zebra):
+    //
+    //     the user picks the third row (Zebra)
+    //     model selectedIndex = 2      <- names Mango, not Zebra
+    //     the bound text      = ""     <- and the model says nothing at all
+    //
+    // The mapping is by TEXT, because the text is the only thing the two
+    // lists share. A row whose text is not in the model has no model
+    // index, and -1 is returned for it.
+    //
+    // Without the sort bit the two orders are the same, so the mapping
+    // is the identity — and this stays a plain index comparison.
+    int ModelIndexOfNativeRow(int nativeRow) const {
+        if (nativeRow < 0) return -1;
+        if (!hwnd || !NativeIsSorted()) {
+            return (nativeRow < (int)items.size()) ? nativeRow : -1;
+        }
+        // The sorted control's row text.
+        const LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)nativeRow, 0);
+        if (n < 0) return -1;
+        std::wstring rowText((size_t)n + 1, L'\0');
+        const LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT,
+                                            (WPARAM)nativeRow, (LPARAM)&rowText[0]);
+        if (got < 0) return -1;
+        rowText.resize((size_t)got);
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i] == rowText) return (int)i;
+        }
+        return -1;
+    }
+
+    // The NATIVE row that shows the model item at `modelIndex`.
+    //
+    // The mirror of ModelIndexOfNativeRow: the model names an ITEM, and
+    // the control has to be told which ROW shows it.
+    int NativeRowOfModelIndex(int modelIndex) const {
+        if (modelIndex < 0 || modelIndex >= (int)items.size()) return -1;
+        if (!hwnd || !NativeIsSorted()) return modelIndex;
+        for (LRESULT r = 0; r < ::SendMessageW(hwnd, CB_GETCOUNT, 0, 0); ++r) {
+            const LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)r, 0);
+            if (n < 0) continue;
+            std::wstring rowText((size_t)n + 1, L'\0');
+            const LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT,
+                                                (WPARAM)r, (LPARAM)&rowText[0]);
+            if (got < 0) continue;
+            rowText.resize((size_t)got);
+            if (rowText == items[(size_t)modelIndex]) return (int)r;
+        }
+        return -1;
+    }
+    // The NATIVE row whose text is `s`, or -1 when the native list does
+    // not hold that text.
+    //
+    // The index-based `NativeRowOfModelIndex` cannot answer this in two
+    // cases:
+    //
+    //   * the native list is STALE — it holds fewer rows than the model,
+    //     because a caller assigned `items` wholesale and the layout
+    //     pass has not pushed it yet. Then the model's index names a row
+    //     the control does not have, and `CB_SETCURSEL` on it fails
+    //     silently;
+    //   * the control is sorted, so the rows are in the control's order.
+    //
+    // Searching by TEXT answers both: it asks the control itself which
+    // row shows this caption.
+    int NativeRowOfText(const std::wstring& s) const {
+        if (!hwnd) return -1;
+        for (LRESULT r = 0; r < ::SendMessageW(hwnd, CB_GETCOUNT, 0, 0); ++r) {
+            const LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)r, 0);
+            if (n < 0) continue;
+            std::wstring rowText((size_t)n + 1, L'\0');
+            const LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT,
+                                                (WPARAM)r, (LPARAM)&rowText[0]);
+            if (got < 0) continue;
+            rowText.resize((size_t)got);
+            if (rowText == s) return (int)r;
+        }
+        return -1;
+    }
+    // Is the native drop list currently in sync with the model's items?
+    //
+    // The mutators advance the "items pushed" snapshot so the next sync
+    // pass does not re-splice the list. That is only correct when the
+    // native list really did match the model BEFORE the mutation — and
+    // `items` is a PUBLIC vector, so a caller can assign it wholesale
+    // without the native control learning about it until the next layout
+    // pass.
+    //
+    // See detail::NativeListMatchesModel for the whole story.
+    bool NativeListIsInSync() const {
+        if (!hwnd) return false;
+        return detail::NativeListMatchesModel(
+            [this]() { return ::SendMessageW(hwnd, CB_GETCOUNT, 0, 0); },
+            [this](int i) {
+                const LRESULT len = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)i, 0);
+                if (len < 0) return std::wstring();
+                std::wstring t((size_t)len + 1, L'\0');
+                const LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT,
+                                                   (WPARAM)i, (LPARAM)&t[0]);
+                if (got < 0) return std::wstring();
+                t.resize((size_t)got);
+                return t;
+            },
+            items);
+    }
+
       void AddItem(const std::wstring& s) {
+        // Was the native list in sync with the model BEFORE this item was
+        // added? That decides whether the snapshot may be advanced.
+        //
+        // The check has to happen BEFORE the model grows — otherwise the
+        // comparison is against a model that already holds the new item
+        // while the native list does not, and it would always say "no".
+        const bool wasInSync = NativeListIsInSync();
         items.push_back(s);
         if (hwnd) ::SendMessageW(hwnd, CB_ADDSTRING, 0, (LPARAM)s.c_str());
+        // The native list now matches the model, so the snapshot has to
+        // follow — otherwise the next sync pass sees "the model changed"
+        // and re-splices the list. Under CBS_SORT that splice re-inserted
+        // the items in the MODEL's order and undid the sort.
+        //
+        // But ONLY when the native list really did match the model before
+        // the call. `items` is a PUBLIC vector, so a caller can assign it
+        // wholesale — and that assignment does not reach the native
+        // control until the next layout pass. Advancing the snapshot
+        // blindly would then make it LIE: the snapshot would claim the
+        // native list holds everything while it holds one item, and no
+        // layout pass would ever repair it.
+        if (wasInSync) itemsPushed_ = items;
+        // A bound TEXT may have been waiting for this very item.
+        //
+        // The mutators do NOT trigger a layout pass, so `OnSync` — and
+        // with it `ApplyPendingText` — does not run here. Without this
+        // the model's request was lost: the bound callback only runs when
+        // the MODEL changes, and the model did not change when the item
+        // arrived. The model's text named an item that did not exist yet,
+        // and nothing ever re-tried.
+        ApplyPendingText();
     }
     void InsertItem(int i, const std::wstring& s) {
         if (i < 0) i = 0;
         if (i > (int)items.size()) i = (int)items.size();
+        // Was the native list in sync with the model BEFORE this item was
+        // added? — see AddItem.
+        const bool wasInSync = NativeListIsInSync();
         items.insert(items.begin() + i, s);
-        if (hwnd) ::SendMessageW(hwnd, CB_INSERTSTRING, (WPARAM)i, (LPARAM)s.c_str());
+        if (hwnd) {
+            // The native ROW the item goes into.
+            //
+            // With CBS_SORT the control keeps its own sorted copy, so the
+            // model's index and the native row are different numbers —
+            // pushing the model index straight into CB_INSERTSTRING put
+            // the new item in the wrong place.
+            //
+            // And with the sort bit on, CB_INSERTSTRING does NOT sort:
+            // the item lands at the row it was told to, and the control
+            // leaves it there. Measured (probe_combo_sort_sync2): with a
+            // sorted list of Apple, Bee, Mango, an InsertItem of "Cherry"
+            // at model index 0 left the drop list reading
+            // "Cherry, Apple, Bee, Mango" — the new item sat in front of
+            // everything, and the list was no longer sorted.
+            //
+            // CB_ADDSTRING is the message that sorts: the control places
+            // the item where its text belongs. So a sorted control is
+            // given the item through CB_ADDSTRING and the ROW does not
+            // matter at all.
+            //
+            // Without the sort bit the model's index IS the native row.
+            if (NativeIsSorted()) {
+                ::SendMessageW(hwnd, CB_ADDSTRING, 0, (LPARAM)s.c_str());
+            } else {
+                ::SendMessageW(hwnd, CB_INSERTSTRING, (WPARAM)i, (LPARAM)s.c_str());
+            }
+        }
+        // The native list now matches the model, so the snapshot has to
+        // follow — otherwise the next sync pass sees "the model changed"
+        // and re-splices the list. Under CBS_SORT that splice re-inserted
+        // the items in the MODEL's order and undid the sort.
+        //
+        // But ONLY when the native list really did match the model before
+        // the call — see AddItem for the whole story.
+        if (wasInSync) itemsPushed_ = items;
         selectedIndex = detail::ShiftSelectionAfterInsert(selectedIndex, i);
+        // The model follows the shift.
+        //
+        // Inserting an item at or before the selection moves the
+        // selection down one slot — the widget's index moved, so the
+        // bound model has to move with it. Without this the model kept
+        // the OLD index, and the next sync pass pushed it back into the
+        // widget — undoing the caller's change.
+        //
+        // The same rule as `Slider::SetValue`.
+        if (bindText) {
+            const std::wstring t =
+                (selectedIndex >= 0 && selectedIndex < (int)items.size())
+                    ? items[(size_t)selectedIndex] : std::wstring();
+            bindText->set_if_different(t);
+        }
+        // A bound TEXT may have been waiting for this very item — see
+        // AddItem above.
+        ApplyPendingText();
     }
     void RemoveItem(int i) {
         if (i < 0 || i >= (int)items.size()) return;
+        // The item being removed, BEFORE it leaves the model — the
+        // native row is found by its text.
+        const std::wstring removed = items[(size_t)i];
+        // Was the native list in sync with the model BEFORE the removal?
+        // — see AddItem.
+        const bool wasInSync = NativeListIsInSync();
         items.erase(items.begin() + i);
         selectedIndex = detail::ShiftSelectionAfterRemove(selectedIndex, i, (int)items.size());
         if (hwnd) {
-            ::SendMessageW(hwnd, CB_DELETESTRING, (WPARAM)i, 0);
+            // The native row to delete.
+            //
+            // With CBS_SORT the control keeps its own sorted copy, so the
+            // model's index and the native row are different numbers.
+            // Deleting the model index straight away removed the WRONG
+            // row — with items = {Zebra, Apple, Mango} and a sorted drop
+            // list of Apple, Mango, Zebra, `RemoveItem(0)` deleted
+            // "Apple" instead of "Zebra".
+            int row = i;
+            if (NativeIsSorted()) {
+                row = -1;
+                const int n = (int)::SendMessageW(hwnd, CB_GETCOUNT, 0, 0);
+                for (int r = 0; r < n; ++r) {
+                    const LRESULT len = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)r, 0);
+                    if (len < 0) continue;
+                    std::wstring t((size_t)len + 1, L'\0');
+                    ::SendMessageW(hwnd, CB_GETLBTEXT, (WPARAM)r, (LPARAM)(void*)t.data());
+                    t.resize((size_t)len);
+                    if (t == removed) { row = r; break; }
+                }
+                if (row < 0) row = 0;
+            }
+            ::SendMessageW(hwnd, CB_DELETESTRING, (WPARAM)row, 0);
             // Push the corrected selection back into the native control.
             // CB_DELETESTRING does not touch the selection, so without
             // this the combo and the model would disagree.
-            int want = (selectedIndex >= 0 && selectedIndex < (int)items.size())
+            const int want = (selectedIndex >= 0 && selectedIndex < (int)items.size())
                 ? selectedIndex : -1;
-            ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)want, 0);
+            ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)NativeRowOfModelIndex(want), 0);
+        }
+        // The native list now matches the model, so the snapshot has to
+        // follow — otherwise the next sync pass sees "the model changed"
+        // and re-splices the list. Under CBS_SORT that splice re-inserted
+        // the items in the MODEL's order and undid the sort.
+        //
+        // But ONLY when the native list really did match the model before
+        // the call — see AddItem for the whole story.
+        if (wasInSync) itemsPushed_ = items;
+        // The model follows the shift — see InsertItem above.
+        if (bindText) {
+            const std::wstring t =
+                (selectedIndex >= 0 && selectedIndex < (int)items.size())
+                    ? items[(size_t)selectedIndex] : std::wstring();
+            bindText->set_if_different(t);
         }
     }
     void Clear() {
+        // Was the native list in sync with the model BEFORE the clear?
+        // — see AddItem.
+        const bool wasInSync = NativeListIsInSync();
         items.clear();
         selectedIndex = -1;
         if (hwnd) ::SendMessageW(hwnd, CB_RESETCONTENT, 0, 0);
+        // The native list now matches the model — see AddItem above.
+        //
+        // But ONLY when it matched before the call: `CB_RESETCONTENT`
+        // empties the native list, so if the native list held something
+        // else (a `Dir()` listing, say), advancing the snapshot would
+        // make it lie.
+        if (wasInSync) itemsPushed_ = items;
+        // The model follows: there is nothing left, so nothing can be
+        // selected. See InsertItem above.
+        if (bindText) bindText->set_if_different(std::wstring());
     }
     // Find / select-by-text / dropdown state
+    //
+    // NOTE: FindString, FindStringExact and SelectString are thin
+    // wrappers over the native messages, so they answer with a NATIVE
+    // ROW index. With CBS_SORT the control keeps its own sorted copy of
+    // the list, and that index does NOT name the same item as the
+    // model's index — use ModelIndexOfNativeRow to convert it.
     int  FindString(const std::wstring& s, int start = -1) { return hwnd ? (int)::SendMessageW(hwnd, CB_FINDSTRING, (WPARAM)start, (LPARAM)s.c_str()) : -1; }
     int  FindStringExact(const std::wstring& s, int start = -1) { return hwnd ? (int)::SendMessageW(hwnd, CB_FINDSTRINGEXACT, (WPARAM)start, (LPARAM)s.c_str()) : -1; }
-    int  SelectString(const std::wstring& s, int start = -1) { return hwnd ? (int)::SendMessageW(hwnd, CB_SELECTSTRING, (WPARAM)start, (LPARAM)s.c_str()) : -1; }
+    // Select the first item that begins with `s`.
+    //
+    // CB_SELECTSTRING selects the item, so the bound model has to follow:
+    // a bound model OWNS the selection, so a change made in code has to
+    // reach it. The same rule as `Slider::SetValue`.
+    //
+    // The answer is a NATIVE ROW index — with CBS_SORT the control keeps
+    // its own sorted copy, so the row does not name the same item as the
+    // model's index (see ModelIndexOfNativeRow).
+    int  SelectString(const std::wstring& s, int start = -1) {
+        if (!hwnd) return -1;
+        const int hit = (int)::SendMessageW(hwnd, CB_SELECTSTRING, (WPARAM)start, (LPARAM)s.c_str());
+        if (hit == CB_ERR || hit < 0) return -1;
+        // The native ROW is not the model's index — the mapping goes by
+        // text, so the model names the ITEM the row shows.
+        selectedIndex = ModelIndexOfNativeRow(hit);
+        if (bindText) {
+            const std::wstring t =
+                (selectedIndex >= 0 && selectedIndex < (int)items.size())
+                    ? items[(size_t)selectedIndex] : std::wstring();
+            bindText->set_if_different(t);
+        }
+        return hit;
+    }
     bool IsDroppedDown() const { return hwnd ? (::SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) != 0) : false; }
     void ShowDropDown(bool show) { if (hwnd) ::SendMessageW(hwnd, CB_SHOWDROPDOWN, show ? TRUE : FALSE, 0); }
     int  GetItemCount() const { return hwnd ? (int)::SendMessageW(hwnd, CB_GETCOUNT, 0, 0) : 0; }
@@ -2947,7 +4160,17 @@ struct ComboBox_ : Widget {
                 for (size_t i = 0; i < items.size(); ++i) {
                     if (items[i] == s) {
                         selectedIndex = (int)i;
-                        if (hwnd) ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)i, 0);
+                        // The native ROW, not the model index — with
+                        // CBS_SORT the control's order is its own, and the
+                        // native list may be stale (the model's `items`
+                        // was assigned wholesale and the layout pass has
+                        // not pushed it yet). The row is found by its
+                        // TEXT, so both cases are answered.
+                        if (hwnd) {
+                            const int row = NativeRowOfText(s);
+                            if (row >= 0)
+                                ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)row, 0);
+                        }
                         return;
                     }
                 }
@@ -2955,6 +4178,66 @@ struct ComboBox_ : Widget {
                 selectedIndex = -1;
                 if (hwnd) ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)-1, 0);
             }));
+    }
+
+    // Apply a bound TEXT that could not be applied YET.
+    //
+    // The combo binds a TEXT, so the model's value names an ITEM by its
+    // caption — and the items may not have arrived yet. The binding
+    // promises that the value is applied as soon as it CAN be, so the
+    // text is DEFERRED, not dropped.
+    //
+    // The sibling widgets all promise this (see `ListBox_` /
+    // `ListView_` / `TabControl_` :: `ApplyPendingSelection`): the
+    // model's value can arrive before the rows do, and it must not be
+    // lost. The combo had no equivalent, so:
+    //
+    //     Observable<std::wstring> pick{ L"Cherry" };
+    //     cb->bind(&pick);                     // the model says "Cherry"
+    //     cb->items = { L"Apple", L"Banana" };  // ... and "Cherry" is not here
+    //     cb->items.push_back(L"Cherry");      // now it IS here
+    //     // -> the combo showed nothing selected, and nothing ever
+    //     //    applied the model's text.
+    //
+    // The bound callback only runs when the MODEL changes — and the model
+    // did not change when the items arrived, so nothing re-tried.
+    //
+    // A text that names NO item can never be applied, so the control
+    // shows "no selection" — but the MODEL keeps its text, because the
+    // items may still arrive. That is the same rule the other widgets
+    // follow: an un-appliable model value is the model's business, not
+    // the widget's.
+    void ApplyPendingText() {
+        if (!bindText) return;
+        // A REFERENCE, not a copy: `bindText->get()` returns a const ref
+        // into the Observable. The copy was a heap allocation on every
+        // sync pass of every bound combo box, for a string that almost
+        // always says "nothing to do".
+        const std::wstring& want = bindText->get();
+        if (want.empty()) return;
+        // Already showing it? Nothing to do.
+        if (selectedIndex >= 0 && selectedIndex < (int)items.size() &&
+            items[(size_t)selectedIndex] == want)
+            return;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i] != want) continue;
+            // The model's index names the ITEM; the native row names where
+            // the control shows it. The two are different numbers when the
+            // control is sorted, and the native row cannot be derived from
+            // the index at all when the native list is stale — so the row
+            // is found by its TEXT.
+            selectedIndex = (int)i;
+            if (hwnd) {
+                const int row = NativeRowOfText(want);
+                if (row >= 0)
+                    ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)row, 0);
+            }
+            return;
+        }
+        // The text names nothing (yet). The control shows no selection,
+        // but the model keeps its value — the items may still arrive.
+        selectedIndex = -1;
+        if (hwnd) ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)-1, 0);
     }
 };
 using ComboBox = ComboBox_;
@@ -2966,6 +4249,22 @@ struct ListBox_ : Widget {
         std::vector<std::wstring> items = {};
         int selectedIndex = -1;
         bool multiSelect = false;
+        // Bind the selected index to a model, in the same expression that
+        // builds the list box.
+        //
+        // See `Button::Options::bindText` for the reasoning. The binding
+        // is TWO-WAY: the model owns the selection, and the list box
+        // writes the user's pick back into it.
+        Observable<int>* bindValue = nullptr;
+        // Bind the whole selected SET to a model.
+        //
+        // `bindValue` binds the CARET index, which is one number and
+        // cannot describe a multi-select list box. This binds the set of
+        // selected indices, which can.
+        //
+        // The two are independent: `bindValue` says where the caret is,
+        // `bindSelection` says what is selected.
+        Observable<std::vector<int>>* bindSelection = nullptr;
     };
 
     ListBox_() = default;
@@ -2974,6 +4273,10 @@ struct ListBox_ : Widget {
         items = o.items;
         selectedIndex = o.selectedIndex;
         multiSelect = o.multiSelect;
+        // The model owns the selection once the list box is bound —
+        // `bind()` applies the model's CURRENT value immediately.
+        if (o.bindValue) bind(o.bindValue);
+        if (o.bindSelection) bindMulti(o.bindSelection);
     }
 
     std::vector<std::wstring> items;
@@ -2984,12 +4287,63 @@ struct ListBox_ : Widget {
     // not simply rebuilt from the model on every pass.
     std::vector<std::wstring> itemsPushed_;
     Signal<SelectEvent> onSelect;
+    // The model this list box is bound to.
+    //
+    // See `Slider::bindValue` for the reasoning — the field exists so
+    // that every value-bearing widget has the same shape.
+    Observable<int>* bindValue = nullptr;
+    // The model that holds the selected SET — see `bindMulti`.
+    //
+    // It is a SEPARATE observable from `bindValue` because the two
+    // answer different questions: the caret index ("where is the
+    // highlight") and the selected set ("what is ticked").
+    Observable<std::vector<int>>* bindSelection = nullptr;
     const wchar_t* kind() const override { return L"ListBox"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
+
+    // Bind the selected index to a model.
+    //
+    // The model owns the selection; the list box writes the user's pick
+    // back into it. A programmatic change (this method, or
+    // `SetSelectedIndex`) does NOT fire `onSelect` — see DESIGN.md §3.6:
+    // a programmatic change is not a user action.
+    ListBox_& bind(Observable<int>* obs) {
+        bindValue = obs;
+        return static_cast<ListBox_&>(Widget::bind<int>(obs,
+            [this](const int& v) {
+                // An index that names no item yet is DEFERRED, not
+                // dropped: the items may still arrive. See
+                // ApplyPendingSelection.
+                if (v >= 0 && v >= (int)items.size()) return;
+                SetSelectedIndex(v);
+            }));
+    }
+
+    // Apply a bound selection that could not be applied YET.
+    //
+    // A selection is an index into the item list, so it can only mean
+    // something once the items exist. When the list is still empty the
+    // index is stored and applied as soon as the items arrive — a model
+    // that says "row 2" is not lost just because the rows were added
+    // later.
+    //
+    // The value is kept in `pendingSelection_` rather than in
+    // `selectedIndex`, because an out-of-range index is "no selection"
+    // everywhere else in the SDK: storing it in `selectedIndex` would
+    // make the model and the control disagree about what "nothing is
+    // selected" means.
+    void ApplyPendingSelection() {
+        if (!bindValue) return;
+        const int want = bindValue->get();
+        if (want < 0) return;
+        if (want >= (int)items.size()) return;   // still nothing to select
+        if (selectedIndex == want) return;
+        SetSelectedIndex(want);
+    }
 
     // Select an item by index.
     //
@@ -3003,7 +4357,42 @@ struct ListBox_ : Widget {
     void SetSelectedIndex(int i) {
         const bool valid = (i >= 0 && i < (int)items.size());
         selectedIndex = valid ? i : -1;
-        if (hwnd) ::SendMessageW(hwnd, LB_SETCURSEL, (WPARAM)selectedIndex, 0);
+        // The CARET is moved with the message that works in this mode —
+        // a multi-select list box IGNORES LB_SETCURSEL. See
+        // detail::SetListBoxCaret.
+        detail::SetListBoxCaret(hwnd, selectedIndex);
+        // The model follows a programmatic change too — a bound model
+        // OWNS the selection, so a change made in code has to reach it.
+        // The same rule as `Slider::SetValue`.
+        if (bindValue) bindValue->set_if_different(selectedIndex);
+        // The SET model follows too — but ONLY in single-select mode.
+        //
+        // In a single-select list box the caret IS the selection: there
+        // is exactly one selected item and it is the caret item. So the
+        // set model has to name it, or the two models disagree about the
+        // same fact.
+        //
+        // In a MULTI-select list box the caret and the set are two
+        // different questions (DESIGN.md §16.1): the user can have three
+        // rows ticked with the caret on one of them. Moving the caret
+        // there must NOT drop the other ticks — the set model is left
+        // alone.
+        //
+        // Without the single-select case the set model stayed empty
+        // while the control plainly had a row selected, and the next
+        // sync pass compared the set model against the control's real
+        // selection and pushed the stale (empty) set back — undoing the
+        // caller's change.
+        //
+        // The native style bit is the authority on the mode; the SDK's
+        // own field is only a fallback for a control that does not exist
+        // yet. See §12.6.
+        const bool multi = hwnd ? detail::ListBoxIsMulti(hwnd) : multiSelect;
+        if (!multi && bindSelection) {
+            std::vector<int> actual;
+            if (selectedIndex >= 0) actual.push_back(selectedIndex);
+            if (actual != bindSelection->get()) bindSelection->set(actual);
+        }
     }
     // The currently selected index, or -1 when nothing is selected.
     //
@@ -3013,19 +4402,292 @@ struct ListBox_ : Widget {
     int GetSelectedIndex() const {
         return hwnd ? (int)::SendMessageW(hwnd, LB_GETCURSEL, 0, 0) : selectedIndex;
     }
+
+    // ── multi-selection ─────────────────────────────────────────────────
+    //
+    // A multi-select list box has MORE THAN ONE selected item, so the
+    // single `selectedIndex` cannot describe the state. The full set of
+    // selected indices is the model's business, and it is bound through
+    // a SEPARATE observable (`bindSelection`).
+    //
+    // The two bindings are independent:
+    //
+    //   * `bindValue` (int) — the CARET index: the item the list box
+    //     shows as current. This is what LB_GETCURSEL answers.
+    //   * `bindSelection` (vector<int>) — the whole selected SET.
+    //
+    // They are not redundant: a user can select three items with Ctrl
+    // and the caret is on one of them. A model that only has an int
+    // cannot express "three items are selected" — which is exactly what
+    // a multi-select list box is for.
+
+    // Bind the whole selected SET to a model.
+    //
+    // The model owns the selection: a change in the model is applied to
+    // the control, and the user's pick is written back into it.
+    //
+    // A programmatic change does NOT fire `onSelect` — see DESIGN.md
+    // §3.6.
+    ListBox_& bindMulti(Observable<std::vector<int>>* obs) {
+        bindSelection = obs;
+        return static_cast<ListBox_&>(Widget::bind<std::vector<int>>(obs,
+            [this](const std::vector<int>& v) { SetSelectedIndices(v); }));
+    }
+
+    // The indices of every selected item, in ascending order.
+    //
+    // Reads the NATIVE control when there is one — the same rule as
+    // `GetSelectedIndex`.
+    std::vector<int> GetSelectedIndices() const {
+        std::vector<int> out;
+        if (!hwnd) {
+            // Without a control the only selection the model knows about
+            // is the single index.
+            if (selectedIndex >= 0) out.push_back(selectedIndex);
+            return out;
+        }
+        // LB_GETSELCOUNT and LB_GETSEL are MULTI-select messages.
+        //
+        // In a single-select list box LB_GETSELCOUNT returns -1 (the
+        // message has no meaning there — the control has one selection,
+        // not a count), so the multi-select read returns nothing and the
+        // model is left saying "nothing is selected" while the control
+        // plainly has one item selected.
+        //
+        // So the mode decides the read: a multi-select control is asked
+        // for its selected set, and a single-select control for its one
+        // selection.
+        if (detail::ListBoxIsMulti(hwnd)) {
+            const int count = (int)::SendMessageW(hwnd, LB_GETSELCOUNT, 0, 0);
+            if (count <= 0) return out;
+            out.reserve((size_t)count);
+            for (int i = 0; i < (int)items.size(); ++i) {
+                if (::SendMessageW(hwnd, LB_GETSEL, (WPARAM)i, 0) > 0) out.push_back(i);
+            }
+            return out;
+        }
+        // Single-select: the one selected item, if any.
+        const int cur = (int)::SendMessageW(hwnd, LB_GETCURSEL, 0, 0);
+        if (cur >= 0 && cur < (int)items.size()) out.push_back(cur);
+        return out;
+    }
+
+    // Select exactly the given items, and deselect everything else.
+    //
+    // Indices outside the item list are IGNORED — a model must never
+    // point at an item that does not exist.
+    //
+    // A programmatic change does NOT fire `onSelect` — see DESIGN.md
+    // §3.6.
+    void SetSelectedIndices(const std::vector<int>& indices) {
+        if (!hwnd) {
+            // Without a control only the single index can be held; the
+            // first of the requested indices becomes the caret.
+            selectedIndex = indices.empty() ? -1 : indices.front();
+            if (bindValue) bindValue->set_if_different(selectedIndex);
+            return;
+        }
+        // The CARET follows the first selected item, so the single-index
+        // model and the set model agree about where the caret is.
+        const int caret = indices.empty() ? -1 : indices.front();
+
+        // Selecting a SET is a multi-select operation: LB_SETSEL is the
+        // message that turns individual items on and off, and it is
+        // ignored by a single-select control (which has one selection,
+        // not a set).
+        //
+        // So a single-select control is given the ONE selection it can
+        // hold — the first requested index — through the same message
+        // that moves its caret.
+        if (detail::ListBoxIsMulti(hwnd)) {
+            // Clear the whole selection first, then turn on the requested
+            // items. LB_SETSEL with -1 is the documented "every item"
+            // form (see ClearSelection).
+            ::SendMessageW(hwnd, LB_SETSEL, FALSE, (LPARAM)-1);
+            for (int i : indices) {
+                if (i < 0 || i >= (int)items.size()) continue;
+                ::SendMessageW(hwnd, LB_SETSEL, TRUE, (LPARAM)i);
+            }
+        }
+        // The caret is moved with the message that works in this mode —
+        // a multi-select list box IGNORES LB_SETCURSEL. See
+        // detail::SetListBoxCaret.
+        detail::SetListBoxCaret(hwnd, caret);
+        selectedIndex = caret;
+        if (bindValue) bindValue->set_if_different(selectedIndex);
+        // The set model follows a programmatic change too — a bound
+        // model OWNS the selection.
+        //
+        // The write-back is UNCONDITIONAL: the control's actual state is
+        // the truth, and the model is told what it is.
+        //
+        // Comparing against the REQUESTED indices first (and writing
+        // only when they differ) looks equivalent, but it is not. The
+        // comparison says "the model already agrees with what I asked
+        // for" — while the model may well hold something else entirely.
+        // The model starts empty, the app asks for {1}, the control
+        // selects item 1, and the requested set and the actual set are
+        // the same — so nothing was written, and the model stayed empty
+        // while the control showed a selection.
+        //
+        // The comparison that matters is against the MODEL, not against
+        // the request.
+        //
+        // The ONE exception is a request that names rows the list does
+        // not have YET. Then the control's real selection is empty —
+        // not because nothing was asked for, but because the rows have
+        // not arrived. Writing that back would CLEAR the model, and the
+        // model's request would be lost:
+        //
+        //     Observable<std::vector<int>> sel{ {0, 2} };
+        //     lb->bindMulti(&sel);      // the model says rows 0 and 2
+        //     lb->AddItem(L"A");        // ...and the rows arrive later
+        //     // -> the model was cleared, and nothing ever applied it
+        //
+        // So a request that is not fully satisfiable is DEFERRED, not
+        // discarded — the model keeps its value and the rows are applied
+        // once they exist. See ApplyPendingSelection.
+        if (bindSelection) {
+            // Is every requested row present?
+            bool allPresent = true;
+            for (int i : indices) {
+                if (i < 0 || i >= (int)items.size()) { allPresent = false; break; }
+            }
+            if (allPresent) {
+                const std::vector<int> actual = GetSelectedIndices();
+                if (actual != bindSelection->get()) bindSelection->set(actual);
+            }
+        }
+    }
+
+    // Apply a bound SELECTED SET that could not be applied YET.
+    //
+    // The set model names ROWS, so it can only mean something once the
+    // rows exist. When the list is still empty the request is DEFERRED,
+    // not dropped — the same promise the caret model makes (see
+    // ApplyPendingSelection), and it needs its own mechanism because the
+    // two models are independent (§16.1).
+    //
+    // Without it the model's request was lost twice over: the callback
+    // cleared the model (see SetSelectedIndices), and nothing ever
+    // re-applied it.
+    void ApplyPendingSelectionSet() {
+        if (!bindSelection) return;
+        const std::vector<int> want = bindSelection->get();
+        if (want.empty()) return;
+        // Already showing it? Nothing to do.
+        if (GetSelectedIndices() == want) return;
+        // Only a fully satisfiable request can be applied — a request
+        // that names rows the list does not have yet is still waiting.
+        for (int i : want) {
+            if (i < 0 || i >= (int)items.size()) return;
+        }
+        SetSelectedIndices(want);
+    }
+
+    // Write the current selection into the bound set model.
+    //
+    // Called when the USER changes the selection — the model follows the
+    // user, the same rule as every other bound widget.
+    void WriteBackSelection() {
+        if (!bindSelection) return;
+        const std::vector<int> actual = GetSelectedIndices();
+        if (actual != bindSelection->get()) bindSelection->set(actual);
+    }
+    // Is the native list currently in sync with the model's items?
+    //
+    // The mutators advance the "items pushed" snapshot so the next sync
+    // pass does not re-splice the list. That is only correct when the
+    // native list really did match the model BEFORE the mutation — and
+    // `items` is a PUBLIC vector, so a caller can assign it wholesale
+    // without the native control learning about it until the next layout
+    // pass.
+    //
+    // See detail::NativeListMatchesModel for the whole story.
+    bool NativeListIsInSync() const {
+        if (!hwnd) return false;
+        return detail::NativeListMatchesModel(
+            [this]() { return ::SendMessageW(hwnd, LB_GETCOUNT, 0, 0); },
+            [this](int i) {
+                const LRESULT len = ::SendMessageW(hwnd, LB_GETTEXTLEN, (WPARAM)i, 0);
+                if (len < 0) return std::wstring();
+                std::wstring t((size_t)len + 1, L'\0');
+                const LRESULT got = ::SendMessageW(hwnd, LB_GETTEXT,
+                                                   (WPARAM)i, (LPARAM)&t[0]);
+                if (got < 0) return std::wstring();
+                t.resize((size_t)got);
+                return t;
+            },
+            items);
+    }
+
       void AddItem(const std::wstring& s) {
+        // Was the native list in sync with the model BEFORE this row was
+        // added? That decides whether the snapshot may be advanced.
+        //
+        // The check has to happen BEFORE the model grows — otherwise the
+        // comparison is against a model that already holds the new row
+        // while the native list does not, and it would always say "no".
+        const bool wasInSync = NativeListIsInSync();
         items.push_back(s);
         if (hwnd) ::SendMessageW(hwnd, LB_ADDSTRING, 0, (LPARAM)s.c_str());
+        // The native list now matches the model, so the snapshot has to
+        // follow — otherwise the next sync pass sees "the model changed"
+        // and re-splices the list for no reason.
+        //
+        // But ONLY when the native list really did match the model before
+        // the call — see AddItem for the whole story.
+        if (wasInSync) itemsPushed_ = items;
+        // A bound selection may have been waiting for this very row.
+        //
+        // The mutators do NOT trigger a layout pass, so `OnSync` — and
+        // with it `ApplyPendingSelection` — does not run here. Without
+        // this the model's request was lost: the bound callback only runs
+        // when the MODEL changes, and the model did not change when the
+        // row arrived.
+        ApplyPendingSelection();
+        // The SET model has its own deferral — see ApplyPendingSelectionSet.
+        ApplyPendingSelectionSet();
     }
     void InsertItem(int i, const std::wstring& s) {
         if (i < 0) i = 0;
         if (i > (int)items.size()) i = (int)items.size();
+        // Was the native list in sync with the model BEFORE this row was
+        // added? — see AddItem.
+        const bool wasInSync = NativeListIsInSync();
         items.insert(items.begin() + i, s);
         if (hwnd) ::SendMessageW(hwnd, LB_INSERTSTRING, (WPARAM)i, (LPARAM)s.c_str());
+        // The native list now matches the model — see AddItem above.
+        if (wasInSync) itemsPushed_ = items;
         selectedIndex = detail::ShiftSelectionAfterInsert(selectedIndex, i);
+        // The model follows the shift.
+        //
+        // Inserting an item at or before the selection moves the
+        // selection down one slot — the widget's index moved, so the
+        // bound model has to move with it. Without this the model kept
+        // the OLD index, and the next sync pass pushed it back into the
+        // widget — undoing the caller's change.
+        //
+        // The same rule as `Slider::SetValue`.
+        if (bindValue) bindValue->set_if_different(selectedIndex);
+        // The SET model follows the shift too.
+        //
+        // The set model holds INDICES, and inserting a row moves every
+        // later index by one — so the set has to move with them. Without
+        // this the set model named rows that had shifted (and the next
+        // sync pass pushed that stale set back into the control).
+        ShiftBoundSelectionAfterInsert(i);
+        // A bound selection may have been waiting for this very row —
+        // see AddItem above.
+        ApplyPendingSelection();
+        // The SET model has its own deferral — see ApplyPendingSelectionSet.
+        ApplyPendingSelectionSet();
     }
     void RemoveItem(int i) {
         if (i < 0 || i >= (int)items.size()) return;
+        // Was the native list in sync with the model BEFORE the removal?
+        // — see AddItem.
+        const bool wasInSync = NativeListIsInSync();
         items.erase(items.begin() + i);
         selectedIndex = detail::ShiftSelectionAfterRemove(selectedIndex, i, (int)items.size());
         if (hwnd) {
@@ -3035,19 +4697,126 @@ struct ListBox_ : Widget {
             // list box keeps its other selected items; only the caret
             // index is restored here.
             if (selectedIndex >= 0 && selectedIndex < (int)items.size())
-                ::SendMessageW(hwnd, LB_SETCURSEL, (WPARAM)selectedIndex, 0);
+                detail::SetListBoxCaret(hwnd, selectedIndex);
         }
+        // The native list now matches the model — see AddItem above.
+        if (wasInSync) itemsPushed_ = items;
+        // The model follows the shift — see InsertItem above.
+        if (bindValue) bindValue->set_if_different(selectedIndex);
+        // The SET model follows the removal too.
+        //
+        // Removing a row shifts every later index down by one, and a
+        // removed row is no longer selected at all. Without this the set
+        // model kept naming the removed row and every row after it by
+        // their OLD indices — so the model said "row 2" while the list
+        // had one row, and the next sync pass pushed that stale set back
+        // into the control.
+        ShiftBoundSelectionAfterRemove(i);
     }
     void Clear() {
+        // Was the native list in sync with the model BEFORE the clear?
+        // — see AddItem.
+        const bool wasInSync = NativeListIsInSync();
         items.clear();
         selectedIndex = -1;
         if (hwnd) ::SendMessageW(hwnd, LB_RESETCONTENT, 0, 0);
+        // The native list now matches the model — see AddItem above.
+        //
+        // But ONLY when it matched before the call: `LB_RESETCONTENT`
+        // empties the native list, so if the native list held something
+        // else, advancing the snapshot would make it lie.
+        if (wasInSync) itemsPushed_ = items;
+        // The model follows: there is nothing left, so nothing can be
+        // selected. See InsertItem above.
+        if (bindValue) bindValue->set_if_different(selectedIndex);
+        // The SET model follows too: nothing is left, so nothing can be
+        // selected.
+        if (bindSelection) {
+            const std::vector<int> none;
+            if (bindSelection->get() != none) bindSelection->set(none);
+        }
+    }
+
+    // Move the bound SET model's indices after a row was INSERTED at
+    // `insertedAt`.
+    //
+    // The set model holds indices into the item list, and an insertion
+    // pushes every later index up by one. The rows that were selected
+    // stay selected — they are the SAME rows, they just moved.
+    void ShiftBoundSelectionAfterInsert(int insertedAt) {
+        if (!bindSelection) return;
+        const std::vector<int> before = bindSelection->get();
+        std::vector<int> after;
+        after.reserve(before.size());
+        for (int idx : before) {
+            if (idx < 0) continue;
+            after.push_back(idx >= insertedAt ? idx + 1 : idx);
+        }
+        if (after != before) bindSelection->set(after);
+    }
+
+    // Move the bound SET model's indices after a row was REMOVED at
+    // `removedAt`.
+    //
+    // The removed row is no longer selected, and every later index comes
+    // down by one.
+    void ShiftBoundSelectionAfterRemove(int removedAt) {
+        if (!bindSelection) return;
+        const std::vector<int> before = bindSelection->get();
+        std::vector<int> after;
+        after.reserve(before.size());
+        for (int idx : before) {
+            if (idx < 0 || idx == removedAt) continue;   // gone with the row
+            after.push_back(idx > removedAt ? idx - 1 : idx);
+        }
+        if (after != before) bindSelection->set(after);
     }
     // Find / select / range selection / item count
     int  FindString(const std::wstring& s, int start = -1) { return hwnd ? (int)::SendMessageW(hwnd, LB_FINDSTRING, (WPARAM)start, (LPARAM)s.c_str()) : -1; }
     int  FindStringExact(const std::wstring& s, int start = -1) { return hwnd ? (int)::SendMessageW(hwnd, LB_FINDSTRINGEXACT, (WPARAM)start, (LPARAM)s.c_str()) : -1; }
-    int  SelectString(const std::wstring& s, int start = -1) { return hwnd ? (int)::SendMessageW(hwnd, LB_SELECTSTRING, (WPARAM)start, (LPARAM)s.c_str()) : -1; }
-    void SelectRange(int first, int last, bool select = true) { if (hwnd) ::SendMessageW(hwnd, LB_SELITEMRANGE, select ? TRUE : FALSE, MAKELPARAM(first, last)); }
+    // Select the first item that begins with `s`.
+    //
+    // LB_SELECTSTRING selects the item, so the bound models have to
+    // follow: a bound model OWNS the selection, so a change made in code
+    // has to reach it. The same rule as `Slider::SetValue`.
+    //
+    // On a SINGLE-select list box the selection IS the caret, so both
+    // models move. On a MULTI-select list box the selection is a set and
+    // the caret is separate (DESIGN.md §16.1) — the newly selected row
+    // joins the set and becomes the caret.
+    int  SelectString(const std::wstring& s, int start = -1) {
+        if (!hwnd) return -1;
+        const int hit = (int)::SendMessageW(hwnd, LB_SELECTSTRING, (WPARAM)start, (LPARAM)s.c_str());
+        if (hit == LB_ERR || hit < 0) return -1;
+        selectedIndex = (int)::SendMessageW(hwnd, LB_GETCURSEL, 0, 0);
+        if (bindValue) bindValue->set_if_different(selectedIndex);
+        if (bindSelection) {
+            std::vector<int> actual = GetSelectedIndices();
+            if (actual != bindSelection->get()) bindSelection->set(actual);
+        }
+        return hit;
+    }
+    // Select (or deselect) a RANGE of items.
+    //
+    // LB_SELITEMRANGE only works on a MULTI-select list box (it is
+    // documented for LBS_MULTIPLESEL / LBS_EXTENDEDSEL) — on a
+    // single-select control the message does nothing. So the bound models
+    // are only touched when the message could have had an effect.
+    void SelectRange(int first, int last, bool select = true) {
+        if (!hwnd) return;
+        ::SendMessageW(hwnd, LB_SELITEMRANGE, select ? TRUE : FALSE, MAKELPARAM(first, last));
+        // The models follow: a bound model OWNS the selection, so a
+        // change made in code has to reach it.
+        //
+        // The comparison is against the CONTROL's real selection, not
+        // against the request: the model may well hold something else
+        // entirely, and the control is the truth.
+        if (bindValue) bindValue->set_if_different((int)::SendMessageW(hwnd, LB_GETCURSEL, 0, 0));
+        if (bindSelection) {
+            std::vector<int> actual = GetSelectedIndices();
+            if (actual != bindSelection->get()) bindSelection->set(actual);
+        }
+    }
     // Clear the whole selection.
     //
     // LB_SELITEMRANGE (which SelectRange uses) can only turn a RANGE on or
@@ -3065,12 +4834,30 @@ struct ListBox_ : Widget {
     // which is what clears the selection of a single-select list.
     void ClearSelection() {
         if (!hwnd) return;
-        if (multiSelect) {
+        // The native style bit is the authority on the mode — the SDK's own
+        // field is only a fallback for a control that does not exist yet.
+        // See §12.6.
+        const bool multi = detail::ListBoxIsMulti(hwnd);
+        if (multi) {
             ::SendMessageW(hwnd, LB_SETSEL, FALSE, (LPARAM)-1);
         } else {
             ::SendMessageW(hwnd, LB_SETCURSEL, (WPARAM)-1, 0);
         }
         selectedIndex = -1;
+        // The models follow: a bound model OWNS the selection, so a
+        // change made in code has to reach it. The same rule as
+        // `Slider::SetValue`.
+        //
+        // Without this the caret model kept naming the row that was just
+        // deselected, and the set model kept naming the rows that were
+        // just unticked. The next sync pass compared the set model against
+        // the control's real selection and pushed the stale set back —
+        // re-selecting the rows the caller had just cleared.
+        if (bindValue) bindValue->set_if_different(selectedIndex);
+        if (bindSelection) {
+            const std::vector<int> none;
+            if (bindSelection->get() != none) bindSelection->set(none);
+        }
     }
     bool IsSelected(int i) const { return hwnd ? (::SendMessageW(hwnd, LB_GETSEL, (WPARAM)i, 0) > 0) : false; }
     int  GetItemCount() const { return hwnd ? (int)::SendMessageW(hwnd, LB_GETCOUNT, 0, 0) : 0; }
@@ -3144,9 +4931,28 @@ struct ListViewColumn {
     int    minWidth = 0;       // lower bound for a flexible column
     bool   autoSize = false;   // size to the widest cell
 };
-struct ListViewRow   { std::vector<std::wstring> cells; };
+// One row of a ListView.
+//
+// `cells` are the column texts. `checked` is the row's CHECK-BOX state —
+// it is only meaningful when the list view was created with the
+// `checkboxes` option (which turns on LVS_EX_CHECKBOXES).
+//
+// The check state lives in the MODEL, not only in the native control:
+// the control can draw a tick, but without a model field there is no way
+// to READ it back (the caller would have to know about LVIF_STATE) and no
+// way to SET it programmatically. Worse, a row that is rebuilt — because
+// a row was inserted, removed or sorted — loses the native tick, so the
+// checkmarks silently disappear.
+//
+// With `checked` in the model the state survives a rebuild, the user can
+// toggle it and the model follows (see `onItemCheck`), and the caller can
+// set it in one expression.
+struct ListViewRow {
+    std::vector<std::wstring> cells;
+    bool checked = false;
+};
 inline bool operator==(const ListViewRow& a, const ListViewRow& b) {
-    return a.cells == b.cells;
+    return a.cells == b.cells && a.checked == b.checked;
 }
 inline bool operator!=(const ListViewRow& a, const ListViewRow& b) {
     return !(a == b);
@@ -3181,6 +4987,13 @@ struct ListView_ : Widget {
         bool checkboxes = false;
         bool editable = false;
         int selectedIndex = -1;
+        // Bind the selected row index to a model, in the same expression
+        // that builds the list view.
+        //
+        // See `Button::Options::bindText` for the reasoning. The binding
+        // is TWO-WAY: the model owns the selection, and the list view
+        // writes the user's pick back into it.
+        Observable<int>* bindValue = nullptr;
     };
 
     ListView_() = default;
@@ -3191,6 +5004,9 @@ struct ListView_ : Widget {
         checkboxes = o.checkboxes;
         editable = o.editable;
         selectedIndex = o.selectedIndex;
+        // The model owns the selection once the list view is bound —
+        // `bind()` applies the model's CURRENT value immediately.
+        if (o.bindValue) bind(o.bindValue);
     }
 
     std::vector<ListViewColumn> columns;
@@ -3211,6 +5027,17 @@ struct ListView_ : Widget {
     // the native header still showed the one from OnCreate.
     std::vector<ListViewColumn> columnsPushed_;
     Signal<SelectEvent> onItemSelect;
+    // Fires when the user ticks or unticks a row's check box.
+    //
+    // This is a SEPARATE signal from `onItemSelect`: clicking a check box
+    // does not change the selection (the row keeps its old selection
+    // state), and clicking a row does not change any check box. Before
+    // this signal existed, a user action on the check box produced
+    // NOTHING at all — the tick changed on screen and the model never
+    // heard about it.
+    //
+    // `index` is the row that changed. `checked` is its NEW state.
+    Signal<SelectEvent> onItemCheck;
     // True while the SDK itself is changing the native selection.
     //
     // Changing a row's state sends LVN_ITEMCHANGED, and the handler
@@ -3227,12 +5054,50 @@ struct ListView_ : Widget {
     // already fixed the index, and the handler blindly overwrote it with
     // "nothing is selected".
     bool suppressSelectionNotify = false;
+    // The model this list view is bound to.
+    //
+    // See `Slider::bindValue` for the reasoning — the field exists so
+    // that every value-bearing widget has the same shape.
+    Observable<int>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"ListView"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
+
+    // Bind the selected row index to a model.
+    //
+    // The model owns the selection; the list view writes the user's pick
+    // back into it. A programmatic change does NOT fire `onItemSelect` —
+    // see DESIGN.md §3.6.
+    ListView_& bind(Observable<int>* obs) {
+        bindValue = obs;
+        return static_cast<ListView_&>(Widget::bind<int>(obs,
+            [this](const int& v) {
+                // An index that names no row yet is DEFERRED, not
+                // dropped: the rows may still arrive. See
+                // ApplyPendingSelection.
+                if (v >= 0 && v >= (int)items.size()) return;
+                SetSelectedIndex(v);
+            }));
+    }
+
+    // Apply a bound selection that could not be applied YET.
+    //
+    // A selection is an index into the row list, so it can only mean
+    // something once the rows exist. When the list is still empty the
+    // index is stored and applied as soon as the rows arrive — a model
+    // that says "row 2" is not lost just because the rows were added
+    // later.
+    void ApplyPendingSelection() {
+        if (!bindValue) return;
+        const int want = bindValue->get();
+        if (want < 0) return;
+        if (want >= (int)items.size()) return;   // still nothing to select
+        if (selectedIndex == want) return;
+        SetSelectedIndex(want);
+    }
 
     // Push `r` into the HWND at logical row index `i`. Centralised so
     // AddRow, InsertRow, and the OnCreate bulk-fill use the same code.
@@ -3301,6 +5166,34 @@ struct ListView_ : Widget {
         return buf;
     }
 
+    // Is the native row list currently in sync with the model's rows?
+    //
+    // The mutators advance the "rows pushed" snapshot so the next sync
+    // pass does not re-diff (and re-splice) the whole row list. That is
+    // only correct when the native list really did match the model BEFORE
+    // the mutation — and `items` is a PUBLIC vector, so a caller can
+    // assign it wholesale without the native control learning about it
+    // until the next layout pass.
+    //
+    // Advancing the snapshot blindly would make it LIE: the snapshot
+    // would claim the native list holds every row while it holds one, and
+    // no layout pass would ever repair it.
+    //
+    // See detail::NativeListMatchesModel for the story the combo box and
+    // the list box share.
+    bool NativeRowsAreInSync() const {
+        if (!hwnd) return false;
+        const LRESULT nativeCount = ::SendMessageW(hwnd, LVM_GETITEMCOUNT, 0, 0);
+        if (nativeCount < 0 || (size_t)nativeCount != items.size()) return false;
+        for (size_t i = 0; i < items.size(); ++i) {
+            const ListViewRow& r = items[i];
+            for (size_t c = 0; c < r.cells.size(); ++c) {
+                if (readCellText((int)i, (int)c) != r.cells[c]) return false;
+            }
+        }
+        return true;
+    }
+
       void AddColumn(const ListViewColumn& c) {
         columns.push_back(c);
         // The model and the native control are updated together here, so
@@ -3327,15 +5220,57 @@ struct ListView_ : Widget {
         }
     }
     void AddRow(const ListViewRow& r) {
+        // Was the native row list in sync with the model BEFORE this row
+        // was added? That decides whether the snapshot may be advanced.
+        //
+        // The check has to happen BEFORE the model grows — otherwise the
+        // comparison is against a model that already holds the new row
+        // while the native list does not, and it would always say "no".
+        //
+        // See detail::NativeListMatchesModel for the whole story.
+        const bool wasInSync = NativeRowsAreInSync();
         items.push_back(r);
         pushRowToHwnd((int)items.size() - 1, r);
+        // The native rows now match the model, so the snapshot has to
+        // follow — otherwise the next sync pass sees "the model changed"
+        // and re-diffs (and re-splices) the whole row list for no reason.
+        //
+        // But ONLY when the native list really did match the model before
+        // the call — see AddRow above.
+        if (wasInSync) itemsPushed_ = items;
+        // A bound selection may have been waiting for this very row.
+        //
+        // The mutators do NOT trigger a layout pass, so `OnSync` — and
+        // with it `ApplyPendingSelection` — does not run here. Without
+        // this the model's request was lost: the bound callback only runs
+        // when the MODEL changes, and the model did not change when the
+        // row arrived.
+        ApplyPendingSelection();
     }
     void InsertRow(int i, const ListViewRow& r) {
         if (i < 0) i = 0;
         if (i > (int)items.size()) i = (int)items.size();
+        // Was the native row list in sync with the model BEFORE this row
+        // was added? — see AddRow.
+        const bool wasInSync = NativeRowsAreInSync();
         items.insert(items.begin() + i, r);
         pushRowToHwnd(i, r);
+        // The native rows now match the model — see AddRow above.
+        if (wasInSync) itemsPushed_ = items;
         selectedIndex = detail::ShiftSelectionAfterInsert(selectedIndex, i);
+        // The model follows the shift.
+        //
+        // Inserting a row at or before the selection moves the selection
+        // down one slot — the widget's index moved, so the bound model
+        // has to move with it. Without this the model kept the OLD
+        // index, and the next sync pass pushed it back into the widget —
+        // undoing the caller's change.
+        //
+        // The same rule as `RemoveRow` below.
+        if (bindValue) bindValue->set_if_different(selectedIndex);
+        // A bound selection may have been waiting for this very row —
+        // see AddRow above.
+        ApplyPendingSelection();
     }
     void SetCell(int row, int col, const std::wstring& s) {
         if (row < 0 || row >= (int)items.size()) return;
@@ -3343,12 +5278,101 @@ struct ListView_ : Widget {
         items[row].cells[col] = s;
         if (hwnd) ListView_SetItemText(hwnd, row, col, const_cast<wchar_t*>(s.c_str()));
     }
+
+    // ── check-box state ─────────────────────────────────────────────────
+    //
+    // The check state lives in the MODEL (`ListViewRow::checked`), so it
+    // survives a row rebuild, and it is pushed into the native control
+    // whenever it changes.
+    //
+    // The native control's own state is the authority for what the user
+    // sees, so `IsRowChecked` reads it back when a control exists — the
+    // same rule as `GetSelectedIndex` (see DESIGN.md §3.6: the model
+    // owns the value, the control is what the user actually sees).
+    //
+    // The state-image indices Win32 uses for the check boxes. They are
+    // the values behind ListView_SetCheckState, which MinGW defines in
+    // terms of 1 and 2.
+    static constexpr int kStateImageUnchecked = 1;
+    static constexpr int kStateImageChecked   = 2;
+
+    bool IsRowChecked(int row) const {
+        if (row < 0 || row >= (int)items.size()) return false;
+        if (!hwnd) return items[row].checked;
+        // Read the state image directly instead of using
+        // ListView_GetCheckState: that macro is
+        //
+        //     (stateImage - 1)
+        //
+        // and when the list view has NO check boxes the state image is 0,
+        // so the macro returns 0xFFFFFFFF — which compared against FALSE
+        // says "CHECKED" for every row of a list view that has no check
+        // boxes at all.
+        const UINT state = (UINT)::SendMessageW(hwnd, LVM_GETITEMSTATE,
+            (WPARAM)row, LVIS_STATEIMAGEMASK);
+        const int image = (int)((state & LVIS_STATEIMAGEMASK) >> 12);
+        return image == kStateImageChecked;
+    }
+
+    // Set a row's check state. The model follows, and the native control
+    // is updated immediately.
+    //
+    // A programmatic change does NOT fire `onItemCheck` — see DESIGN.md
+    // §3.6: a programmatic change is not a user action.
+    void SetRowChecked(int row, bool on) {
+        if (row < 0 || row >= (int)items.size()) return;
+        items[row].checked = on;
+        if (hwnd) {
+            // The state image is what carries the tick. The state change
+            // does not touch the selection, so no notification suppression
+            // is needed here — and the notification handler below only
+            // reacts to state bits that CHANGED, so the echo of this very
+            // call is recognised as "already what the model says" and
+            // produces nothing.
+            ListView_SetItemState(hwnd, row,
+                INDEXTOSTATEIMAGEMASK(on ? kStateImageChecked : kStateImageUnchecked),
+                LVIS_STATEIMAGEMASK);
+        }
+    }
+
+    // The rows that are currently ticked, in row order.
+    std::vector<int> GetCheckedRows() const {
+        std::vector<int> out;
+        for (int i = 0; i < (int)items.size(); ++i) {
+            if (IsRowChecked(i)) out.push_back(i);
+        }
+        return out;
+    }
+
+    // Set every row's check state at once.
+    void SetAllRowsChecked(bool on) {
+        for (int i = 0; i < (int)items.size(); ++i) items[i].checked = on;
+        if (hwnd) {
+            // Each row is set on its own, through the same path
+            // SetRowChecked uses.
+            //
+            // The "all items at once" form of LVM_SETITEMSTATE (wParam
+            // == 0 with an LVITEM) is NOT used: it only applies to the
+            // items the control currently has, and it does not touch
+            // the model — so the two would disagree about how many rows
+            // exist.
+            for (int i = 0; i < (int)items.size(); ++i) {
+                ListView_SetItemState(hwnd, i,
+                    INDEXTOSTATEIMAGEMASK(on ? kStateImageChecked
+                                             : kStateImageUnchecked),
+                    LVIS_STATEIMAGEMASK);
+            }
+        }
+    }
     // Row count. Mirrors ListBox::GetItemCount() / ComboBox::GetItemCount().
     int GetItemCount() const {
         return hwnd ? (int)::SendMessageW(hwnd, LVM_GETITEMCOUNT, 0, 0) : 0;
     }
     void RemoveRow(int i) {
         if (i < 0 || i >= (int)items.size()) return;
+        // Was the native row list in sync with the model BEFORE the
+        // removal? — see AddRow.
+        const bool wasInSync = NativeRowsAreInSync();
         items.erase(items.begin() + i);
         selectedIndex = detail::ShiftSelectionAfterRemove(selectedIndex, i, (int)items.size());
         if (hwnd) {
@@ -3371,8 +5395,23 @@ struct ListView_ : Widget {
             }
             suppressSelectionNotify = wasSuppressed;
         }
+        // The native rows now match the model — see AddRow above.
+        if (wasInSync) itemsPushed_ = items;
+        // The model follows the shift.
+        //
+        // Removing a row moves the selection index (every later row
+        // slides up one slot), so the bound model has to move with it.
+        // Without this the model kept the OLD index, and the next sync
+        // pass pushed it back into the widget — undoing the caller's
+        // change.
+        //
+        // The same rule as `Slider::SetValue`.
+        if (bindValue) bindValue->set_if_different(selectedIndex);
     }
     void ClearRows() {
+        // Was the native row list in sync with the model BEFORE the clear?
+        // — see AddRow.
+        const bool wasInSync = NativeRowsAreInSync();
         items.clear();
         selectedIndex = -1;
         if (hwnd) {
@@ -3383,6 +5422,15 @@ struct ListView_ : Widget {
             ListView_DeleteAllItems(hwnd);
             suppressSelectionNotify = wasSuppressed;
         }
+        // The native rows now match the model — see AddRow above.
+        //
+        // But ONLY when it matched before the call: `LVM_DELETEALLITEMS`
+        // empties the native list, so if the native list held something
+        // else, advancing the snapshot would make it lie.
+        if (wasInSync) itemsPushed_ = items;
+        // The model follows: there is nothing left, so nothing can be
+        // selected. See RemoveRow above.
+        if (bindValue) bindValue->set_if_different(selectedIndex);
     }
 
     // Selection API — programmatic select/check/state
@@ -3413,6 +5461,14 @@ struct ListView_ : Widget {
         // bogus index into the native control.
         const bool valid = (i >= 0 && i < (int)items.size());
         selectedIndex = valid ? i : -1;
+        // The model follows a programmatic change too — a bound model
+        // OWNS the selection, so a change made in code has to reach it.
+        // The same rule as `Slider::SetValue`.
+        //
+        // The write-back happens BEFORE the early return below: a widget
+        // that has no native control yet still has a model, and the
+        // model must not keep a stale value.
+        if (bindValue) bindValue->set_if_different(selectedIndex);
         if (!hwnd) return;
 
         // Suppress the notification the control is about to send. Setting
@@ -3653,6 +5709,15 @@ struct ListView_ : Widget {
         // The model's index is updated last, so it always reflects the
         // final, sorted order.
         selectedIndex = newSel;
+        // The model follows the sort — a bound model OWNS the selection.
+        //
+        // Sorting moves the selected row to a new index, so the bound
+        // model has to move with it. Without this the model kept the OLD
+        // index and named a different row than the control showed, and
+        // the next sync pass pushed the stale index back.
+        //
+        // The same rule as `RemoveRow`.
+        if (bindValue) bindValue->set_if_different(selectedIndex);
     }
     // Hot tracking / activation
     void SetOneClickActivate(bool on) { if (hwnd) ListView_SetExtendedListViewStyleEx(hwnd, LVS_EX_ONECLICKACTIVATE, on ? LVS_EX_ONECLICKACTIVATE : 0); }
@@ -3753,6 +5818,136 @@ inline bool operator!=(const TreeNode& a, const TreeNode& b) {
 // member function body is compiled at the point of the class definition.
 namespace detail {
     inline TreeNode* TreeNodeAt(std::vector<TreeNode>& roots, int index);
+    inline const TreeNode* TreeNodeAt(const std::vector<TreeNode>& roots, int index);
+
+    // The state-image indices Win32 uses for a tree view's check boxes.
+    //
+    // These are the values behind TreeView_SetCheckState, which MinGW
+    // defines in terms of 1 and 2.
+    //
+    // The tree view's check box also has a TVIS_CHECKED bit, but only the
+    // state image is usable:
+    //
+    //   * TVIS_CHECKED is not defined by MinGW's commctrl.h at all;
+    //   * and the Windows SDK's own documentation says TVIS_CHECKED is
+    //     "not currently supported for use with TVM_SETITEM".
+    //
+    // So the state image is the single source of truth. Reading the bit
+    // as well would report a state the control cannot even be put into.
+    inline constexpr int kTreeStateImageUnchecked = 1;
+    inline constexpr int kTreeStateImageChecked   = 2;
+
+    // Is this tree item's state a "checked" state?
+    //
+    // The state image is 1 = unchecked, 2 = checked, 3 = the "mixed /
+    // indeterminate" dash. Only 2 counts as checked.
+    inline bool TreeItemChecked(UINT state) {
+        const int image = (int)((state & TVIS_STATEIMAGEMASK) >> 12);
+        return image == kTreeStateImageChecked;
+    }
+}
+
+// The path of a model node, as a "/"-separated list of node labels.
+//
+// A path is STABLE across a rebuild, which is what makes it usable as a
+// bound value: the DFS index of a node changes whenever a sibling is
+// added or removed, but the path does not. A tree bound to a model by
+// path therefore survives a change to the tree's shape.
+//
+// The root separator is "/" and the labels are joined with it. A label
+// that itself contains "/" is not escaped — a tree with such labels
+// cannot be addressed by path unambiguously, and the path functions
+// simply fail to find a node for it.
+namespace detail {
+    // The number of nodes in a subtree, including the given node's
+    // children but not the node itself.
+    inline int CountTreeNodes(const std::vector<TreeNode>& v) {
+        int n = 0;
+        for (const auto& node : v)
+            n += 1 + CountTreeNodes(node.children);
+        return n;
+    }
+
+    inline std::wstring TreeNodePath(const std::vector<TreeNode>& roots, int index) {
+        if (index < 0) return std::wstring();
+        std::wstring path;
+        bool found = false;
+        // The same pre-order DFS the rest of the SDK uses: a node comes
+        // before its children, and a node's children come before its
+        // next sibling. `detail::TreeNodeAt` and
+        // `detail::RebuildTreeViewIndex` both walk this order, so an
+        // index means the same thing here as everywhere else.
+        std::function<void(const std::vector<TreeNode>&, int&, std::wstring&)> walk =
+            [&](const std::vector<TreeNode>& v, int& want, std::wstring& acc) {
+                for (const auto& n : v) {
+                    if (found) return;
+                    if (want == 0) {
+                        if (!acc.empty()) acc += L"/";
+                        acc += n.text;
+                        found = true;
+                        return;
+                    }
+                    --want;
+                    // Descend into this node's children. The path of the
+                    // child continues this node's own path.
+                    std::wstring sub = acc;
+                    if (!sub.empty()) sub += L"/";
+                    sub += n.text;
+                    walk(n.children, want, sub);
+                    if (found) { acc = sub; return; }
+                }
+            };
+        walk(roots, index, path);
+        return found ? path : std::wstring();
+    }
+
+    // The DFS index of the node at `path`, or -1 when there is none.
+    //
+    // The inverse of TreeNodePath. A path that names a node which does
+    // not exist yields -1 — the same "no selection" the other widgets
+    // use.
+    inline int TreeNodeIndexByPath(const std::vector<TreeNode>& roots,
+                                   const std::wstring& path) {
+        if (path.empty()) return -1;
+        // Split the path into its labels.
+        std::vector<std::wstring> parts;
+        size_t start = 0;
+        while (true) {
+            const size_t slash = path.find(L'/', start);
+            if (slash == std::wstring::npos) {
+                parts.push_back(path.substr(start));
+                break;
+            }
+            parts.push_back(path.substr(start, slash - start));
+            start = slash + 1;
+        }
+        // Walk the model, matching one label per level.
+        //
+        // `levelStart` is the DFS index of the level's FIRST node. The
+        // SDK's DFS order is pre-order — a node comes before its
+        // children, and a node's children come before its next sibling —
+        // so the first child of a node at index N sits at index N + 1.
+        int levelStart = 0;
+        int nodeIndex = -1;
+        const std::vector<TreeNode>* level = &roots;
+        for (const auto& part : parts) {
+            const TreeNode* hit = nullptr;
+            // How many nodes come before the hit in this level. Each
+            // preceding sibling contributes itself plus its whole
+            // subtree.
+            int offset = 0;
+            for (const auto& n : *level) {
+                if (n.text == part) { hit = &n; break; }
+                offset += 1 + CountTreeNodes(n.children);
+            }
+            if (!hit) return -1;
+            nodeIndex = levelStart + offset;
+            // The children of this node start right after it.
+            levelStart = nodeIndex + 1;
+            level = &hit->children;
+        }
+        return nodeIndex;
+    }
 }
 
 struct TreeView_ : Widget {
@@ -3765,6 +5960,18 @@ struct TreeView_ : Widget {
         // finished name is written back into the model and reported
         // through `onLabelEditEnd`.
         bool editable = false;
+        // Bind the selected node's PATH to a model, in the same expression
+        // that builds the tree view.
+        //
+        // See `Button::Options::bindText` for the reasoning. The binding
+        // is TWO-WAY: the model owns the selection, and the tree view
+        // writes the user's pick back into it.
+        //
+        // The bound value is the node's PATH — a "/"-separated list of
+        // labels — rather than its DFS index. An index changes whenever a
+        // sibling is added or removed; a path does not, so a tree bound
+        // by path survives a change to the tree's shape.
+        Observable<std::wstring>* bindValue = nullptr;
     };
 
     TreeView_() = default;
@@ -3773,6 +5980,9 @@ struct TreeView_ : Widget {
         roots = o.roots;
         checkboxes = o.checkboxes;
         editable = o.editable;
+        // The model owns the selection once the tree view is bound —
+        // `bind()` applies the model's CURRENT value immediately.
+        if (o.bindValue) bind(o.bindValue);
     }
 
     std::vector<TreeNode> roots;
@@ -3807,12 +6017,51 @@ struct TreeView_ : Widget {
     // RemoveNode()), so the resulting TVN_SELCHANGED does not get
     // reported as a user action. Same mechanism as ListView_.
     bool suppressSelectNotify = false;
+    // Fires when the user ticks or unticks a node's check box.
+    //
+    // This is a SEPARATE signal from `onSelect`: clicking a check box
+    // does not change the selection, and clicking a node does not change
+    // any check box. Before this signal existed, a user action on the
+    // check box produced NOTHING at all — the tick changed on screen and
+    // the model never heard about it.
+    //
+    // `index` is the DFS index of the node that changed (the same index
+    // space `onSelect` / `onLabelEditEnd` use). `checked` is its NEW
+    // state.
+    Signal<SelectEvent> onNodeCheck;
+    // The model this tree view is bound to.
+    //
+    // See `Slider::bindValue` for the reasoning — the field exists so
+    // that every value-bearing widget has the same shape.
+    Observable<std::wstring>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"TreeView"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
+
+    // Bind the selected node's PATH to a model.
+    //
+    // The model owns the selection; the tree view writes the user's pick
+    // back into it. A programmatic change does NOT fire `onSelect` —
+    // see DESIGN.md §3.6.
+    //
+    // Setting the path selects the node it names. A path that names no
+    // node clears the selection.
+    TreeView_& bind(Observable<std::wstring>* obs) {
+        bindValue = obs;
+        return static_cast<TreeView_&>(Widget::bind<std::wstring>(obs,
+            [this](const std::wstring& path) { SelectPath(path); }));
+    }
+
+    // The path of the currently selected node, or an empty string when
+    // nothing is selected.
+    std::wstring GetSelectedPath() const;
+
+    // Select the node at `path`, or clear the selection when the path
+    // names no node.
+    void SelectPath(const std::wstring& path);
 
     // Adds the node to the hwnd tree and to the model in one step.
     // AddNode pushes into the appropriate roots[i].children list AND
@@ -3831,6 +6080,54 @@ struct TreeView_ : Widget {
     // The text of the node at DFS index `index`, or an empty string when
     // the index is out of range.
     std::wstring GetNodeText(int index) const;
+
+    // ── check-box state ─────────────────────────────────────────────────
+    //
+    // The check state lives in the MODEL (`TreeNode::checked`), so it
+    // survives a rebuild, and the user's tick is written back into the
+    // model (see `onNodeCheck`).
+    //
+    // The native control's own state is the authority for what the user
+    // sees, so `IsNodeChecked` reads it back when a control exists — the
+    // same rule as the list view's `IsRowChecked`.
+    bool IsNodeChecked(int index) const {
+        if (index < 0 || index >= (int)nodeHandles.size()) return false;
+        if (!hwnd) {
+            // Without a native control the model's own answer is the
+            // only one there is.
+            const TreeNode* n = detail::TreeNodeAt(roots, index);
+            return n && n->checked;
+        }
+        const UINT state = (UINT)::SendMessageW(hwnd, TVM_GETITEMSTATE,
+            (WPARAM)nodeHandles[index], TVIS_STATEIMAGEMASK);
+        return detail::TreeItemChecked(state);
+    }
+
+    // Set a node's check state. The model follows, and the native control
+    // is updated immediately.
+    //
+    // A programmatic change does NOT fire `onNodeCheck` — see DESIGN.md
+    // §3.6: a programmatic change is not a user action.
+    void SetNodeChecked(int index, bool on) {
+        if (index < 0 || index >= (int)nodeHandles.size()) return;
+        HTREEITEM h = nodeHandles[index];
+        // The model follows — the tree is rebuilt from the model on every
+        // structural change, so a state that only reached the native
+        // control would be lost at the next AddNode / RemoveNode.
+        if (TreeNode* n = ModelNodeFor(h)) n->checked = on;
+        if (!hwnd) return;
+        // The state image is what carries the tick. The state MASK says
+        // which bits this call may change, so only the state image is
+        // touched — the node's bold / cut state (which the model also
+        // holds) is left alone.
+        TVITEMW it{};
+        it.mask = TVIF_STATE;
+        it.hItem = h;
+        it.state = INDEXTOSTATEIMAGEMASK(on ? detail::kTreeStateImageChecked
+                                             : detail::kTreeStateImageUnchecked);
+        it.stateMask = TVIS_STATEIMAGEMASK;
+        ::SendMessageW(hwnd, TVM_SETITEM, 0, (LPARAM)&it);
+    }
 
     // Expand/collapse
     void Expand(HTREEITEM h) { if (hwnd) ::SendMessageW(hwnd, TVM_EXPAND, TVE_EXPAND, (LPARAM)h); }
@@ -4004,6 +6301,19 @@ struct TabControl_ : Widget {
         bool flatButtons = false;
         bool hotTrack = false;
         bool ownerDrawFixed = false;
+        // Draw a small X on every tab, so the user can close a tab.
+        //
+        // The SDK reports the close through `onTabClose`; it does NOT
+        // remove the tab itself — the tab list is a model, and the
+        // application decides what closing a tab means.
+        bool closeButton = false;
+        // Bind the selected tab index to a model, in the same expression
+        // that builds the tab control.
+        //
+        // See `Button::Options::bindText` for the reasoning. The binding
+        // is TWO-WAY: the model owns the selection, and the tab control
+        // writes the user's pick back into it.
+        Observable<int>* bindValue = nullptr;
     };
 
     TabControl_() = default;
@@ -4015,6 +6325,10 @@ struct TabControl_ : Widget {
         flatButtons = o.flatButtons;
         hotTrack = o.hotTrack;
         ownerDrawFixed = o.ownerDrawFixed;
+        closeButton = o.closeButton;
+        // The model owns the selection once the tab control is bound —
+        // `bind()` applies the model's CURRENT value immediately.
+        if (o.bindValue) bind(o.bindValue);
     }
 
     std::vector<TabPage> tabs;
@@ -4059,6 +6373,66 @@ struct TabControl_ : Widget {
     bool hotTrack = false;       // TCS_HOTTRACK
     bool ownerDrawFixed = false; // TCS_OWNERDRAWFIXED
     Signal<SelectEvent> onSelect;
+    // ── the close button ────────────────────────────────────────────────
+    //
+    // A tab strip whose tabs can be closed. The button is drawn by the
+    // control itself (TCS_CLOSEBUTTON), so the SDK only has to work out
+    // WHICH tab was closed and tell the application.
+    //
+    // The native tab control does not report "the user clicked the X" —
+    // it only reports that the selection changed, and it changes the
+    // selection to the closed tab's neighbour. So the SDK watches the
+    // selection change and asks the control for the CLOSE button's
+    // hit test, which is the only way to find out what the user aimed
+    // at.
+    bool closeButton = false;
+    // Fires when the user closes a tab.
+    //
+    // `index` is the tab that was closed. The SDK does NOT remove the
+    // tab itself: the tab list is a MODEL, and removing a model entry
+    // behind the application's back would leave the two out of step.
+    // The handler is expected to remove the tab (and its body).
+    Signal<SelectEvent> onTabClose;
+
+    // Which tab's close button is at the given CLIENT coordinate, or -1.
+    //
+    // The close button is a small X drawn at the RIGHT of the tab, and
+    // the native control does not say where it is — but TCM_GETITEMRECT
+    // gives the tab's rectangle, and the button sits in a fixed-size
+    // square at the tab's right edge.
+    //
+    // The size is `detail::TabCloseButtonSize()` — the SAME size the SDK
+    // draws the button with. The hit area and the drawn button have to
+    // agree, or the user aims at the X and the click lands on the tab.
+    //
+    // A small margin around the button makes the click comfortable
+    // without making the tab's text close it.
+    int TabCloseHitTest(int clientX, int clientY) const {
+        if (!hwnd || tabs.empty()) return -1;
+        const int btn = detail::TabCloseButtonSize();
+        // A small margin around the button, so a click just next to it
+        // still counts.
+        const int margin = 3;
+        for (int i = 0; i < (int)tabs.size(); ++i) {
+            RECT r{};
+            if (!::SendMessageW(hwnd, TCM_GETITEMRECT, (WPARAM)i, (LPARAM)&r)) continue;
+            // The button is centred vertically in the tab.
+            const int bx = r.right - btn - detail::DipToPx(2);
+            const int by = r.top + ((r.bottom - r.top) - btn) / 2;
+            if (clientX >= bx - margin && clientX <= bx + btn + margin &&
+                clientY >= by - margin && clientY <= by + btn + margin)
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    // The model this tab control is bound to.
+    //
+    // See `Slider::bindValue` for the reasoning — the field exists so
+    // that every value-bearing widget has the same shape.
+    Observable<int>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"TabControl"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
@@ -4066,6 +6440,49 @@ struct TabControl_ : Widget {
     void  OnSync() override;
       void  OnAfterSync() override;       // enforce body visibility last
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
+
+    // Bind the selected tab index to a model.
+    //
+    // The model owns the selection; the tab control writes the user's
+    // pick back into it. A programmatic change does NOT fire `onSelect` —
+    // see DESIGN.md §3.6.
+    TabControl_& bind(Observable<int>* obs) {
+        bindValue = obs;
+        return static_cast<TabControl_&>(Widget::bind<int>(obs,
+            [this](const int& v) {
+                // An index that names no tab yet is DEFERRED, not
+                // dropped: the tabs may still arrive. See
+                // ApplyPendingSelection.
+                if (v >= 0 && v >= (int)tabs.size()) return;
+                SetSelectedIndex(v);
+            }));
+    }
+
+    // Apply a bound selection that could not be applied YET.
+    //
+    // A selection is an index into the tab list, so it can only mean
+    // something once the tabs exist. When the list is still empty the
+    // index is stored and applied as soon as the tabs arrive — a model
+    // that says "tab 2" is not lost just because the tabs were added
+    // later.
+    void ApplyPendingSelection() {
+        if (!bindValue) return;
+        const int want = bindValue->get();
+        // The model says "no tab is selected" — the widget has to agree.
+        //
+        // The bound model OWNS the selection, so a cleared model (-1) has
+        // to clear the widget too. Without this the two disagreed: a tab
+        // inserted into a cleared tab control moved the widget's
+        // `selectedIndex` to the new tab while the model stayed at -1,
+        // and every later sync pass pushed the stale index back.
+        if (want < 0) {
+            if (selectedIndex != -1) SetSelectedIndex(-1);
+            return;
+        }
+        if (want >= (int)tabs.size()) return;   // still nothing to select
+        if (selectedIndex == want) return;
+        SetSelectedIndex(want);
+    }
 
       int InsertTab(int i, const std::wstring& title);
     void RemoveTab(int i);
@@ -4095,11 +6512,32 @@ struct TabControl_ : Widget {
     // selected page's body has to be shown. `ApplySelection()` does
     // both, and it is the single place that keeps the native strip,
     // the model index and the visible body in agreement.
+    //
+    // `-1` CLEARS the selection, and an out-of-range index means "no
+    // selection" as well (DESIGN.md §3.6). Both used to be IGNORED —
+    // the old body was `if (i >= 0 && i < tabs.size())`, so
+    // `SetSelectedIndex(-1)` left the old tab selected and the caller's
+    // "clear the selection" did nothing at all.
+    //
+    // The native strip has no "nothing selected" state — a tab control
+    // always has a current tab — so "no selection" is expressed by
+    // keeping the strip where it is while the model says -1. What the
+    // caller can rely on is that the MODEL is -1, and that the body's
+    // visibility follows the model.
     void SetSelectedIndex(int i) {
-        if (i >= 0 && i < (int)tabs.size()) {
-            selectedIndex = i;
+        const bool valid = (i >= 0 && i < (int)tabs.size());
+        selectedIndex = valid ? i : -1;
+        if (valid) {
             ApplySelection();
+        } else {
+            // No tab is selected: every body is hidden, because none of
+            // them is the selected page.
+            ApplyBodyVisibility();
         }
+        // The model follows a programmatic change too — a bound model
+        // OWNS the selection, so a change made in code has to reach it.
+        // The same rule as `Slider::SetValue`.
+        if (bindValue) bindValue->set_if_different(selectedIndex);
     }
     // Push the model's selection into the native control and re-apply
     // the body visibility.
@@ -4251,6 +6689,13 @@ struct Slider : Widget {
         int tickFreq = 1;
         bool noThumb = false;
         bool selectionRange = false;
+        // Bind the value to a model, in the same expression that builds the
+        // slider.
+        //
+        // See `Button::Options::bindText` for the reasoning. The binding
+        // is TWO-WAY: the model owns the value, and the slider writes the
+        // user's drag back into it.
+        Observable<int>* bindValue = nullptr;
     };
 
     Slider() = default;
@@ -4266,6 +6711,9 @@ struct Slider : Widget {
         tickFreq = o.tickFreq;
         noThumb = o.noThumb;
         selectionRange = o.selectionRange;
+        // The model owns the value once the slider is bound — `bind()`
+        // applies the model's CURRENT value immediately.
+        if (o.bindValue) bind(o.bindValue);
     }
 
     int  minValue = 0, maxValue = 100;
@@ -4302,6 +6750,15 @@ struct Slider : Widget {
         v = detail::ClampToRange(v, minValue, maxValue);
         value = v;
         if (hwnd) ::SendMessageW(hwnd, TBM_SETPOS, TRUE, v);
+        // The model follows a programmatic change too.
+        //
+        // A bound model OWNS the value, so a change made in code has to
+        // reach it — otherwise the model keeps a stale value the moment
+        // the app moves the slider itself. The same rule as `Progress`.
+        //
+        // `set_if_different` rather than `set`, so a change that does
+        // not move the value does not fire the watchers.
+        if (bindValue) bindValue->set_if_different(value);
     }
     void SetRange(int mn, int mx) {
         detail::ApplyRange(minValue, maxValue, value, mn, mx);
@@ -4309,6 +6766,14 @@ struct Slider : Widget {
             detail::PushTrackbarRange(hwnd, minValue, maxValue);
             ::SendMessageW(hwnd, TBM_SETPOS, TRUE, value);
         }
+        // The new range may have clamped the value — tell the model.
+        //
+        // A bound model OWNS the value, so a range change that moved the
+        // position has to reach it. Without this the model kept the
+        // out-of-range value while the control showed the clamped one —
+        // the two disagreed about what the slider is set to, and every
+        // later SETPOS of the stale value was rejected.
+        if (bindValue) bindValue->set_if_different(value);
     }
     Slider& bind(Observable<int>* obs) {
         bindValue = obs;
@@ -4360,6 +6825,17 @@ struct Progress : Widget {
         bool vertical = false;
         bool marquee = false;
         int marqueeMs = 30;
+        // Bind the value to a model, in the same expression that builds the
+        // progress bar.
+        //
+        // See `Button::Options::bindText` for the reasoning. The binding
+        // is TWO-WAY: the model owns the value, and the progress bar
+        // writes the user's change back into it.
+        //
+        // A progress bar has no user input of its own, but it DOES have
+        // a runtime range change (`SetRange`) and a `Delta()` step, and
+        // those move the value. The write-back makes the model follow.
+        Observable<int>* bindValue = nullptr;
     };
 
     Progress() = default;
@@ -4371,6 +6847,9 @@ struct Progress : Widget {
         vertical = o.vertical;
         marquee = o.marquee;
         marqueeMs = o.marqueeMs;
+        // The model owns the value once the bar is bound — `bind()`
+        // applies the model's CURRENT value immediately.
+        if (o.bindValue) bind(o.bindValue);
     }
 
     int  minValue = 0, maxValue = 100;
@@ -4382,6 +6861,11 @@ struct Progress : Widget {
     // PBS_MARQUEE was installed and which interval is running.
     bool marqueeApplied_ = false;
     int  marqueeMsApplied_ = 0;
+    // The model this bar is bound to.
+    //
+    // See `Slider::bindValue` for the reasoning — the field exists so
+    // that every value-bearing widget has the same shape.
+    Observable<int>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"Progress"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
@@ -4396,6 +6880,16 @@ struct Progress : Widget {
         v = detail::ClampToRange(v, minValue, maxValue);
         value = v;
         if (hwnd) ::SendMessageW(hwnd, PBM_SETPOS, v, 0);
+        // The model follows a programmatic change too.
+        //
+        // A progress bar has no user input of its own, but its value
+        // moves through `SetValue` / `SetRange` / `Delta()`. When the
+        // bar is bound, the model owns the value — so a programmatic
+        // change has to reach it, or the two disagree.
+        //
+        // `set_if_different` rather than `set`, so a change that does
+        // not move the value does not fire the watchers.
+        if (bindValue) bindValue->set_if_different(value);
     }
     // Programmatic range change for progress.
     void SetRange(int mn, int mx) {
@@ -4408,8 +6902,11 @@ struct Progress : Widget {
             detail::PushProgressRange(hwnd, minValue, maxValue);
             ::SendMessageW(hwnd, PBM_SETPOS, value, 0);
         }
+        // The new range may have clamped the value — tell the model.
+        if (bindValue) bindValue->set_if_different(value);
     }
     Progress& bind(Observable<int>* obs) {
+        bindValue = obs;
         return static_cast<Progress&>(Widget::bind<int>(obs,
             [this](const int& v) { SetValue(v); }));
     }
@@ -4433,6 +6930,8 @@ struct Progress : Widget {
         if (value > maxValue) value = maxValue;
         if (value < minValue) value = minValue;
         if (hwnd) ::SendMessageW(hwnd, PBM_SETPOS, (WPARAM)value, 0);
+        // The model follows the step — the bound model owns the value.
+        if (bindValue) bindValue->set_if_different(value);
         return value;
     }
     int  Delta(int d) {
@@ -4440,6 +6939,8 @@ struct Progress : Widget {
         if (value < minValue) value = minValue;
         if (value > maxValue) value = maxValue;
         if (hwnd) ::SendMessageW(hwnd, PBM_SETPOS, (WPARAM)value, 0);
+        // The model follows the step — the bound model owns the value.
+        if (bindValue) bindValue->set_if_different(value);
         return value;
     }
     enum class State { Normal = 0, Error = 1, Paused = 2 };
@@ -4458,6 +6959,13 @@ struct Scrollbar_ : Widget {
         int value = 0;
         int page = 1;
         bool vertical = false;
+        // Bind the value to a model, in the same expression that builds the
+        // scroll bar.
+        //
+        // See `Button::Options::bindText` for the reasoning. The binding
+        // is TWO-WAY: the model owns the value, and the scroll bar writes
+        // the user's scroll back into it.
+        Observable<int>* bindValue = nullptr;
     };
 
     Scrollbar_() = default;
@@ -4468,6 +6976,9 @@ struct Scrollbar_ : Widget {
         value = o.value;
         page = o.page;
         vertical = o.vertical;
+        // The model owns the value once the scroll bar is bound — `bind()`
+        // applies the model's CURRENT value immediately.
+        if (o.bindValue) bind(o.bindValue);
     }
 
     int  minValue = 0, maxValue = 100;
@@ -4516,6 +7027,9 @@ struct Scrollbar_ : Widget {
         v = detail::ClampToRange(v, minValue, maxValue, page);
         value = v;
         if (hwnd) ::SetScrollPos(hwnd, SB_CTL, v, TRUE);
+        // The model follows a programmatic change too — a bound model
+        // OWNS the value. The same rule as `Slider::SetValue`.
+        if (bindValue) bindValue->set_if_different(value);
     }
     // Programmatic range change for scrollbar.
     //
@@ -4534,6 +7048,15 @@ struct Scrollbar_ : Widget {
     // bound.
     void SetRange(int mn, int mx) {
         detail::ApplyRange(minValue, maxValue, value, mn, mx, page);
+        // The new range may have clamped the value — tell the model.
+        //
+        // A bound model OWNS the value, so a range change that moved the
+        // position has to reach it. Without this the model kept the
+        // out-of-range value while the thumb sat at the clamped one.
+        //
+        // The write-back happens BEFORE the early return, so it also runs
+        // on a widget whose native control does not exist yet.
+        if (bindValue) bindValue->set_if_different(value);
         if (!hwnd) return;
         SCROLLINFO si{}; si.cbSize = sizeof(si);
         si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
@@ -4550,6 +7073,8 @@ struct Scrollbar_ : Widget {
         if (pg > mx - mn) pg = mx - mn;
         minValue = mn; maxValue = mx; page = pg;
         value = detail::ClampToRange(pos, minValue, maxValue, page);
+        // The clamp may have moved the value — tell the model.
+        if (bindValue) bindValue->set_if_different(value);
         if (!hwnd) return;
         SCROLLINFO si{}; si.cbSize = sizeof(si);
         si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
@@ -4564,6 +7089,458 @@ struct Scrollbar_ : Widget {
 };
 using Scrollbar = Scrollbar_;
 
+namespace detail {
+    // ── Model value conversions ───────────────────────────────────────────
+    //
+    // Some widgets carry a value whose natural type is not something a
+    // model would want to hold: a date is a `SYSTEMTIME`, an IP address
+    // is four bytes, a hotkey is a modifier word plus a virtual key.
+    //
+    // These widgets bind to a `std::wstring` instead, and the conversion
+    // lives HERE so that every such widget speaks the SAME text format.
+    // Two widgets that each invented their own format would make a
+    // generic helper impossible: a caller could not write one function
+    // that handles both.
+    //
+    // The formats are the ones a person would type, because the model is
+    // usually shown in a text field somewhere:
+    //
+    //   date / datetime   "2026-10-30"  /  "2026-10-30 15:04"
+    //   IPv4              "192.168.0.1"
+    //   hotkey            "Ctrl+Shift+S"
+    //
+    // An empty string means "no value" — the null date, the empty IP, the
+    // unset hotkey.
+
+    // ===== The SysDateTimePick32 style bits =====
+    //
+    // These are spelled out here rather than taken from <commctrl.h>,
+    // because MinGW's header has the WRONG value for DTS_TIMEFORMAT:
+    //
+    //     MinGW:  #define DTS_TIMEFORMAT 0x9
+    //     Win32:  DTS_TIMEFORMAT 0x0008
+    //
+    // 0x9 is "time format AND spin buttons" (DTS_UPDOWN is 0x1), so a
+    // time-only picker built with MinGW's constant grew an
+    // "msctls_updown32" spinner child that nobody asked for. Measured:
+    //
+    //     style 0x08 -> no spinner child
+    //     style 0x09 -> spinner child present
+    //
+    // The other bits match the documented Win32 values.
+    inline constexpr DWORD kDTS_UPDOWN             = 0x0001;
+    inline constexpr DWORD kDTS_SHOWNONE           = 0x0002;
+    inline constexpr DWORD kDTS_LONGDATEFORMAT     = 0x0004;
+    inline constexpr DWORD kDTS_TIMEFORMAT         = 0x0008;
+    inline constexpr DWORD kDTS_APPCANPARSE        = 0x0010;
+    inline constexpr DWORD kDTS_RIGHTALIGN         = 0x0020;
+    // Every bit the SDK manages on a date-time picker.
+    inline constexpr DWORD kDTS_MANAGED = kDTS_UPDOWN | kDTS_SHOWNONE |
+                                          kDTS_LONGDATEFORMAT | kDTS_TIMEFORMAT |
+                                          kDTS_RIGHTALIGN;
+
+    // The marker year a TIME value carries.
+    //
+    // A time-only picker shows no date, so a TIME value has no date of
+    // its own — but "no date" is also the SDK's marker for "no value",
+    // and the two must not collide. A TIME value therefore carries this
+    // marker year, which means "there IS a value, and the clock is in
+    // wHour / wMinute / wSecond".
+    //
+    // The marker also keeps MIDNIGHT reachable: a bare zeroed clock
+    // (00:00:00) is a perfectly good time, and it would be unreachable
+    // if the marker were "the clock reads zero".
+    inline constexpr WORD kTimeMarkerYear = 1;
+
+    // Today's date, with the clock part cleared.
+    inline SYSTEMTIME TodaySystemTime() {
+        SYSTEMTIME st{};
+        ::GetSystemTime(&st);
+        st.wHour = 0; st.wMinute = 0; st.wSecond = 0; st.wMilliseconds = 0;
+        return st;
+    }
+
+    // The style bits that give a date-time picker its SHAPE.
+    //
+    //   Date      nothing (DTS_SHORTDATEFORMAT is 0x0) or
+    //             DTS_LONGDATEFORMAT for the long form
+    //   Time      DTS_TIMEFORMAT — and ONLY that
+    //   DateTime  DTS_TIMEFORMAT plus a CUSTOM format string, because
+    //             Win32 has no built-in "date and time" format: the
+    //             format bits select short date, long date, century date
+    //             or time, and "time" HIDES the date.
+    //
+    // The old code built the DateTime shape as
+    // `DTS_SHORTDATEFORMAT | DTS_TIMEFORMAT`. DTS_SHORTDATEFORMAT is
+    // 0x0, so that expression was just "time format" — and the picker
+    // showed the CLOCK ALONE, with the date hidden. Measured: a
+    // date-and-time picker displayed "13:45:00" and not the date.
+    //
+    // The custom format string is applied separately (it is a message,
+    // not a style bit), so this helper only returns the style bits.
+    inline DWORD DateTimePickerStyleBits(bool isTime, bool isDateTime, bool longFormat) {
+        // Time and DateTime both carry DTS_TIMEFORMAT; the difference
+        // between them is the CUSTOM FORMAT STRING, not a style bit.
+        if (isTime || isDateTime) return kDTS_TIMEFORMAT;
+        return longFormat ? kDTS_LONGDATEFORMAT : 0;
+    }
+    // The custom format string a date-and-time picker needs in order to
+    // show BOTH parts.
+    //
+    // Win32's date-time picker has no "date and time" style bit, so the
+    // only way to show both is a custom format string. The SDK uses the
+    // canonical form the model itself uses: "yyyy-MM-dd HH:mm".
+    inline constexpr const wchar_t* kDateTimeFormat = L"yyyy-MM-dd HH:mm";
+
+    // Which text form a date value uses.
+    //
+    // The three shapes mirror `DateTimePicker::Kind`:
+    //
+    //   Date      "2026-10-30"
+    //   DateTime  "2026-10-30 15:04"
+    //   Time      "15:04"
+    //
+    // The TIME form deliberately carries NO date. A time picker shows no
+    // date, so a model that carried one would put a date into the app's
+    // model that the user never picked.
+    enum class DateTextKind { Date, DateTime, Time };
+
+    // Is the SYSTEMTIME entirely zero?
+    inline bool IsZeroSystemTime(const SYSTEMTIME& st) {
+        return st.wYear == 0 && st.wMonth == 0 && st.wDay == 0 &&
+               st.wHour == 0 && st.wMinute == 0 && st.wSecond == 0 &&
+               st.wMilliseconds == 0;
+    }
+
+    // The canonical text form of a SYSTEMTIME, in the shape the widget
+    // asked for.
+    inline std::wstring FormatSystemTime(const SYSTEMTIME& st, DateTextKind kind) {
+        wchar_t buf[32];
+        switch (kind) {
+            case DateTextKind::Time:
+                // The empty state for a TIME value is a SYSTEMTIME with no
+                // marker year — the same marker the date forms use. The
+                // clock part alone cannot be the marker, because midnight
+                // (00:00:00) is a perfectly good time — a marker of "the
+                // clock reads zero" would make midnight unreachable.
+                if (st.wYear == 0) return std::wstring();
+                swprintf(buf, 32, L"%02u:%02u",
+                         (unsigned)st.wHour, (unsigned)st.wMinute);
+                break;
+            case DateTextKind::DateTime:
+                if (st.wYear == 0) return std::wstring();
+                swprintf(buf, 32, L"%04u-%02u-%02u %02u:%02u",
+                         (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
+                         (unsigned)st.wHour, (unsigned)st.wMinute);
+                break;
+            case DateTextKind::Date:
+            default:
+                if (st.wYear == 0) return std::wstring();
+                swprintf(buf, 32, L"%04u-%02u-%02u",
+                         (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay);
+                break;
+        }
+        return std::wstring(buf);
+    }
+
+    // The canonical text form of a SYSTEMTIME.
+    //
+    // `withTime` adds the clock part. A zeroed SYSTEMTIME (wYear == 0) is
+    // the "no date" state and becomes an empty string, because "0000-00-00"
+    // is not a date anyone wants to see in a text field.
+    inline std::wstring FormatSystemTime(const SYSTEMTIME& st, bool withTime) {
+        return FormatSystemTime(st, withTime ? DateTextKind::DateTime : DateTextKind::Date);
+    }
+
+    // Parse a canonical date string back into a SYSTEMTIME, in the shape
+    // the widget asked for.
+    //
+    // The date part must be "yyyy-mm-dd"; the time part, when present,
+    // is " hh:mm". A TIME value is "hh:mm" and carries no date at all —
+    // the widget fills in TODAY's date when it pushes the value to the
+    // native control, because Win32 REJECTS a dateless SYSTEMTIME.
+    //
+    // The result is zeroed when the text does not parse, which is the
+    // "no value" state.
+    inline SYSTEMTIME ParseSystemTime(const std::wstring& s, DateTextKind kind) {
+        SYSTEMTIME st{};
+        if (s.empty()) return st;
+        if (kind == DateTextKind::Time) {
+            int hour = 0, minute = 0, second = 0;
+            if (swscanf(s.c_str(), L"%d:%d:%d", &hour, &minute, &second) >= 2) {
+                if (hour < 0 || hour > 23) hour = 0;
+                if (minute < 0 || minute > 59) minute = 0;
+                if (second < 0 || second > 59) second = 0;
+                st.wYear     = kTimeMarkerYear;
+                st.wMonth    = 1;
+                st.wDay      = 1;
+                st.wHour     = (WORD)hour;
+                st.wMinute   = (WORD)minute;
+                st.wSecond   = (WORD)second;
+                st.wMilliseconds = 0;
+            }
+            return st;
+        }
+        int year = 0, month = 0, day = 0, hour = 0, minute = 0;
+        // The date part: exactly 10 characters, "yyyy-mm-dd".
+        if (s.size() < 10) return st;
+        if (swscanf(s.c_str(), L"%d-%d-%d", &year, &month, &day) != 3) return st;
+        if (year < 1 || year > 9999) return st;
+        if (month < 1 || month > 12) return st;
+        if (day < 1 || day > 31) return st;
+        // The optional time part.
+        if (s.size() >= 16 && s[10] == L' ') {
+            if (swscanf(s.c_str() + 11, L"%d:%d", &hour, &minute) == 2) {
+                if (hour < 0 || hour > 23) hour = 0;
+                if (minute < 0 || minute > 59) minute = 0;
+            }
+        }
+        st.wYear = (WORD)year;
+        st.wMonth = (WORD)month;
+        st.wDay = (WORD)day;
+        st.wHour = (WORD)hour;
+        st.wMinute = (WORD)minute;
+        st.wSecond = 0;
+        st.wMilliseconds = 0;
+        return st;
+    }
+
+    // Parse a canonical date string back into a SYSTEMTIME.
+    //
+    // The date part must be "yyyy-mm-dd"; the time part, when present,
+    // is " hh:mm". The result is zeroed when the text does not parse,
+    // which is the "no date" state.
+    inline SYSTEMTIME ParseSystemTime(const std::wstring& s) {
+        return ParseSystemTime(s, DateTextKind::Date);
+    }
+
+    // The canonical text form of an IPv4 address.
+    inline std::wstring FormatIpAddress(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+        wchar_t buf[32];
+        swprintf(buf, 32, L"%u.%u.%u.%u", (unsigned)a, (unsigned)b,
+                 (unsigned)c, (unsigned)d);
+        return std::wstring(buf);
+    }
+
+    // Parse a dotted-quad IPv4 address back into four bytes.
+    //
+    // Each octet must be a decimal number in 0..255. Anything else makes
+    // the whole parse fail, which yields the zero address — the same
+    // "no value" the widget starts with.
+    inline bool ParseIpAddress(const std::wstring& s, uint8_t& a, uint8_t& b,
+                               uint8_t& c, uint8_t& d) {
+        // The format is EXACTLY four dot-separated decimal octets — no
+        // more, no less.
+        //
+        // `swscanf` alone is not enough: it stops at the first thing it
+        // cannot use and reports success for the four conversions it DID
+        // make. So "1.2.3.4x" and "1.2.3.4.5" would both be accepted,
+        // leaving the address with a silently truncated tail. The text is
+        // therefore scanned by hand, so that "the whole string was
+        // consumed" is a condition the code can actually state.
+        size_t i = 0;
+        const size_t n = s.size();
+        uint8_t* out[4] = { &a, &b, &c, &d };
+        for (int part = 0; part < 4; ++part) {
+            if (part > 0) {
+                // The separator between the octets.
+                if (i >= n || s[i] != L'.') return false;
+                ++i;
+            }
+            // At least one digit.
+            if (i >= n || s[i] < L'0' || s[i] > L'9') return false;
+            unsigned v = 0;
+            int digits = 0;
+            while (i < n && s[i] >= L'0' && s[i] <= L'9') {
+                v = v * 10 + (unsigned)(s[i] - L'0');
+                // More than three digits cannot be an octet, and the
+                // accumulation would overflow on a long enough run.
+                if (++digits > 3) return false;
+                ++i;
+            }
+            if (v > 255) return false;
+            *out[part] = (uint8_t)v;
+        }
+        // Nothing may follow the fourth octet.
+        if (i != n) return false;
+        return true;
+    }
+
+    // The canonical text form of a hotkey.
+    //
+    // The modifiers come first, in a fixed order (Ctrl, Alt, Shift, Win),
+    // so the same combo always produces the same string — a model that
+    // compares strings would otherwise see a change every time the
+    // modifiers were re-ordered.
+    inline std::wstring FormatHotkey(WORD modifiers, WORD vkey) {
+        if (vkey == 0) return std::wstring();
+        std::wstring s;
+        auto add = [&](const wchar_t* name) {
+            if (!s.empty()) s += L"+";
+            s += name;
+        };
+        if (modifiers & HOTKEYF_CONTROL) add(L"Ctrl");
+        if (modifiers & HOTKEYF_ALT)     add(L"Alt");
+        if (modifiers & HOTKEYF_SHIFT)   add(L"Shift");
+        if (modifiers & HOTKEYF_EXT)     add(L"Win");
+        // The key itself.
+        wchar_t key[32] = {};
+        // A single printable character is spelled as itself, so "S" does
+        // not come out as "83".
+        if (vkey >= 0x30 && vkey <= 0x39) {          // 0-9
+            key[0] = (wchar_t)vkey; key[1] = 0;
+        } else if (vkey >= 0x41 && vkey <= 0x5A) {   // A-Z
+            key[0] = (wchar_t)vkey; key[1] = 0;
+        } else if (vkey >= 0x70 && vkey <= 0x87) {   // F1-F18
+            swprintf(key, 32, L"F%u", (unsigned)(vkey - 0x6F));
+        } else if (vkey == VK_SPACE) {
+            wcscpy(key, L"Space");
+        } else if (vkey == VK_ESCAPE) {
+            wcscpy(key, L"Esc");
+        } else if (vkey == VK_TAB) {
+            wcscpy(key, L"Tab");
+        } else if (vkey == VK_RETURN) {
+            wcscpy(key, L"Enter");
+        } else if (vkey == VK_BACK) {
+            wcscpy(key, L"Backspace");
+        } else if (vkey == VK_INSERT) {
+            wcscpy(key, L"Ins");
+        } else if (vkey == VK_DELETE) {
+            wcscpy(key, L"Del");
+        } else if (vkey == VK_HOME) {
+            wcscpy(key, L"Home");
+        } else if (vkey == VK_END) {
+            wcscpy(key, L"End");
+        } else if (vkey == VK_LEFT) {
+            wcscpy(key, L"Left");
+        } else if (vkey == VK_RIGHT) {
+            wcscpy(key, L"Right");
+        } else if (vkey == VK_UP) {
+            wcscpy(key, L"Up");
+        } else if (vkey == VK_DOWN) {
+            wcscpy(key, L"Down");
+        } else {
+            swprintf(key, 32, L"0x%02X", (unsigned)vkey);
+        }
+        if (!s.empty()) s += L"+";
+        s += key;
+        return s;
+    }
+
+    // Parse a hotkey string back into a modifier word plus a virtual key.
+    //
+    // The modifiers may appear in any order and in any case; the key may
+    // be a single character, "F1".."F18", or one of the named keys that
+    // FormatHotkey produces.
+    inline bool ParseHotkey(const std::wstring& s, WORD& modifiers, WORD& vkey) {
+        modifiers = 0;
+        vkey = 0;
+        if (s.empty()) return false;
+        // Split on '+'. The LAST part is the key; everything before it is
+        // a modifier.
+        std::vector<std::wstring> parts;
+        size_t start = 0;
+        while (true) {
+            const size_t plus = s.find(L'+', start);
+            if (plus == std::wstring::npos) {
+                parts.push_back(s.substr(start));
+                break;
+            }
+            parts.push_back(s.substr(start, plus - start));
+            start = plus + 1;
+        }
+        if (parts.empty()) return false;
+        const std::wstring keyPart = parts.back();
+        for (size_t i = 0; i + 1 < parts.size(); ++i) {
+            std::wstring m = parts[i];
+            // Lower-case it, so "ctrl" and "CTRL" both work.
+            for (wchar_t& c : m) c = (wchar_t)::towlower(c);
+            if (m == L"ctrl" || m == L"control") modifiers |= HOTKEYF_CONTROL;
+            else if (m == L"alt")  modifiers |= HOTKEYF_ALT;
+            else if (m == L"shift") modifiers |= HOTKEYF_SHIFT;
+            else if (m == L"win" || m == L"windows") modifiers |= HOTKEYF_EXT;
+            else return false;   // an unknown modifier is a caller error
+        }
+        if (keyPart.empty()) return false;
+        // A single character is the key itself.
+        if (keyPart.size() == 1) {
+            const wchar_t c = keyPart[0];
+            if (c >= L'a' && c <= L'z') { vkey = (WORD)(c - L'a' + L'A'); return true; }
+            if (c >= L'A' && c <= L'Z') { vkey = (WORD)c; return true; }
+            if (c >= L'0' && c <= L'9') { vkey = (WORD)c; return true; }
+            return false;
+        }
+        // The hex fallback, "0x1D".
+        //
+        // `FormatHotkey` falls back to this form for a virtual key it
+        // cannot spell by name (VK_F8's little cousins, OEM keys, the
+        // media keys). Without a parser for it, a hotkey whose key was
+        // not one of the named ones could be FORMATTED but never PARSED
+        // — so a bound hotkey could not round-trip, and the model
+        // rewrote the text to something the parser rejected.
+        //
+        // The hex digits are parsed strictly: "0x1Dzz" is rejected, the
+        // same rule the F-key suffix follows.
+        if (keyPart.size() >= 3 && keyPart[0] == L'0' &&
+            (keyPart[1] == L'x' || keyPart[1] == L'X')) {
+            unsigned value = 0;
+            bool anyDigit = false;
+            for (size_t i = 2; i < keyPart.size(); ++i) {
+                const wchar_t c = keyPart[i];
+                unsigned digit;
+                if (c >= L'0' && c <= L'9')      digit = (unsigned)(c - L'0');
+                else if (c >= L'a' && c <= L'f') digit = (unsigned)(c - L'a' + 10);
+                else if (c >= L'A' && c <= L'F') digit = (unsigned)(c - L'A' + 10);
+                else return false;    // a trailing garbage character
+                value = value * 16 + digit;
+                if (value > 0xFF) return false;
+                anyDigit = true;
+            }
+            if (!anyDigit || value == 0) return false;
+            vkey = (WORD)value;
+            return true;
+        }
+        // The named keys, matched case-insensitively.
+        auto eq = [&](const wchar_t* name) {
+            return ::_wcsicmp(keyPart.c_str(), name) == 0;
+        };
+        // The F-keys.
+        //
+        // The digits are parsed STRICTLY. `_wtoi` stopped at the first
+        // non-digit, so "F1abc" parsed as F1 — a malformed hotkey was
+        // silently accepted as a different, valid one.
+        //
+        // The range is F1..F24, matching what `FormatHotkey` can emit
+        // (it spells the whole 0x70..0x87 range). The old limit of 18
+        // meant a hotkey formatted as "F20" could not be parsed back.
+        if (keyPart.size() >= 2 && (keyPart[0] == L'f' || keyPart[0] == L'F')) {
+            int n = 0;
+            for (size_t i = 1; i < keyPart.size(); ++i) {
+                const wchar_t c = keyPart[i];
+                if (c < L'0' || c > L'9') return false;   // trailing garbage
+                n = n * 10 + (c - L'0');
+                if (n > 24) return false;
+            }
+            if (n >= 1) { vkey = (WORD)(0x6F + n); return true; }
+            return false;
+        }
+        if (eq(L"space"))     { vkey = VK_SPACE; return true; }
+        if (eq(L"esc") || eq(L"escape")) { vkey = VK_ESCAPE; return true; }
+        if (eq(L"tab"))       { vkey = VK_TAB; return true; }
+        if (eq(L"enter") || eq(L"return")) { vkey = VK_RETURN; return true; }
+        if (eq(L"backspace")) { vkey = VK_BACK; return true; }
+        if (eq(L"ins") || eq(L"insert")) { vkey = VK_INSERT; return true; }
+        if (eq(L"del") || eq(L"delete")) { vkey = VK_DELETE; return true; }
+        if (eq(L"home"))      { vkey = VK_HOME; return true; }
+        if (eq(L"end"))       { vkey = VK_END; return true; }
+        if (eq(L"left"))      { vkey = VK_LEFT; return true; }
+        if (eq(L"right"))     { vkey = VK_RIGHT; return true; }
+        if (eq(L"up"))        { vkey = VK_UP; return true; }
+        if (eq(L"down"))      { vkey = VK_DOWN; return true; }
+        return false;
+    }
+}
+
 // ===== Misc =====
 
 struct Hotkey : Widget {
@@ -4572,6 +7549,18 @@ struct Hotkey : Widget {
         WidgetOptions common{};
         WORD modifiers = 0;
         WORD vkey = 0;
+        // Bind the hotkey to a model, in the same expression that builds
+        // the hotkey control.
+        //
+        // See `Button::Options::bindText` for the reasoning. The binding
+        // is TWO-WAY: the model owns the combo, and the control writes
+        // the user's pick back into it.
+        //
+        // The bound value is the combo as TEXT — "Ctrl+Shift+S" — because
+        // a hotkey is a modifier word plus a virtual key, which is not a
+        // thing a model would want to carry. An empty string means "no
+        // hotkey".
+        Observable<std::wstring>* bindValue = nullptr;
     };
 
     Hotkey() = default;
@@ -4579,17 +7568,64 @@ struct Hotkey : Widget {
         applyCommon(o.common);
         modifiers = o.modifiers;
         vkey = o.vkey;
+        // The model owns the combo once the control is bound — `bind()`
+        // applies the model's CURRENT value immediately.
+        if (o.bindValue) bind(o.bindValue);
     }
 
     WORD modifiers = 0;
     WORD vkey = 0;
     Signal<ChangeEvent> onChange;
+    // The model this control is bound to.
+    //
+    // See `Slider::bindValue` for the reasoning — the field exists so
+    // that every value-bearing widget has the same shape.
+    Observable<std::wstring>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"Hotkey"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
+
+    // Bind the hotkey combo to a model.
+    //
+    // The model owns the combo; the control writes the user's pick back
+    // into it. The bound value is the combo as TEXT — "Ctrl+Shift+S".
+    // An empty string means "no hotkey".
+    Hotkey& bind(Observable<std::wstring>* obs) {
+        bindValue = obs;
+        return static_cast<Hotkey&>(Widget::bind<std::wstring>(obs,
+            [this](const std::wstring& s) { SetHotkeyText(s); }));
+    }
+
+    // The current combo as text — "Ctrl+Shift+S", or an empty string
+    // when no hotkey is set.
+    std::wstring GetHotkeyText() const {
+        return detail::FormatHotkey(modifiers, vkey);
+    }
+
+    // Set the combo from its text form. A string that does not parse
+    // leaves the combo alone.
+    void SetHotkeyText(const std::wstring& s) {
+        WORD m = 0, v = 0;
+        if (s.empty()) {
+            modifiers = 0;
+            vkey = 0;
+            if (hwnd) ::SendMessageW(hwnd, HKM_SETHOTKEY, 0, 0);
+            // The model follows a programmatic change too — a bound
+            // model OWNS the combo. The same rule as `Slider::SetValue`.
+            if (bindValue) bindValue->set_if_different(std::wstring());
+            return;
+        }
+        if (!detail::ParseHotkey(s, m, v)) return;
+        modifiers = m;
+        vkey = v;
+        if (hwnd) ::SendMessageW(hwnd, HKM_SETHOTKEY, MAKEWORD(v, m), 0);
+        // The model follows a programmatic change too — a bound model
+        // OWNS the combo. The same rule as `Slider::SetValue`.
+        if (bindValue) bindValue->set_if_different(GetHotkeyText());
+    }
 };
 
 struct DateTimePicker : Widget {
@@ -4606,6 +7642,24 @@ struct DateTimePicker : Widget {
         bool showNone = false;
         bool rightAlign = false;
         std::wstring customFormat = {};
+        // The selectable date range, in the model.
+        //
+        // A zeroed bound means "this end is unbounded". See
+        // `DateTimePicker::rangeMin` for why the range lives in the model.
+        SYSTEMTIME rangeMin = {};
+        SYSTEMTIME rangeMax = {};
+        // Bind the date to a model, in the same expression that builds
+        // the date picker.
+        //
+        // See `Button::Options::bindText` for the reasoning. The binding
+        // is TWO-WAY: the model owns the date, and the control writes
+        // the user's pick back into it.
+        //
+        // The bound value is the date as TEXT — "2026-10-30" for a date
+        // picker, "2026-10-30 15:04" for a date-and-time one, "15:04" for
+        // a time-only one — because a `SYSTEMTIME` is a Windows type that a
+        // model would rather not carry. An empty string means "no date".
+        Observable<std::wstring>* bindValue = nullptr;
     };
 
     DateTimePicker() = default;
@@ -4618,6 +7672,11 @@ struct DateTimePicker : Widget {
         showNone = o.showNone;
         rightAlign = o.rightAlign;
         customFormat = o.customFormat;
+        rangeMin = o.rangeMin;
+        rangeMax = o.rangeMax;
+        // The model owns the date once the control is bound — `bind()`
+        // applies the model's CURRENT value immediately.
+        if (o.bindValue) bind(o.bindValue);
     }
     // DTS_SHORTDATEFORMAT / DTS_TIMEFORMAT / DTS_LONGDATEFORMAT
     bool longFormat = true;        // DTS_LONGDATEFORMAT (only when kind_ == Date)
@@ -4632,13 +7691,120 @@ struct DateTimePicker : Widget {
     // keep a sync pass idempotent — re-issuing it on every layout would
     // rebuild the field's text for no reason.
     std::wstring formatApplied_;
+    // The format used when the caller supplied none.
+    //
+    // `kind_` is a PUBLIC field, so it can change at any time — and the
+    // resolved default format depends on it (a date-and-time picker shows
+    // "yyyy-MM-dd HH:mm", a date-only picker shows the locale default).
+    // So the resolved value is kept in a member and refreshed whenever
+    // `kind_` is assigned.
+    //
+    // The alternative — resolving the format on every call — meant a
+    // `std::wstring` COPY per sync pass, i.e. a heap allocation per
+    // layout for a value that is almost always a compile-time constant.
+    std::wstring defaultFormat_;
+    // The `kind_` that `defaultFormat_` was resolved for.
+    //
+    // `kind_` is a PUBLIC field, so it can be assigned at any time and the
+    // resolved format has to follow. The check is a comparison against a
+    // cached value — cheap — and only a REAL change re-resolves the
+    // format, so the common case (no change) costs no allocation at all.
+    Kind defaultFormatKind_ = Kind::Date;
+    // Keep the resolved default format in step with `kind_`.
+    void refreshDefaultFormat() {
+        if (defaultFormatKind_ == kind_) return;
+        defaultFormatKind_ = kind_;
+        defaultFormat_ = (kind_ == Kind::DateTime) ? detail::kDateTimeFormat
+                                                    : std::wstring();
+    }
     Signal<ChangeEvent> onChange;
+    // The model this control is bound to.
+    //
+    // See `Slider::bindValue` for the reasoning — the field exists so
+    // that every value-bearing widget has the same shape.
+    Observable<std::wstring>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"DateTime"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
+
+    // Which text form this control's value uses.
+    //
+    // The three kinds map onto three different model shapes, and the
+    // mapping has to be in ONE place — the parse side and the format
+    // side have to agree exactly, or a model would come back changed
+    // after a round trip.
+    detail::DateTextKind textKind() const {
+        switch (kind_) {
+            case Kind::Time:     return detail::DateTextKind::Time;
+            case Kind::DateTime: return detail::DateTextKind::DateTime;
+            case Kind::Date:
+            default:             return detail::DateTextKind::Date;
+        }
+    }
+
+    // Normalize the model's value for the current kind.
+    //
+    // A TIME-only control shows no date, so the model's DATE part is not
+    // something the user can see or change there. It is kept (not
+    // discarded) so that flipping a picker from a date to a time and back
+    // does not lose the date the app had set — but it is replaced with
+    // the marker year when the value has NO date of its own, so that the
+    // model can tell "a clock" from "no value".
+    //
+    // An ENTIRELY zeroed value is left alone: it is the "no value"
+    // marker, and turning it into a marked value would make a cleared
+    // time picker show midnight.
+    void NormalizeValueForKind() {
+        if (kind_ != Kind::Time) return;
+        if (detail::IsZeroSystemTime(value)) return;
+        if (value.wYear == 0) {
+            value.wYear  = detail::kTimeMarkerYear;
+            value.wMonth = 1;
+            value.wDay   = 1;
+        }
+    }
+
+    // The format string the control is actually displaying.
+    //
+    // A date-and-time picker has NO built-in Win32 format for "show
+    // both" — the format bits select short date, long date, century date
+    // or time, and "time" HIDES the date. So the only way to show both
+    // parts is a custom format string, and the SDK supplies the canonical
+    // one when the caller did not.
+    //
+    // An explicit `customFormat` always wins.
+    //
+    // The return is a REFERENCE to a member, not a fresh string: the
+    // sync pass calls this on EVERY layout, and a returned-by-value
+    // `std::wstring` meant a heap allocation for the format string every
+    // single pass — even for the common case where the format is a
+    // compile-time constant.
+    //
+    // `defaultFormat_` holds the resolved value for the cases the
+    // caller did not supply: the canonical date-time format for a
+    // date-and-time picker, and the empty string for everything else.
+    const std::wstring& effectiveFormat() {
+        refreshDefaultFormat();
+        if (!customFormat.empty()) return customFormat;
+        return defaultFormat_;
+    }
+
+    // Bind the date to a model.
+    //
+    // The model owns the date; the control writes the user's pick back
+    // into it. The bound value is the date as TEXT — "2026-10-30", or
+    // "2026-10-30 15:04" for a date-and-time control, or "15:04" for a
+    // time-only one. An empty string means "no date".
+    DateTimePicker& bind(Observable<std::wstring>* obs) {
+        bindValue = obs;
+        return static_cast<DateTimePicker&>(Widget::bind<std::wstring>(obs,
+            [this](const std::wstring& s) {
+                SetValue(detail::ParseSystemTime(s, textKind()));
+            }));
+    }
     // Programmatic setter.
     //
     // A zeroed SYSTEMTIME (wYear == 0) means "no date" and is pushed as
@@ -4648,9 +7814,74 @@ struct DateTimePicker : Widget {
     // the old date on screen. IsNull() will then report false and the
     // model and the control still agree, so the failure is visible rather
     // than a stale control.
+    //
+    // A TIME-only control is the exception, and it is the exception in
+    // BOTH directions:
+    //
+    //   * A time has no date, so the model's "no value" marker (a zeroed
+    //     SYSTEMTIME) cannot also mean "a valid time". For a time-only
+    //     control the marker is an ENTIRELY zeroed SYSTEMTIME — the
+    //     clock part alone cannot be the marker, because midnight
+    //     (00:00:00) is a perfectly good time. A value that carries a
+    //     clock but no date gets the marker year, so it is a value.
+    //
+    //   * Win32 REJECTS a dateless SYSTEMTIME (measured: the
+    //     DTM_SETSYSTEMTIME call FAILS and the control keeps its old
+    //     value), so the date part is filled in with TODAY's date for
+    //     the duration of the write. The model keeps whatever date it
+    //     had, so flipping a picker from a date to a time and back does
+    //     not lose the date the app had set.
+    //
+    // So for a time-only control `SetValue` always sets a CLOCK — use
+    // `Clear()` to clear it, the same way a date picker is cleared.
     void  SetValue(const SYSTEMTIME& v) {
         value = v;
-        if (hwnd) DateTime_SetSystemtime(hwnd, value.wYear ? GDT_VALID : GDT_NONE, &value);
+        if (kind_ == Kind::Time) {
+            if (detail::IsZeroSystemTime(v)) {
+                // An entirely empty value IS the "no value" marker here.
+                value = SYSTEMTIME{};
+                PushValueToControl(value);
+                WriteBackDate();
+                return;
+            }
+            // A clock with no date of its own still needs a marker year,
+            // so the model can tell "a value" from "no value".
+            if (value.wYear == 0) {
+                value.wYear  = detail::kTimeMarkerYear;
+                value.wMonth = 1;
+                value.wDay   = 1;
+            }
+        }
+        PushValueToControl(value);
+        // The model follows a programmatic change too — a bound model
+        // OWNS the date, so a change made in code has to reach it.
+        // The same rule as `Slider::SetValue`.
+        WriteBackDate();
+    }
+    // Push a value into the native control.
+    //
+    // A TIME-only value carries no date, so the date part is filled in
+    // with TODAY's date for the duration of the write — Win32 rejects a
+    // dateless SYSTEMTIME outright (the DTM_SETSYSTEMTIME call FAILS and
+    // the control keeps its old value).
+    void PushValueToControl(const SYSTEMTIME& v) {
+        if (!hwnd) return;
+        if (kind_ == Kind::Time) {
+            if (v.wYear == 0) {
+                // "No value" — the control can only hold that with
+                // DTS_SHOWNONE.
+                DateTime_SetSystemtime(hwnd, GDT_NONE, nullptr);
+                return;
+            }
+            SYSTEMTIME withDate = v;
+            const SYSTEMTIME today = detail::TodaySystemTime();
+            withDate.wYear  = today.wYear;
+            withDate.wMonth = today.wMonth;
+            withDate.wDay   = today.wDay;
+            DateTime_SetSystemtime(hwnd, GDT_VALID, &withDate);
+            return;
+        }
+        DateTime_SetSystemtime(hwnd, v.wYear ? GDT_VALID : GDT_NONE, &v);
     }
     // Query with null-state awareness
     bool GetValue(SYSTEMTIME& out) const {
@@ -4667,15 +7898,43 @@ struct DateTimePicker : Widget {
     // Custom format string (DTM_SETFORMAT). If empty, default is used.
     void SetFormat(const std::wstring& fmt) {
         customFormat = fmt;
-        if (hwnd) ::SendMessageW(hwnd, DTM_SETFORMAT, 0, (LPARAM)fmt.c_str());
+        if (hwnd) ::SendMessageW(hwnd, DTM_SETFORMATW, 0, (LPARAM)fmt.c_str());
+        formatApplied_ = fmt;
     }
-    // Min/max selectable date range
+    // Min/max selectable date range.
+    //
+    // The range lives in the MODEL, not only in the native control.
+    //
+    // It used to be sent straight to the control and forgotten, which
+    // meant two things went wrong:
+    //
+    //   * `OnSync()` had no way to re-apply it, so it could not detect
+    //     that the range had been lost;
+    //   * a REBUILD — which the SDK does whenever a creation-time style
+    //     bit changes — dropped the range entirely, because the rebuilt
+    //     control starts with no range at all.
+    //
+    // The MonthCalendar has the right shape already (`rangeMin` /
+    // `rangeMax` in the model, pushed from `OnSync`); this brings the
+    // date-time picker in line with it.
+    SYSTEMTIME rangeMin{};
+    SYSTEMTIME rangeMax{};
+
     void SetRange(const SYSTEMTIME* minD, const SYSTEMTIME* maxD) {
+        rangeMin = minD ? *minD : SYSTEMTIME{};
+        rangeMax = maxD ? *maxD : SYSTEMTIME{};
+        ApplyRange();
+    }
+    // The range the model holds.
+    SYSTEMTIME GetRangeMin() const { return rangeMin; }
+    SYSTEMTIME GetRangeMax() const { return rangeMax; }
+    // Push the model's range into the control.
+    void ApplyRange() {
         if (!hwnd) return;
         SYSTEMTIME st[2] = {};
         DWORD flags = 0;
-        if (minD) { st[0] = *minD; flags |= GDTR_MIN; }
-        if (maxD) { st[1] = *maxD; flags |= GDTR_MAX; }
+        if (rangeMin.wYear) { st[0] = rangeMin; flags |= GDTR_MIN; }
+        if (rangeMax.wYear) { st[1] = rangeMax; flags |= GDTR_MAX; }
         ::SendMessageW(hwnd, DTM_SETRANGE, flags, (LPARAM)(flags ? st : nullptr));
     }
     void Clear() {
@@ -4692,16 +7951,45 @@ struct DateTimePicker : Widget {
         // a write on every sync pass), the model is kept in step with what
         // the control actually holds.
         value = SYSTEMTIME{};
-        if (!hwnd) return;
+        if (!hwnd) {
+            // No control yet — the model still owns the date, so the
+            // cleared value has to reach it.
+            WriteBackDate();
+            return;
+        }
         if (!showNone) {
             // No empty state on this control — read the date back so the
             // model keeps agreeing with the screen.
             SYSTEMTIME cur{};
             if (::SendMessageW(hwnd, DTM_GETSYSTEMTIME, 0, (LPARAM)&cur) == GDT_VALID)
                 value = cur;
+            // The model follows a programmatic clear too — a bound model
+            // OWNS the date. Without this the model kept the old date
+            // while the control showed an empty field.
+            WriteBackDate();
             return;
         }
         DateTime_SetSystemtime(hwnd, GDT_NONE, nullptr);
+        // The model follows a programmatic clear too — a bound model
+        // OWNS the date. Without this the model kept the old date while
+        // the control showed an empty field.
+        WriteBackDate();
+    }
+    // Push the model's date into the bound Observable.
+    //
+    // The write-back is a helper because `Clear()` has TWO exits that
+    // both change `value` — the "no empty state" path restores the
+    // control's own date, the normal path leaves it empty — and both
+    // have to reach the model.
+    //
+    // The TEXT SHAPE depends on the kind: a date picker writes
+    // "2026-10-30", a date-and-time picker "2026-10-30 15:04", and a
+    // time-only picker "15:04" — the clock ALONE, because a time picker
+    // shows no date and the model must not carry one the user never
+    // picked.
+    void WriteBackDate() {
+        if (!bindValue) return;
+        bindValue->set_if_different(detail::FormatSystemTime(value, textKind()));
     }
 };
 using DateTime = DateTimePicker;
@@ -4726,6 +8014,16 @@ struct IpAddress_ : Widget {
         uint8_t b = 0;
         uint8_t c = 0;
         uint8_t d = 0;
+        // Bind the address to a model, in the same expression that builds
+        // the IP address control.
+        //
+        // See `Button::Options::bindText` for the reasoning. The binding
+        // is TWO-WAY: the model owns the address, and the control writes
+        // the user's edit back into it.
+        //
+        // The bound value is the address as TEXT — "192.168.0.1" — because
+        // four bytes are not a thing a model would want to carry.
+        Observable<std::wstring>* bindValue = nullptr;
     };
 
     IpAddress_() = default;
@@ -4735,10 +8033,18 @@ struct IpAddress_ : Widget {
         b = o.b;
         c = o.c;
         d = o.d;
+        // The model owns the address once the control is bound — `bind()`
+        // applies the model's CURRENT value immediately.
+        if (o.bindValue) bind(o.bindValue);
     }
 
     uint8_t a = 0, b = 0, c = 0, d = 0;
     Signal<ChangeEvent> onChange;
+    // The model this control is bound to.
+    //
+    // See `Slider::bindValue` for the reasoning — the field exists so
+    // that every value-bearing widget has the same shape.
+    Observable<std::wstring>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"IpAddress"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
@@ -4746,6 +8052,30 @@ struct IpAddress_ : Widget {
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
     void  SetValue(uint8_t a_, uint8_t b_, uint8_t c_, uint8_t d_);
+
+    // Bind the address to a model.
+    //
+    // The model owns the address; the control writes the user's edit back
+    // into it. The bound value is the address as TEXT — "192.168.0.1".
+    IpAddress_& bind(Observable<std::wstring>* obs) {
+        bindValue = obs;
+        return static_cast<IpAddress_&>(Widget::bind<std::wstring>(obs,
+            [this](const std::wstring& s) { SetValueText(s); }));
+    }
+
+    // The current address as text — "192.168.0.1".
+    std::wstring GetValueText() const {
+        return detail::FormatIpAddress(a, b, c, d);
+    }
+
+    // Set the address from its text form. A string that does not parse
+    // leaves the address alone.
+    void SetValueText(const std::wstring& s) {
+        uint8_t na = 0, nb = 0, nc = 0, nd = 0;
+        if (!detail::ParseIpAddress(s, na, nb, nc, nd)) return;
+        SetValue(na, nb, nc, nd);
+    }
+
     ~IpAddress_() override;
 };
 using IpAddress = IpAddress_;
@@ -4758,7 +8088,25 @@ struct MonthCalendar_ : Widget {
         SYSTEMTIME valueEnd = {};
         SYSTEMTIME rangeMin = {};
         SYSTEMTIME rangeMax = {};
+        // The day the calendar starts the week on (-1 = the system's own
+        // default), and the date the calendar circles as "today".
+        //
+        // Both live in the model so a rebuilt calendar gets them back.
+        int  firstDayOfWeek = -1;
+        SYSTEMTIME today = {};
+        bool hasToday = false;
         bool multiSelect = false;
+        // Bind the selected date to a model, in the same expression that
+        // builds the calendar.
+        //
+        // See `Button::Options::bindText` for the reasoning. The binding
+        // is TWO-WAY: the model owns the selection, and the calendar
+        // writes the user's pick back into it.
+        //
+        // The bound value is the date as TEXT — "2026-10-30". A
+        // multi-select calendar's range is bound as "2026-10-30" for a
+        // single day and "2026-10-30 .. 2026-11-05" for a range.
+        Observable<std::wstring>* bindValue = nullptr;
     };
 
     MonthCalendar_() = default;
@@ -4768,7 +8116,13 @@ struct MonthCalendar_ : Widget {
         valueEnd = o.valueEnd;
         rangeMin = o.rangeMin;
         rangeMax = o.rangeMax;
+        firstDayOfWeek = o.firstDayOfWeek;
+        today = o.today;
+        hasToday = o.hasToday;
         multiSelect = o.multiSelect;
+        // The model owns the selection once the calendar is bound —
+        // `bind()` applies the model's CURRENT value immediately.
+        if (o.bindValue) bind(o.bindValue);
     }
 
     SYSTEMTIME value{};
@@ -4785,12 +8139,57 @@ struct MonthCalendar_ : Widget {
     SYSTEMTIME rangeMax{};
     bool multiSelect = false;     // MCS_MULTISELECT
     Signal<SelectEvent> onSelect;
+    // The model this calendar is bound to.
+    //
+    // See `Slider::bindValue` for the reasoning — the field exists so
+    // that every value-bearing widget has the same shape.
+    Observable<std::wstring>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"MonthCalendar"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
+
+    // Bind the selected date to a model.
+    //
+    // The model owns the selection; the calendar writes the user's pick
+    // back into it. The bound value is the date as TEXT — "2026-10-30",
+    // or "2026-10-30 .. 2026-11-05" for a multi-select range.
+    MonthCalendar_& bind(Observable<std::wstring>* obs) {
+        bindValue = obs;
+        return static_cast<MonthCalendar_&>(Widget::bind<std::wstring>(obs,
+            [this](const std::wstring& s) { SetSelectionText(s); }));
+    }
+
+    // The current selection as text — "2026-10-30", or
+    // "2026-10-30 .. 2026-11-05" for a multi-select range.
+    std::wstring GetSelectionText() const;
+
+    // The selection text built from the MODEL's value.
+    //
+    // `GetSelectionText()` reads the selection back OUT of the native
+    // control, which is the right thing for a QUERY but the wrong thing
+    // for a write-back: a write-back has to describe what was just set,
+    // and the control may not have been updated yet — or may have been
+    // changed by something else in between.
+    //
+    // Measured: `SetSelectionText("2024-06-15")` wrote the model back
+    // with the selection the control had BEFORE the call (today's date),
+    // which then re-entered `SetSelectionText()` through the model's
+    // watcher and clobbered the value that was being set.
+    std::wstring SelectionTextFromModel() const {
+        const std::wstring a = detail::FormatSystemTime(value, false);
+        if (a.empty()) return std::wstring();
+        if (!multiSelect) return a;
+        const std::wstring b = detail::FormatSystemTime(valueEnd, false);
+        // A one-day range is just the day itself.
+        if (b.empty() || b == a) return a;
+        return a + L" .. " + b;
+    }
+
+    // Select the date (or range) named by `s`.
+    void SetSelectionText(const std::wstring& s);
 
     // Programmatic selection
     //
@@ -4800,13 +8199,21 @@ struct MonthCalendar_ : Widget {
     void SetSelection(const SYSTEMTIME& date) {
         value = date;
         valueEnd = date;
-        if (!hwnd) return;
-        if (multiSelect) {
-            SYSTEMTIME r[2] = { date, date };
-            ::SendMessageW(hwnd, MCM_SETSELRANGE, 0, (LPARAM)r);
-        } else {
-            ::SendMessageW(hwnd, MCM_SETCURSEL, 0, (LPARAM)&date);
+        // The CONTROL is updated FIRST — the write-back below builds its
+        // text from the MODEL, and the model has to be the one the caller
+        // asked for. See `SetSelectionText` for the full story.
+        if (hwnd) {
+            if (multiSelect) {
+                SYSTEMTIME r[2] = { date, date };
+                ::SendMessageW(hwnd, MCM_SETSELRANGE, 0, (LPARAM)r);
+            } else {
+                ::SendMessageW(hwnd, MCM_SETCURSEL, 0, (LPARAM)&date);
+            }
         }
+        // The model follows a programmatic change too — a bound model
+        // OWNS the selection, so a change made in code has to reach it.
+        // The same rule as `Slider::SetValue`.
+        if (bindValue) bindValue->set_if_different(SelectionTextFromModel());
     }
     // The currently selected date(s). In single-select mode `from` and
     // `to` are the same day; in multi-select mode they are the ends of
@@ -4845,18 +8252,72 @@ struct MonthCalendar_ : Widget {
         return from;
     }
     // First day of week (0=Monday locale, 1=Sunday, ...)
-    void SetFirstDayOfWeek(int day) { if (hwnd) { ::SendMessageW(hwnd, MCM_SETFIRSTDAYOFWEEK, 0, (LPARAM)day); ::InvalidateRect(hwnd, nullptr, FALSE); } }
-    int  GetFirstDayOfWeek() const { return hwnd ? (int)::SendMessageW(hwnd, MCM_GETFIRSTDAYOFWEEK, 0, 0) : 0; }
-    // Today
-    void GetToday(SYSTEMTIME& t) const { if (hwnd) ::SendMessageW(hwnd, MCM_GETTODAY, 0, (LPARAM)&t); }
-    void SetToday(const SYSTEMTIME& t) { if (hwnd) { ::SendMessageW(hwnd, MCM_SETTODAY, 0, (LPARAM)&t); ::InvalidateRect(hwnd, nullptr, FALSE); } }
+    //
+    // The value lives in the MODEL.
+    //
+    // It used to be sent straight to the control and forgotten, so it
+    // was lost on every REBUILD — and the SDK rebuilds the calendar
+    // whenever `multiSelect` flips. The rebuilt control starts with the
+    // SYSTEM default (Sunday) instead of the day the app asked for.
+    //
+    // The GETTER also had a bug: `MCM_GETFIRSTDAYOFWEEK` returns the day
+    // in the LOW word and a "the app has set this" flag in the HIGH
+    // word. The raw return value was handed straight back, so after
+    // `SetFirstDayOfWeek(1)` the getter answered **65537**, not 1.
+    // Measured: SET(0..6) answers 65536..65542.
+    int  firstDayOfWeek = -1;      // -1 = the system's own default
+    void SetFirstDayOfWeek(int day) {
+        firstDayOfWeek = day;
+        if (hwnd) {
+            ::SendMessageW(hwnd, MCM_SETFIRSTDAYOFWEEK, 0, (LPARAM)day);
+            ::InvalidateRect(hwnd, nullptr, FALSE);
+        }
+    }
+    // The day of week the calendar starts on.
+    //
+    // The low word of MCM_GETFIRSTDAYOFWEEK is the day; the high word
+    // says whether it was set explicitly. Only the low word is the day.
+    int  GetFirstDayOfWeek() const {
+        if (!hwnd) return firstDayOfWeek;
+        return (int)(::SendMessageW(hwnd, MCM_GETFIRSTDAYOFWEEK, 0, 0) & 0xFFFF);
+    }
+    // "Today" — the date the calendar circles and calls out.
+    //
+    // It lives in the MODEL for the same reason the day of week does: a
+    // rebuild would otherwise drop it and the rebuilt control would go
+    // back to the real today.
+    SYSTEMTIME today{};
+    bool hasToday = false;
+    void GetToday(SYSTEMTIME& t) const {
+        if (hwnd) { ::SendMessageW(hwnd, MCM_GETTODAY, 0, (LPARAM)&t); return; }
+        t = today;
+    }
+    void SetToday(const SYSTEMTIME& t) {
+        today = t;
+        hasToday = true;
+        if (hwnd) {
+            ::SendMessageW(hwnd, MCM_SETTODAY, 0, (LPARAM)&t);
+            ::InvalidateRect(hwnd, nullptr, FALSE);
+        }
+    }
     // Get current scroll speed (months per page scroll)
     int  GetMonthDelta() const { return hwnd ? (int)::SendMessageW(hwnd, MCM_GETMONTHDELTA, 0, 0) : 0; }
     // Bold specific dates (event calendar style)
+    //
+    // The bolded dates live in the MODEL, so a rebuilt calendar gets them
+    // back — a fresh calendar has no bolded dates at all.
+    std::vector<SYSTEMTIME> boldDates;
     void SetBoldDates(const std::vector<SYSTEMTIME>& dates) {
+        boldDates = dates;
+        ApplyBoldDates();
+    }
+    // The dates the model has bolded.
+    const std::vector<SYSTEMTIME>& GetBoldDates() const { return boldDates; }
+    // Push the model's bolded dates into the control.
+    void ApplyBoldDates() {
         if (!hwnd) return;
         MONTHDAYSTATE mds[12] = {};
-        for (auto& d : dates) {
+        for (auto& d : boldDates) {
             if (d.wMonth >= 1 && d.wMonth <= 12 && d.wDay >= 1 && d.wDay <= 31)
                 mds[d.wMonth - 1] |= (DWORD)1 << (d.wDay - 1);
         }
@@ -4884,6 +8345,23 @@ struct MonthCalendar_ : Widget {
         if (rangeMin.wYear) { st[0] = rangeMin; flags |= GDTR_MIN; }
         if (rangeMax.wYear) { st[1] = rangeMax; flags |= GDTR_MAX; }
         ::SendMessageW(hwnd, MCM_SETRANGE, flags, (LPARAM)st);
+    }
+    // Push the model's day-of-week and "today" into the control.
+    //
+    // Both are MODEL state, so they have to be re-applied after a
+    // REBUILD — a fresh calendar starts with the system's default day of
+    // week and with the real today, and the SDK rebuilds the calendar
+    // whenever `multiSelect` flips.
+    void ApplyModelFields() {
+        if (!hwnd) return;
+        if (firstDayOfWeek >= 0)
+            ::SendMessageW(hwnd, MCM_SETFIRSTDAYOFWEEK, 0, (LPARAM)firstDayOfWeek);
+        if (hasToday)
+            ::SendMessageW(hwnd, MCM_SETTODAY, 0, (LPARAM)&today);
+        // The bolded dates are model state too — a rebuilt calendar has
+        // none.
+        ApplyBoldDates();
+        ::InvalidateRect(hwnd, nullptr, FALSE);
     }
 };
 using MonthCalendar = MonthCalendar_;
@@ -5102,6 +8580,28 @@ struct Toolbar_ : Widget {
         }
         return sig;
     }
+    // Does the CURRENT button set still match `sig`?
+    //
+    // The ALLOCATION-FREE version of "build a fresh signature and compare
+    // it". The sync pass runs on every layout, and the building version
+    // allocated a vector of `wstring`-bearing structs — one heap
+    // allocation per button, per pass — only to throw it away.
+    bool MatchesSignature(const std::vector<ButtonSignature>& sig) const {
+        if (sig.size() != buttons.size()) return false;
+        for (size_t i = 0; i < buttons.size(); ++i) {
+            const ToolbarButton& b = buttons[i];
+            const ButtonSignature& s = sig[i];
+            if (s.icon != b.icon) return false;
+            if (s.text != b.text) return false;
+            if (s.bitmapIndex != b.bitmapIndex) return false;
+            if (s.dropdown != b.dropdown) return false;
+            if (s.enabled != b.enabled) return false;
+            if (s.hidden != b.hidden) return false;
+            if (s.checked != b.checked) return false;
+            if (s.pressed != b.pressed) return false;
+        }
+        return true;
+    }
     // (Re)build the image list the buttons draw their pictures from, and
     // attach it to the toolbar.
     //
@@ -5155,6 +8655,48 @@ struct Statusbar_ : Widget {
     }
 
     std::vector<StatusbarPart> parts;
+    // The state that was last pushed into the native control.
+    //
+    // `SyncParts` used to issue SB_SETPARTS plus an SB_SETTEXT and an
+    // SB_SETICON for EVERY part on EVERY sync pass — so a status bar with
+    // four parts paid seven message round trips per frame for a bar that
+    // had not changed.
+    //
+    // The text and the icon are cached per part. The BOUNDARIES are not:
+    // they depend on the bar's WIDTH, which changes on every resize and
+    // every DPI change, so they are recomputed every time (the arithmetic
+    // is cheap; the message is not).
+    struct PartApplied {
+        std::wstring text;
+        StockIcon icon = StockIcon::None;
+        bool valid = false;
+    };
+    std::vector<PartApplied> partsApplied_;
+    // The part COUNT the native control was last given. A change means the
+    // boundaries have to be re-sent.
+    int partsCountApplied_ = -1;
+    // The boundary array that was last handed to SB_SETPARTS.
+    //
+    // The array is built on every sync pass and thrown away — a heap
+    // allocation per layout for a bar whose boundaries rarely change.
+    // It is kept here instead, and the buffer is reused.
+    //
+    // The BOUNDARIES are also cached, because SB_SETPARTS is a message
+    // round trip that re-lays-out the whole bar. An unchanged bar must
+    // not be re-sent.
+    std::vector<int> partsEdges_;
+    // The boundaries that were last handed to SB_SETPARTS.
+    //
+    // The array is built on every sync pass and the old code threw it
+    // away, so a status bar cost one heap allocation per layout for
+    // nothing.
+    //
+    // It is also CACHED, because SB_SETPARTS is a message round trip that
+    // re-lays-out the whole bar: an unchanged bar must not be re-sent.
+    std::vector<int> partsPrevEdges_;
+    // The width the native control was last given, in pixels — the bar's
+    // width is what the auto-sized parts are resolved against.
+    int partsWidthApplied_ = -1;
     const wchar_t* kind() const override { return L"Statusbar"; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
@@ -5169,7 +8711,16 @@ struct Statusbar_ : Widget {
     void SetPartText(int i, const std::wstring& s) {
         if (i < 0 || i >= (int)parts.size()) return;
         parts[i].text = s;
-        if (hwnd) ::SendMessageW(hwnd, SB_SETTEXT, (WPARAM)i, (LPARAM)s.c_str());
+        if (hwnd) {
+            ::SendMessageW(hwnd, SB_SETTEXT, (WPARAM)i, (LPARAM)s.c_str());
+            // The push above already reached the control, so the cache has
+            // to record it — otherwise the next sync pass would send the
+            // same text again.
+            if ((int)partsApplied_.size() > i) {
+                partsApplied_[(size_t)i].text = s;
+                partsApplied_[(size_t)i].valid = true;
+            }
+        }
     }
     // NOTE: SB_GETTEXT takes NO buffer size — the control copies the whole
     // string. Sizing the destination from SB_GETTEXTLENGTH first (its LOWORD
@@ -5279,6 +8830,20 @@ struct Rebar_ : Widget {
         }
         return sig;
     }
+    // Does the CURRENT band list still match `sig`?
+    //
+    // The ALLOCATION-FREE version of "build a fresh signature and compare
+    // it". The sync pass runs on every layout, and the building version
+    // allocated a vector of `wstring`-bearing structs — one heap
+    // allocation per band, per pass — only to throw it away.
+    bool MatchesSignature(const std::vector<BandSignature>& sig) const {
+        if (sig.size() != bands.size()) return false;
+        for (size_t i = 0; i < bands.size(); ++i) {
+            if (sig[i].title != bands[i].title) return false;
+            if (sig[i].child != bands[i].child.get()) return false;
+        }
+        return true;
+    }
     // Brings the native bands in line with the model.
     //
     // The native rebar can insert and delete bands, but it cannot REORDER
@@ -5377,6 +8942,14 @@ struct Pager_ : Widget {
     // been sent a PGM_SETPOS message, so this is what makes the content
     // visible at all. See OnCreate.
     void SendPagerPos();
+    // The PGM_SETPOS that was last sent.
+    //
+    // PGM_SETPOS is a message round trip, and it was sent on EVERY sync
+    // pass — even when neither the pager's client size nor the content's
+    // extent had changed. The values are cached so the message is only
+    // sent when the answer would actually differ.
+    int pagerPosCx_ = -1;
+    int pagerPosCy_ = -1;
 };
 using Pager = Pager_;
 
@@ -5465,6 +9038,13 @@ struct RichEdit_ : TextEditBase {
         std::wstring text = {};
         bool readOnly = false;
         std::vector<CharRun> runs = {};
+        // Bind the text to a model, in the same expression that builds the
+        // rich edit.
+        //
+        // See `Button::Options::bindText` for the reasoning. For a
+        // RichEdit the binding is TWO-WAY: the model owns the text, and
+        // the control writes the user's typing back into it.
+        Observable<std::wstring>* bindText = nullptr;
     };
 
     RichEdit_() = default;
@@ -5473,6 +9053,9 @@ struct RichEdit_ : TextEditBase {
         text = o.text;
         readOnly = o.readOnly;
         runs = o.runs;
+        // The model owns the text once the control is bound — `bind()`
+        // applies the model's CURRENT value immediately.
+        if (o.bindText) bind(o.bindText);
     }
 
     Signal<ChangeEvent> onReady;
@@ -5535,11 +9118,8 @@ struct RichEdit_ : TextEditBase {
 using RichEdit = RichEdit_;
 
 // ===== Menu =====
-
-struct MenuItem { std::wstring text; Signal<ClickEvent> onClick; };
 struct MenuEntry { std::wstring text; std::vector<MenuItem> items; };
-struct MenuBar_ : Widget {
-    struct Options {
+struct MenuBar_ : Widget {    struct Options {
         using WidgetType = MenuBar_;
         WidgetOptions common{};
         std::vector<MenuEntry> menus = {};
@@ -5566,8 +9146,17 @@ struct MenuBar_ : Widget {
     struct MenuSignature {
         std::vector<std::wstring> menuTexts;
         std::vector<std::vector<std::wstring>> itemTexts;
+        // The state of every item — the check mark, the radio dot, the
+        // greyed-out look and the separator flag.
+        //
+        // These are part of the identity: a check mark that is ticked
+        // after the menu was built has to reach the screen, and a
+        // signature that only compared the TEXTS would not notice it.
+        std::vector<std::vector<uint32_t>> itemStates;
         bool operator==(const MenuSignature& o) const {
-            return menuTexts == o.menuTexts && itemTexts == o.itemTexts;
+            return menuTexts == o.menuTexts &&
+                   itemTexts == o.itemTexts &&
+                   itemStates == o.itemStates;
         }
     };
     MenuSignature menuSignature_;
@@ -5576,14 +9165,57 @@ struct MenuBar_ : Widget {
         MenuSignature sig;
         sig.menuTexts.reserve(menus.size());
         sig.itemTexts.reserve(menus.size());
+        sig.itemStates.reserve(menus.size());
         for (const MenuEntry& m : menus) {
             sig.menuTexts.push_back(m.text);
             std::vector<std::wstring> items;
             items.reserve(m.items.size());
-            for (const MenuItem& it : m.items) items.push_back(it.text);
+            std::vector<uint32_t> states;
+            states.reserve(m.items.size());
+            for (const MenuItem& it : m.items) {
+                items.push_back(it.text);
+                // The four flags packed into one word, so the signature
+                // stays a plain vector<vector<uint32_t>>.
+                uint32_t st = 0;
+                if (it.checked)   st |= 1u;
+                if (it.radio)     st |= 2u;
+                if (it.disabled)  st |= 4u;
+                if (it.separator) st |= 8u;
+                states.push_back(st);
+            }
             sig.itemTexts.push_back(std::move(items));
+            sig.itemStates.push_back(std::move(states));
         }
         return sig;
+    }
+    // Does the CURRENT model still match `sig`?
+    //
+    // This is the ALLOCATION-FREE version of "build a fresh signature and
+    // compare it". The sync pass runs on every layout, and the building
+    // version allocated a vector of vectors of `wstring` — one heap
+    // allocation per menu, per item, per pass — only to throw it away.
+    //
+    // The comparison walks the model and the stored signature side by
+    // side, so the cost is a string compare per item and nothing else.
+    bool MatchesSignature(const MenuSignature& sig) const {
+        if (sig.menuTexts.size() != menus.size()) return false;
+        for (size_t i = 0; i < menus.size(); ++i) {
+            const MenuEntry& m = menus[i];
+            if (sig.menuTexts[i] != m.text) return false;
+            if (sig.itemTexts[i].size() != m.items.size()) return false;
+            if (sig.itemStates[i].size() != m.items.size()) return false;
+            for (size_t j = 0; j < m.items.size(); ++j) {
+                if (sig.itemTexts[i][j] != m.items[j].text) return false;
+                uint32_t st = 0;
+                const MenuItem& it = m.items[j];
+                if (it.checked)   st |= 1u;
+                if (it.radio)     st |= 2u;
+                if (it.disabled)  st |= 4u;
+                if (it.separator) st |= 8u;
+                if (sig.itemStates[i][j] != st) return false;
+            }
+        }
+        return true;
     }
     // Build the native menu from the model and install it on the window.
     void RebuildMenu();
@@ -5593,6 +9225,53 @@ struct MenuBar_ : Widget {
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
+
+    // ── the item's state ────────────────────────────────────────────────
+    //
+    // The menu is a MODEL, so its items' states can be changed from code
+    // — the same way every other model field can.
+    //
+    // `SetItemChecked` on a RADIO item also unchecks the other radio
+    // items of the same menu: a radio group holds at most one checked
+    // item, and leaving two checked would show two dots where the user
+    // expects one.
+
+    // Is the item at (menu index, item index) checked?
+    bool IsItemChecked(int menuIndex, int itemIndex) const {
+        if (menuIndex < 0 || menuIndex >= (int)menus.size()) return false;
+        const MenuEntry& m = menus[menuIndex];
+        if (itemIndex < 0 || itemIndex >= (int)m.items.size()) return false;
+        return m.items[itemIndex].checked;
+    }
+
+    // Set the item's checked state. A radio item unchecks its siblings.
+    void SetItemChecked(int menuIndex, int itemIndex, bool on) {
+        if (menuIndex < 0 || menuIndex >= (int)menus.size()) return;
+        MenuEntry& m = menus[menuIndex];
+        if (itemIndex < 0 || itemIndex >= (int)m.items.size()) return;
+        m.items[itemIndex].checked = on;
+        // A radio group holds at most one checked item.
+        if (on && m.items[itemIndex].radio) {
+            for (size_t k = 0; k < m.items.size(); ++k) {
+                if ((int)k == itemIndex) continue;
+                if (m.items[k].radio) m.items[k].checked = false;
+            }
+        }
+        // The native menu has to be rebuilt for the change to show. The
+        // signature comparison in OnSync would notice it on the next
+        // pass anyway, but the change is visible immediately when the
+        // menu is rebuilt here.
+        RebuildMenu();
+    }
+
+    // Enable or disable the item.
+    void SetItemEnabled(int menuIndex, int itemIndex, bool on) {
+        if (menuIndex < 0 || menuIndex >= (int)menus.size()) return;
+        MenuEntry& m = menus[menuIndex];
+        if (itemIndex < 0 || itemIndex >= (int)m.items.size()) return;
+        m.items[itemIndex].disabled = !on;
+        RebuildMenu();
+    }
     // The command id of the item at (menu index, item index).
     //
     // The base is 5000 so it can't collide with the Toolbar (3000+i) when
@@ -5779,6 +9458,98 @@ struct Application {
     ~Application();
     int  Run();
     void Quit(int code = 0) { PostQuitMessage(code); }
+
+    // ── keyboard accelerators ──────────────────────────────────────────
+    //
+    // An accelerator is a key combination that stands for a command:
+    // Ctrl+S for "save", F5 for "refresh", Alt+F4 for "close".
+    //
+    // The accelerator table is a NATIVE resource (HACCEL), built from a
+    // list of (key, command id) pairs. The message loop asks it first
+    // whether a key is an accelerator: if it is, the command is
+    // dispatched and the key never reaches the focused control.
+    //
+    // That last part is the whole point. Without the table, Ctrl+S would
+    // type an "s" into whatever text field the user was in.
+    struct Accelerator {
+        // The virtual-key code (VK_*).
+        int  vkey = 0;
+        // The modifier state: FACCELERATOR, FCONTROL, FSHIFT, FALT, or
+        // FNOINVERT. The Win32 accelerator modifiers.
+        UINT flags = 0;
+        // The command id the accelerator dispatches.
+        //
+        // It has to fit in 16 bits: a WM_COMMAND carries the id in the
+        // low word of wParam, and the native ACCEL table stores it in a
+        // WORD. An id above 0xFFFF is SKIPPED (and logged) when the table
+        // is built — see Application::RebuildAccelerators — because a
+        // truncated id would land on another command's id and fire that
+        // one instead.
+        UINT cmd = 0;
+    };
+    // The accelerators, as a MODEL.
+    //
+    // The native table is rebuilt from this list whenever the list
+    // changes, so the caller can change the shortcuts at runtime.
+    std::vector<Accelerator> accelerators;
+    // Build the native accelerator table from `accelerators`.
+    //
+    // The previous table is destroyed, so the SDK never leaks one.
+    void RebuildAccelerators();
+    // Dispatch a command id to the window that owns it.
+    //
+    // The accelerator table maps a key to a command id, and the id has
+    // to reach the same handler the menu bar's command would — so the
+    // dispatch goes through the window's own WM_COMMAND path.
+    void DispatchAccelerator(UINT cmd, HWND target);
+
+    // ── timers ─────────────────────────────────────────────────────────
+    //
+    // A timer fires a callback every N milliseconds, until it is
+    // stopped.
+    //
+    // The native timer (SetTimer) delivers WM_TIMER to the window it was
+    // started on, so the callback is dispatched through the window's
+    // message handler — the same path every other event takes.
+    struct TimerEntry {
+        UINT_PTR id = 0;
+        UINT  intervalMs = 0;
+        // The callback. It is invoked with the widget that started the
+        // timer (or nullptr for an application-level timer).
+        std::function<void()> callback;
+        // The window the native timer belongs to.
+        HWND hwnd = nullptr;
+        // The widget that started it — nullptr for an application timer.
+        Widget* owner = nullptr;
+    };
+    // Start a timer.
+    //
+    // `intervalMs` is the period in milliseconds. `callback` is invoked
+    // on every tick.
+    //
+    // The returned id identifies the timer and is what StopTimer takes.
+    // Ids are unique within the Application and are never reused, so a
+    // stopped timer's id cannot fire a later timer.
+    //
+    // A timer with no window is an APPLICATION timer: it fires even when
+    // no window has the focus.
+    UINT_PTR StartTimer(UINT intervalMs, std::function<void()> callback,
+                        HWND hwnd = nullptr, Widget* owner = nullptr);
+    // Stop a timer. Returns true when the timer existed.
+    bool StopTimer(UINT_PTR id);
+    // Stop every timer of a widget — called when the widget is destroyed.
+    void StopWidgetTimers(Widget* w);
+    // The live timers, keyed by their id.
+    std::unordered_map<UINT_PTR, TimerEntry> timers;
+    // The next timer id. It starts at 1 and is never reused.
+    UINT_PTR nextTimerId = 1;
+    // The native accelerator table, built from `accelerators`.
+    //
+    // It is rebuilt whenever the model changes, and destroyed with the
+    // Application. The message loop asks it whether a key is an
+    // accelerator before the key reaches the focused control.
+    HACCEL accelTable_ = nullptr;
+
     void RequestLayout(Widget* root);
     void RequestSync(Widget* root);
     void registerHWND(Widget* w, HWND h);
@@ -6471,38 +10242,6 @@ template<class F> void WalkDeep(Widget* w, F&& f) {
     }
 }
 
-// Destroy the native windows of a widget subtree.
-//
-// The Application owns the native windows and destroys them at teardown, so
-// a widget tree that is DISCARDED (a tab body replaced, a rebar band
-// removed) leaves its windows behind: they stay in the window tree, stay
-// visible, and are never painted again because nothing routes messages to
-// them. They then float over whatever replaced them.
-//
-// This destroys them explicitly and clears the widgets' handles, so the
-// stale handles are never used.
-//
-// The windows are destroyed BOTTOM-UP: a parent's DestroyWindow destroys its
-// children too, so destroying a child first and then the parent is safe,
-// while destroying the parent first would leave the children's handles
-// pointing at already-dead windows.
-inline void DestroySubtreeWindows(Widget* root) {
-    if (!root) return;
-    // Collect first: the walk mutates the tree (clearing `hwnd` does), and
-    // the collection has to be deepest-first.
-    std::vector<Widget*> deepest;
-    WalkDeep(root, [&](Widget& cw) { deepest.push_back(&cw); });
-    // WalkDeep is pre-order (parents before children), so the reverse is
-    // children-before-parents.
-    for (auto it = deepest.rbegin(); it != deepest.rend(); ++it) {
-        Widget* cw = *it;
-        if (cw->hwnd) {
-            ::DestroyWindow(cw->hwnd);
-            cw->hwnd = nullptr;
-        }
-    }
-}
-
 // Collect every native window owned by a widget subtree.
 //
 // A container's content lives in a dedicated field (GroupBox::body, a
@@ -6683,15 +10422,6 @@ inline void MeasureBodyInBox(Widget* body, Size box) {
     body->measuredBoxValid_ = true;
 }
 
-// Forget a body's record of the box it was measured against.
-//
-// A body that is REPLACED at runtime, or whose container changed size
-// outside the layout pass, must not be answered from a stale record.
-inline void ForgetBodyMeasureBox(Widget* body) {
-    if (!body) return;
-    body->measuredBoxValid_ = false;
-}
-
 // The height of a plain text row, in DIPs.
 //
 // Several controls that show a single line of text (Label, Checkbox,
@@ -6774,8 +10504,65 @@ inline HWND CreateWindowDip(DWORD exStyle, const wchar_t* cls, const wchar_t* te
 
 inline void Widget::SyncPosAndEnable() {
     if (!hwnd) return;
-    SetWindowPosDip(hwnd, bounds_);
-    EnableWindow(hwnd, enabled);
+    // Only move the window when the rectangle actually changed.
+    //
+    // SetWindowPos to the position the window is already at is not free:
+    // it costs ~6.7 us (measured on a Radio inside the SDK's own window),
+    // and it is issued for EVERY widget on EVERY sync pass. A layout pass
+    // over an unchanged tree therefore paid ~6.7 us per widget for
+    // nothing at all.
+    //
+    // The cache holds the rectangle in PIXELS — the same space
+    // SetWindowPos works in — so the comparison cannot drift from what
+    // was actually pushed. The DIP -> px conversion happens once, in
+    // ToPx, so the rounding rule is the SDK's single rounding rule.
+    //
+    // The cache is invalidated whenever the widget is re-created or
+    // re-parented (a new HWND has a position of (0,0) that the cache
+    // does not know about), so `posApplied_` starts invalid.
+    {
+        const detail::RectPx p = detail::ToPx(bounds_);
+        if (!posAppliedValid_ || p.x != posApplied_.x || p.y != posApplied_.y ||
+            p.w != posApplied_.w || p.h != posApplied_.h) {
+            SetWindowPos(hwnd, nullptr, p.x, p.y, p.w, p.h,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            // A SIZE change (as opposed to a pure move) is what leaves the
+            // update region partial, so it has to be recorded for the
+            // repaint decision.
+            sizeChanged_ = (p.w != posApplied_.w || p.h != posApplied_.h);
+            posApplied_ = p;
+            posAppliedValid_ = true;
+        } else {
+            // The rectangle did not change, so the size did not change
+            // either. The flag has to be CLEARED here — it describes THIS
+            // pass, not "the size changed at some point in the past".
+            //
+            // Leaving it set would make every widget believe it had to
+            // repaint on every pass, which is the cost this whole change
+            // is trying to remove.
+            sizeChanged_ = false;
+        }
+    }
+    // EnableWindow is only issued when the state actually CHANGED.
+    //
+    // The `enabled` field is public and can be assigned at any time, so the
+    // cache is compared against the model on every pass rather than being
+    // set by a setter.
+    //
+    // The native state is READ BACK rather than taken from the cache,
+    // because a control can clear its own WS_DISABLED bit behind the
+    // widget's back. Measured: `SBM_SETSCROLLINFO` on a SCROLLBAR
+    // control clears WS_DISABLED — a disabled scrollbar came back
+    // ENABLED after the next sync, and the cached "disabled" was never
+    // re-applied. One GetWindowLongW is far cheaper than the
+    // EnableWindow + style propagation it replaces.
+    if (hwnd) {
+        const bool isEnabled =
+            (::GetWindowLongW(hwnd, GWL_STYLE) & WS_DISABLED) == 0;
+        if (isEnabled != enabled) {
+            EnableWindow(hwnd, enabled ? TRUE : FALSE);
+        }
+    }
     SyncOwnVisibility();
     SyncAcceptFiles();
 }
@@ -6826,6 +10613,162 @@ inline void Widget::SyncInvalidate() {
     ::InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+// ── the popup (context) menu ───────────────────────────────────────────
+//
+// The native menu is built from the model, shown, and taken down again.
+// The menu is destroyed in every exit path — a leaked HMENU is a leaked
+// GDI menu object, and the SDK must not leak one per right-click.
+//
+// The dispatch is by COMMAND ID: every item gets an id, the id is
+// decoded back into the item's index, and the item's handler runs. The
+// ids are allocated in a range that cannot collide with the menu bar's
+// (5000+) or the toolbar's (3000+): the popup menu uses 0x4000-0x4FFF.
+//
+// The ids are handed back through the TrackPopupMenu's return value,
+// which is the id of the picked command. That is the whole dispatch
+// mechanism — no window subclassing needed.
+
+namespace detail {
+    // The command id range the popup menu uses.
+    //
+    // It sits above the menu bar's range (5000+) and the toolbar's
+    // (3000+), and below the menu bar's cap (0xFF00), so a popup menu's
+    // ids can never be mistaken for a menu bar item's.
+    inline constexpr int kPopupMenuIdBase  = 0x4000;
+    inline constexpr int kPopupMenuIdLimit = 0x4FFF;
+
+    // Apply a menu pick to the menu MODEL.
+    //
+    // A menu is a MODEL, so the model's `checked` flag is what the user
+    // sees. Picking an item has to move that flag — otherwise the model
+    // still describes the state BEFORE the click, and the next time the
+    // menu is shown the check mark is on the wrong item.
+    //
+    // A RADIO item unchecks the other radio items of the same menu, so
+    // the group behaves as a group: at most one dot.
+    //
+    // The rule lives HERE, once, because there are TWO dispatch paths —
+    // the menu bar's WM_COMMAND and the context menu's TPM_RETURNCMD —
+    // and they used to disagree: the menu bar's updated the model and
+    // the context menu's did not.
+    inline void ApplyMenuPick(std::vector<MenuItem>& items, int index) {
+        if (index < 0 || index >= (int)items.size()) return;
+        items[index].checked = true;
+        if (!items[index].radio) return;
+        for (size_t k = 0; k < items.size(); ++k) {
+            if ((int)k == index) continue;
+            if (items[k].radio) items[k].checked = false;
+        }
+    }
+
+    // Build a native popup menu from a list of items.
+    //
+    // The returned handle is the caller's to destroy. The item that each
+    // command id refers to is `items[id - kPopupMenuIdBase]`.
+    inline HMENU BuildPopupMenu(const std::vector<MenuItem>& items) {
+        HMENU hMenu = ::CreatePopupMenu();
+        if (!hMenu) return nullptr;
+        for (size_t i = 0; i < items.size(); ++i) {
+            const MenuItem& item = items[i];
+            if (item.separator) {
+                ::AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+                continue;
+            }
+            const int id = kPopupMenuIdBase + (int)i;
+            if (id > kPopupMenuIdLimit) {
+                // The id space is full. The item cannot be addressed, so
+                // it is skipped — an item that cannot be picked is
+                // better than one that picks the wrong item.
+                continue;
+            }
+            UINT flags = MF_STRING;
+            if (item.checked) {
+                flags |= MF_CHECKED;
+            }
+            // The radio mark is a property of the ITEM, not of its
+            // checked state: an unchecked radio item still shows the
+            // round "radio bullet" placeholder, so the user can see that
+            // the item belongs to a radio group.
+            //
+            // Putting MFT_RADIOCHECK behind the `checked` test made an
+            // unchecked radio item look like an ordinary command — the
+            // row showed a plain label with no bullet at all, and the
+            // group was invisible until something in it was picked.
+            if (item.radio) flags |= MFT_RADIOCHECK;
+            if (item.disabled) flags |= MF_GRAYED | MF_DISABLED;
+            ::AppendMenuW(hMenu, flags, (UINT)id, item.text.c_str());
+        }
+        return hMenu;
+    }
+}
+
+inline int Widget::ShowContextMenu(const Point& screenPos) {
+    if (contextMenu.empty()) return -1;
+
+    // The owner window is the one the widget lives in. A popup menu
+    // without an owner would not be dismissed when the user clicks
+    // elsewhere, and it would not know where to place the focus
+    // afterwards.
+    HWND owner = hwnd ? ::GetAncestor(hwnd, GA_ROOT) : nullptr;
+
+    HMENU hMenu = detail::BuildPopupMenu(contextMenu);
+    if (!hMenu) return -1;
+
+    // The point is in screen coordinates, which is what TrackPopupMenu
+    // wants — so the caller's screen position goes straight through.
+    const int x = (int)screenPos.x;
+    const int y = (int)screenPos.y;
+
+    // TPM_RETURNCMD makes TrackPopupMenu RETURN the id of the picked
+    // command instead of sending a WM_COMMAND. That is what makes the
+    // dispatch possible without subclassing the owner window.
+    //
+    // TPM_RIGHTBUTTON makes a right click pick the item as well, which
+    // is what users expect from a context menu.
+    //
+    // TPM_NONOTIFY keeps the menu from sending a WM_COMMAND as well —
+    // the return value is the only dispatch path, and a second one
+    // would fire the handler twice.
+    const UINT cmd = (UINT)::TrackPopupMenuEx(hMenu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+        x, y, owner, nullptr);
+
+    // The menu is taken down before the handler runs, so the handler is
+    // free to show another menu — and so the menu does not stay on
+    // screen while the handler does its work.
+    ::DestroyMenu(hMenu);
+
+    if (cmd == 0) return -1;   // dismissed
+    const int idx = (int)cmd - detail::kPopupMenuIdBase;
+    if (idx < 0 || idx >= (int)contextMenu.size()) return -1;
+
+    // The picked item's handler runs, with the same event shape a menu
+    // bar item gets.
+    MenuItem& item = contextMenu[idx];
+    if (item.disabled || item.separator) return -1;
+
+    // The model follows the pick.
+    //
+    // The context menu is a MODEL, exactly like the menu bar's, so the
+    // model's `checked` flag is what the user sees. Picking an item has
+    // to move it — otherwise the model still describes the state before
+    // the click, and the next time the menu is shown the check mark is
+    // on the wrong item.
+    //
+    // A RADIO item unchecks the other radio items of the same menu, so
+    // the group behaves as a group.
+    detail::ApplyMenuPick(contextMenu, idx);
+
+    if (!item.onClick.empty()) {
+        ClickEvent ev;
+        ev.sender = this;
+        ev.screenPos = screenPos;
+        ev.modifiers = detail::CurrentModifiers();
+        item.onClick.emit(ev);
+    }
+    return idx;
+}
+
 // Re-run measure + arrange + sync for the window this widget lives in.
 //
 // A widget whose OnMeasure depends on its content (Label, Checkbox,
@@ -6873,6 +10816,11 @@ inline Widget::~Widget() {
     // those entries in the Application's maps forever; the next
     // ~Application sweep then wrote through the freed Widget*.
     if (owner_ && registeredHwnd_) owner_->unregisterHWND(registeredHwnd_);
+    // The widget's timers are stopped here. A timer whose widget has been
+    // deleted would call a callback that dereferences freed memory on the
+    // next tick — and the tick can come seconds later, long after the
+    // tree was torn down.
+    if (owner_) owner_->StopWidgetTimers(this);
     // The children are destroyed by the container's own destructor, but a
     // widget that owns its body through a unique_ptr (GroupBox, ScrollView,
     // Pager, Rebar) has to let the body unregister itself first — and the
@@ -7123,6 +11071,181 @@ namespace detail {
         const SIZE px = MeasureTextPx(s);
         return { PxToDip((double)px.cx), PxToDip((double)px.cy) };
     }
+
+    // Greedy word wrapping - the same algorithm CSS uses by default.
+    //
+    // The text is broken into lines at word boundaries so that no line is
+    // wider than `maxWidthDip`. A word that is LONGER than the limit on
+    // its own is broken mid-word (character by character), because
+    // dropping it or letting it overflow would both be wrong: the caller
+    // asked for a hard limit.
+    //
+    // Existing line breaks in the source text are PRESERVED: a "\r\n" in
+    // the input starts a new line, and the greedy breaker does not merge
+    // it with the text that follows. A caller who wants an explicit
+    // paragraph break gets one; a caller who wants the SDK to decide gets
+    // soft wrapping on top.
+    //
+    // The returned string uses "\r\n" as the separator, because that is
+    // what a Win32 STATIC control honours as a line break (verified: a
+    // STATIC with "AAA\r\nBBB" draws two rows of text, while a STATIC
+    // given a long string in a narrow box draws ONE row - the control
+    // does NOT auto-wrap, which is exactly why the SDK has to break the
+    // text itself).
+    inline std::wstring WrapText(const std::wstring& text, double maxWidthDip) {
+        if (text.empty()) return text;
+        // A non-positive limit cannot hold anything, so there is nothing
+        // sensible to wrap to. Returning the text unchanged lets the
+        // caller clip it, which is the same behaviour as an unwrapped
+        // label.
+        if (maxWidthDip <= 0.0) return text;
+
+        const double spaceW = MeasureTextDip(L" ");
+
+        std::wstring out;
+        out.reserve(text.size() + 16);
+
+        // The current line, and the width it occupies.
+        std::wstring line;
+        double lineW = 0.0;
+
+        // Emit the current line as a finished line.
+        auto flushLine = [&]() {
+            out += line;
+            out += L"\r\n";
+            line.clear();
+            lineW = 0.0;
+        };
+
+        // Append a word to the current line, breaking the line FIRST if
+        // the word does not fit.
+        //
+        // A word that does not fit on a line of its own is broken
+        // character by character - the caller asked for a hard limit, and
+        // both dropping the word and letting it overflow would be wrong.
+        //
+        // The type is spelled out because the lambda calls itself: a
+        // deduced `auto` type cannot be used before its deduction is
+        // complete.
+        std::function<void(const std::wstring&)> appendWord =
+            [&](const std::wstring& word) {
+            const double wordW = MeasureTextDip(word);
+            if (line.empty()) {
+                // The word starts the line.
+                if (wordW <= maxWidthDip) {
+                    line = word;
+                    lineW = wordW;
+                    return;
+                }
+                // The word is wider than the whole line: break it up.
+                std::wstring piece;
+                double pieceW = 0.0;
+                for (wchar_t ch : word) {
+                    const double chW = MeasureTextDip(std::wstring(1, ch));
+                    if (!piece.empty() && pieceW + chW > maxWidthDip) {
+                        out += piece;
+                        out += L"\r\n";
+                        piece.clear();
+                        pieceW = 0.0;
+                    }
+                    piece += ch;
+                    pieceW += chW;
+                }
+                line = piece;
+                lineW = pieceW;
+                return;
+            }
+            // The line already has content: the word fits only if there
+            // is room for it AND for the space in front of it.
+            if (lineW + spaceW + wordW <= maxWidthDip) {
+                line += L" ";
+                line += word;
+                lineW += spaceW + wordW;
+                return;
+            }
+            // It does not fit: finish this line and retry the word on a
+            // fresh one.
+            flushLine();
+            appendWord(word);
+        };
+
+        // Walk the text, splitting it into paragraphs at explicit line
+        // breaks and into words at spaces.
+        //
+        // The paragraph loop and the word loop are separate, because an
+        // explicit break in the source text is a HARD break: it starts a
+        // new line no matter how much room is left on the current one.
+        size_t i = 0;
+        const size_t n = text.size();
+        while (true) {
+            // Find the end of this paragraph.
+            size_t paraEnd = text.find(L'\n', i);
+            const bool lastPara = (paraEnd == std::wstring::npos);
+            if (lastPara) paraEnd = n;
+            size_t stop = paraEnd;
+            // Drop the "\r" of a "\r\n" pair.
+            if (stop > i && text[stop - 1] == L'\r') --stop;
+
+            // Break this paragraph into words and feed them to the line
+            // builder. Runs of spaces are collapsed into one, so a double
+            // space does not become a line break.
+            size_t w = i;
+            while (w < stop) {
+                while (w < stop && text[w] == L' ') ++w;
+                if (w >= stop) break;
+                size_t wordEnd = w;
+                while (wordEnd < stop && text[wordEnd] != L' ') ++wordEnd;
+                appendWord(text.substr(w, wordEnd - w));
+                w = wordEnd;
+            }
+
+            // The paragraph is done. An explicit break ends the line; a
+            // paragraph that ended at the end of the text only ends the
+            // line if there is something on it.
+            if (!lastPara) {
+                // The paragraph ended with an explicit break: the next
+                // paragraph starts on its own line.
+                if (!line.empty()) {
+                    flushLine();
+                } else {
+                    // An empty paragraph still occupies a line - two
+                    // consecutive breaks are a blank line.
+                    out += L"\r\n";
+                }
+            } else if (!line.empty()) {
+                flushLine();
+            }
+
+            if (lastPara) break;
+            i = paraEnd + 1;   // skip the "\n"
+        }
+
+        // The result ends with the separator from the last flush. A
+        // trailing separator is harmless for a STATIC (it just draws the
+        // last line and stops), but trimming it keeps the string EQUAL to
+        // the input when the input needed no wrapping at all - which
+        // matters because the SDK compares the caption it pushed with the
+        // one it would push now.
+        if (out.size() >= 2 && out.compare(out.size() - 2, 2, L"\r\n") == 0)
+            out.resize(out.size() - 2);
+        return out;
+    }
+
+    // The number of lines `text` occupies when wrapped at `maxWidthDip`.
+    //
+    // This is the measurement side of WrapText: the caller needs the
+    // height of the label BEFORE the text is pushed to the control, and
+    // the height is the number of lines times the row height.
+    inline int WrappedLineCount(const std::wstring& text, double maxWidthDip) {
+        if (text.empty()) return 0;
+        const std::wstring wrapped = WrapText(text, maxWidthDip);
+        if (wrapped.empty()) return 0;
+        int lines = 1;
+        for (size_t i = 0; i + 1 < wrapped.size(); ++i)
+            if (wrapped[i] == L'\r' && wrapped[i + 1] == L'\n') ++lines;
+        return lines;
+    }
+
 
     // The width of the vertical scrollbar of a control, in physical
     // pixels — 0 when the control is not currently showing one.
@@ -7472,10 +11595,377 @@ namespace detail {
     // and the value cannot be overwritten by another event in between.
     inline thread_local UINT g_forwardedMsg = 0;
 
+    // ── mouse hover bookkeeping ─────────────────────────────────────────
+    //
+    // The hover state is PER WINDOW, and it has to survive between
+    // messages: WM_MOUSEMOVE says "the pointer is here", and
+    // WM_MOUSELEAVE says "it left". The two have to be matched, and the
+    // match state has to live somewhere.
+    //
+    // The subclass's refData would be the natural home, but the
+    // subclass is installed with a FIXED subclass id and no refData
+    // (InstallWidgetEventForwarder is called for every widget, and the
+    // refData is not threaded through the call sites). So the state is
+    // kept in two maps keyed by the window handle.
+    //
+    // The maps are small — one entry per widget window that has ever
+    // been hovered — and the entries are removed when the window is
+    // destroyed. The maps are never iterated except to erase, so their
+    // size is bounded by the number of live widget windows.
+    inline std::unordered_map<HWND, bool>& HoverInsideMap() {
+        static std::unordered_map<HWND, bool> m;
+        return m;
+    }
+    inline std::unordered_map<HWND, bool>& HoverTrackingMap() {
+        static std::unordered_map<HWND, bool> m;
+        return m;
+    }
+    inline bool HoverInside(HWND h) {
+        auto& m = HoverInsideMap();
+        auto it = m.find(h);
+        return it != m.end() && it->second;
+    }
+    inline void MarkHoverInside(HWND h, bool inside = true) {
+        HoverInsideMap()[h] = inside;
+    }
+    inline bool HoverTrackingRequested(HWND h) {
+        auto& m = HoverTrackingMap();
+        auto it = m.find(h);
+        return it != m.end() && it->second;
+    }
+    inline void MarkHoverTrackingRequested(HWND h) {
+        HoverTrackingMap()[h] = true;
+    }
+    inline void ClearHoverTrackingRequested(HWND h) {
+        HoverTrackingMap().erase(h);
+    }
+    // Forget a window's hover state. Called when the window goes away,
+    // so the maps do not accumulate dead handles.
+    inline void ForgetHoverState(HWND h) {
+        HoverInsideMap().erase(h);
+        HoverTrackingMap().erase(h);
+    }
+
+    // The mouse pointer's current position, in SCREEN coordinates.
+    inline Point MouseScreenPos() {
+        POINT p{};
+        ::GetCursorPos(&p);
+        return { (double)p.x, (double)p.y };
+    }
+
+    // Whether the focus change currently being processed was caused by
+    // the Tab key.
+    //
+    // The check has to happen at the moment the focus CHANGES, and the
+    // change is caused by the focused control's own key handling — which
+    // runs BEFORE the top-level window ever sees the WM_KEYDOWN. So the
+    // flag is raised by the widget subclass, which sees the key first.
+    //
+    // The alternative — asking GetKeyState(VK_TAB) — does not work: by
+    // the time the focus has moved, the Tab key has usually been
+    // released again, so the state reads "not pressed" and every focus
+    // change looked like a mouse click.
+    //
+    // The flag is CONSUMED by the focus event rather than cleared when
+    // the key handling finishes, because the focus move does not
+    // necessarily happen inside the key handling: the platform resolves
+    // the next tab stop after the key has been processed, so a flag
+    // cleared at the end of the key handling was already gone by the
+    // time the focus actually changed.
+    //
+    // The blur event does NOT consume it — a keyboard focus change
+    // produces a BLUR on the old widget and a FOCUS on the new one, and
+    // both have to be reported as keyboard moves.
+    inline thread_local bool g_focusChangeViaTab = false;
+
+    // Is `h` a MULTILINE text field?
+    //
+    // The check is on the STYLE, because that is where the distinction
+    // lives: a multiline edit carries ES_MULTILINE, and every other
+    // control does not.
+    //
+    // A multiline text field INSERTS a tab character when it has the
+    // focus — measured against raw Win32:
+    //
+    //     single-line EDIT   "abc"  ->  "abc"      (the Tab is ignored)
+    //     MULTILINE EDIT    "abc"  ->  "\t\tabc"   (the Tab is inserted)
+    //
+    // So the Tab key means "indent" inside a multi-line editor, not "next
+    // field". The traversal must not swallow it there.
+    inline bool IsMultilineTextField(HWND h) {
+        if (!h) return false;
+        const LONG style = ::GetWindowLongW(h, GWL_STYLE);
+        return (style & ES_MULTILINE) != 0;
+    }
+
+    // Move the focus to the next / previous tab stop.
+    //
+    // A plain top-level window has NO built-in Tab navigation: the key is
+    // delivered to the focused control, and without a dialog manager
+    // nothing walks the tab order. Measured against raw Win32, a focused
+    // button that was sent WM_KEYDOWN/VK_TAB kept the focus — so the SDK
+    // has to drive the traversal itself.
+    //
+    // GetNextDlgTabItem() is the function that walks the order, and it
+    // has two properties this relies on (both measured):
+    //
+    //   * it descends into a child that carries WS_EX_CONTROLPARENT, and
+    //     only into such a child — so every container in the SDK has to
+    //     carry the bit (GroupBox, the ScrollView viewport, the TabControl,
+    //     the Rebar, the Pager, the IpAddress host), and so does the root
+    //     window;
+    //   * it skips hidden and disabled controls, which is what makes the
+    //     traversal skip a tab page that is not selected.
+    //
+    // `from` is the control that currently has the focus. `backwards` is
+    // Shift+Tab.
+    //
+    // A MULTILINE text field is SKIPPED. It is a tab stop in the native
+    // order, but it INSERTS a tab character when it has the focus, so
+    // landing on it would trap the user: the traversal would arrive, the
+    // field would swallow the key, and the focus would never move on.
+    //
+    // Returns true when the focus was moved.
+    inline bool MoveFocusToNextTabStop(HWND from, bool backwards) {
+        if (!from) return false;
+        // The traversal is rooted at the top-level window, so it covers
+        // every control in the window — including the ones nested inside
+        // the containers.
+        HWND root = ::GetAncestor(from, GA_ROOT);
+        if (!root) return false;
+        // Walk the order, stepping over the multiline text fields. The
+        // walk is bounded so a pathological order cannot spin forever.
+        HWND cur = from;
+        for (int guard = 0; guard < 256; ++guard) {
+            HWND next = ::GetNextDlgTabItem(root, cur, backwards ? TRUE : FALSE);
+            if (!next || next == from) return false;
+            if (!IsMultilineTextField(next)) {
+                ::SetFocus(next);
+                return true;
+            }
+            // A multiline field: keep walking.
+            cur = next;
+        }
+        return false;
+    }
+
     inline LRESULT CALLBACK WidgetEventForwarderSubclassProc(
         HWND h, UINT m, WPARAM w, LPARAM l,
         UINT_PTR /*subclassId*/, DWORD_PTR /*refData*/)
     {
+        // The widget is resolved from GWLP_USERDATA, which
+        // Application::registerHWND writes for every widget window.
+        Widget* self = reinterpret_cast<Widget*>(
+            ::GetWindowLongPtrW(h, GWLP_USERDATA));
+
+        // ── focus ───────────────────────────────────────────────────────
+        //
+        // WM_SETFOCUS / WM_KILLFOCUS are delivered to the child control
+        // that owns the focus, and they are NOT forwarded to the parent
+        // — so they are handled right here, in the subclass.
+        //
+        // The focus event is emitted BEFORE the default handling, so a
+        // handler that moves the focus elsewhere still sees the event
+        // for the widget that is losing it.
+        if (self && (m == WM_SETFOCUS || m == WM_KILLFOCUS)) {
+            const bool focused = (m == WM_SETFOCUS);
+            Signal<FocusEvent>* sig = focused ? &self->onFocus : &self->onBlur;
+            if (!sig->empty()) {
+                FocusEvent ev;
+                ev.sender = self;
+                ev.focused = focused;
+                // "viaTab" says whether the focus change came from the
+                // keyboard. The flag is raised by the WM_KEYDOWN branch
+                // below, because the Tab key is processed by the
+                // focused control BEFORE the focus actually moves — and
+                // by the time the focus HAS moved, the key has usually
+                // been released, so asking GetKeyState(VK_TAB) would
+                // say "no" for every keyboard focus change.
+                ev.viaTab = g_focusChangeViaTab;
+                sig->emit(ev);
+            }
+            // The flag is consumed by the event that reports the focus
+            // GAINING — that is the one event that describes "the focus
+            // moved to here". The BLUR is deliberately left alone: a
+            // keyboard focus change produces a blur on the old widget
+            // and a focus on the new one, and both have to be reported
+            // as keyboard moves.
+            //
+            // The consumption is OUTSIDE the `!sig->empty()` guard on
+            // purpose. Inside it, the flag would survive a widget that
+            // has no listener: the flag is raised by the Tab key press,
+            // and the widget that GAINS the focus is not necessarily
+            // the one that watches for focus. So a Tab press that
+            // lands on an unwatched widget left the flag set, and the
+            // NEXT focus change — a mouse click, say — reported
+            // viaTab = true. An app that lays out differently for
+            // keyboard and mouse focus got the wrong layout for no
+            // visible reason.
+            if (focused) g_focusChangeViaTab = false;
+        }
+
+        // ── the Tab key ─────────────────────────────────────────────────
+        //
+        // The Tab key is the one that moves the focus, and the control
+        // that has the focus handles it itself — so the flag is raised
+        // here, in the subclass, before the default handling runs.
+        //
+        // The flag is NOT cleared when the key handling finishes: the
+        // focus move is resolved by the platform AFTER the key has been
+        // processed, so a flag cleared here would already be gone by the
+        // time the focus actually changed. It is cleared by the focus
+        // event instead — see above.
+        if (self && m == WM_KEYDOWN && w == VK_TAB) {
+            g_focusChangeViaTab = true;
+            // Move the focus ourselves.
+            //
+            // A plain top-level window has no built-in Tab navigation (see
+            // detail::MoveFocusToNextTabStop), so without this the Tab key
+            // did NOTHING: the focus stayed on the control that had it, and
+            // a keyboard user could not reach the next field at all.
+            //
+            // Shift+Tab walks the order backwards.
+            const bool backwards = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            // A MULTILINE text field keeps the Tab for itself: natively it
+            // INSERTS a tab character (measured: "abc" -> "\t\tabc"), so
+            // that is what "Tab" means inside a multi-line editor. The
+            // traversal skips such a field rather than landing on it, so
+            // the key is never swallowed here.
+            if (!IsMultilineTextField(h) && MoveFocusToNextTabStop(h, backwards)) {
+                // Consumed: the default handling must not run, or the
+                // control would ALSO process the Tab key (an Edit would
+                // insert a tab, a ComboBox would move its selection).
+                return 0;
+            }
+            const LRESULT r = DefSubclassProc(h, m, w, l);
+            return r;
+        }
+        // ── mouse hover ─────────────────────────────────────────────────
+        //
+        // WM_MOUSEMOVE is the only way to learn that the pointer is over
+        // the widget, and WM_MOUSELEAVE is the only way to learn that it
+        // left — but WM_MOUSELEAVE is only delivered to a window that
+        // asked for it with TrackMouseEvent(TME_LEAVE).
+        //
+        // So the SDK asks on the widget's behalf, the first time the
+        // pointer enters.
+        if (self && m == WM_MOUSEMOVE) {
+            const bool wantsHover = !self->onMouseEnter.empty() ||
+                                    !self->onMouseLeave.empty();
+            if (wantsHover) {
+                // The tracking is requested ONCE per window: the
+                // TME_LEAVE request stays in effect until the pointer
+                // leaves, and asking again on every mouse move would be
+                // pure overhead.
+                //
+                // The state lives in the subclass's refData — but the
+                // subclass is installed with a fixed id and no refData,
+                // so the flag is kept in a per-window map instead.
+                if (!HoverTrackingRequested(h)) {
+                    TRACKMOUSEEVENT tme{};
+                    tme.cbSize = sizeof(tme);
+                    tme.dwFlags = TME_LEAVE;
+                    tme.hwndTrack = h;
+                    ::TrackMouseEvent(&tme);
+                    MarkHoverTrackingRequested(h);
+                }
+                if (!self->onMouseEnter.empty() && !HoverInside(h)) {
+                    MarkHoverInside(h);
+                    HoverEvent ev;
+                    ev.sender = self;
+                    ev.inside = true;
+                    ev.screenPos = detail::MouseScreenPos();
+                    ev.modifiers = detail::CurrentModifiers();
+                    self->onMouseEnter.emit(ev);
+                }
+            }
+        }
+        // WM_MOUSELEAVE — the pointer left the widget.
+        if (self && m == WM_MOUSELEAVE) {
+            if (HoverInside(h)) {
+                MarkHoverInside(h, false);
+                if (!self->onMouseLeave.empty()) {
+                    HoverEvent ev;
+                    ev.sender = self;
+                    ev.inside = false;
+                    ev.screenPos = detail::MouseScreenPos();
+                    ev.modifiers = detail::CurrentModifiers();
+                    self->onMouseLeave.emit(ev);
+                }
+            }
+            // The tracking request is per-visit: the next entry has to
+            // ask again, because WM_MOUSELEAVE consumed the request.
+            ClearHoverTrackingRequested(h);
+        }
+
+        // ── the TabControl's close button ───────────────────────────────
+        //
+        // A tab control with a close button does NOT report "the user
+        // clicked the X" — the only notification it sends is
+        // TCN_SELCHANGE, and the selection has already moved to the
+        // closed tab's neighbour by the time it arrives.
+        //
+        // So the click on the X is caught HERE, in the subclass, where
+        // the message still carries the position of the click. The
+        // close button's hit rectangle is asked for with
+        // TCM_GETITEMRECT (plus the button's own width), and the click
+        // is tested against it.
+        //
+        // The click is caught on the DOWN, not the UP.
+        //
+        // A Win32 tab control moves the selection on WM_LBUTTONDOWN —
+        // it selects the tab under the pointer as soon as the button
+        // goes down, and sends TCN_SELCHANGE right away. The UP message
+        // is just where the mouse was released. So intercepting the UP
+        // is TOO LATE: by then the selection has already moved and
+        // `onSelect` has already fired.
+        //
+        // The symptom that produced this: clicking the X on the SECOND
+        // tab while the FIRST was selected moved the selection to the
+        // second tab and fired `onSelect` — even though the click was
+        // meant to close a tab, not select one. An app that removes the
+        // closed tab then finds the selection pointing at a tab that is
+        // no longer there.
+        //
+        // So the DOWN on the button is swallowed: the control never sees
+        // it, the selection never moves, and no TCN_SELCHANGE is sent.
+        // The UP is swallowed too, so the control does not start a
+        // drag/select gesture from a click that was not on a tab.
+        if (self && m == WM_LBUTTONDOWN && self->kind() &&
+            wcscmp(self->kind(), L"TabControl") == 0)
+        {
+            TabControl_* tc = static_cast<TabControl_*>(self);
+            if (tc->closeButton && tc->hwnd) {
+                const int cx = (short)LOWORD(l);
+                const int cy = (short)HIWORD(l);
+                if (tc->TabCloseHitTest(cx, cy) >= 0) {
+                    // The click landed on a close button. Swallow the
+                    // DOWN so the control does not move the selection.
+                    return 0;
+                }
+            }
+        }
+        if (self && m == WM_LBUTTONUP && self->kind() &&
+            wcscmp(self->kind(), L"TabControl") == 0)
+        {
+            TabControl_* tc = static_cast<TabControl_*>(self);
+            if (tc->closeButton && tc->hwnd) {
+                const int cx = (short)LOWORD(l);
+                const int cy = (short)HIWORD(l);
+                const int hit = tc->TabCloseHitTest(cx, cy);
+                if (hit >= 0) {
+                    // The click landed on a close button. The selection
+                    // was left alone by the swallowed DOWN, so all that
+                    // is left to do is report the close.
+                    SelectEvent ev;
+                    ev.sender = tc;
+                    ev.index = hit;
+                    tc->onTabClose.emit(ev);
+                    return 0;
+                }
+            }
+        }
+
         if (m == WM_DROPFILES || m == WM_CONTEXTMENU) {
             // Only forward when the widget actually wants the event.
             //
@@ -7487,8 +11977,6 @@ namespace detail {
             //
             // The widget is resolved from GWLP_USERDATA, which
             // Application::registerHWND writes for every widget window.
-            Widget* self = reinterpret_cast<Widget*>(
-                ::GetWindowLongPtrW(h, GWLP_USERDATA));
             if (self) {
                 const bool wantsDrop = self->acceptFiles && !self->onDropFiles.empty();
                 const bool wantsMenu = !self->onContextMenu.empty();
@@ -7714,6 +12202,21 @@ inline Application::~Application() {
     hwnds.clear();
     widgetOf.clear();
 
+    // The timers are killed before the windows go away: a WM_TIMER that
+    // arrives after its window is destroyed would find a live entry and
+    // call a callback whose widget is gone.
+    for (auto& kv : timers) {
+        if (kv.second.hwnd) ::KillTimer(kv.second.hwnd, kv.first);
+        else                  ::KillTimer(nullptr, kv.first);
+    }
+    timers.clear();
+    // The native accelerator table is a real resource — it has to go
+    // with the Application.
+    if (accelTable_) {
+        ::DestroyAcceleratorTable(accelTable_);
+        accelTable_ = nullptr;
+    }
+
     for (auto& w : windows) {
         if (w->tooltip) { DestroyWindow(w->tooltip); w->tooltip = nullptr; }
         if (w->hwnd && IsWindow(w->hwnd)) DestroyWindow(w->hwnd);
@@ -7815,6 +12318,11 @@ inline void Application::registerHWND(Widget* w, HWND h) {
         // dangling Widget* via GetWindowLongPtrW. Without this,
         // ImageDrawItem would dereference a deleted widget.
         SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+        // The window is gone, so its hover bookkeeping has to go with it.
+        // The handle may be recycled by Windows for an unrelated window,
+        // and a stale "the pointer is inside" flag would make the new
+        // window fire a spurious enter event.
+        detail::ForgetHoverState(h);
     }
 }
 inline Widget* Application::findByHwnd(HWND h) {
@@ -8401,6 +12909,16 @@ inline void Application::setupRecreatedWidget(Widget* w) {
         // reached too — same reason createAll uses WalkDeep here.
         detail::WalkDeep(w, [&](Widget& cw) {
             if (!cw.hwnd) return;
+            // The caches describe the OLD native window — and this subtree's
+            // windows were just created, so they are a BLANK SLATE.
+            //
+            // The position cache in particular: a freshly created window
+            // sits at (0,0) with an unknown size, so a cache that claimed
+            // otherwise would make the next sync pass skip the SetWindowPos
+            // and leave the control unmoved and unsized.
+            cw.posAppliedValid_ = false;
+            // A new window starts VISIBLE.
+            cw.visibleApplied_ = true;
             // Same drop-target handling as createAll — the widget's own
             // sync applies the current `acceptFiles` state.
             cw.SyncAcceptFiles();
@@ -9093,6 +13611,26 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
             for (size_t i = 0; i < mb->menus.size(); ++i) {
                 for (size_t j = 0; j < mb->menus[i].items.size(); ++j) {
                     if ((int)id != mb->kindId((int)i, (int)j)) continue;
+                    // The model follows the pick.
+                    //
+                    // The menu is a MODEL, and the model's `checked` flag
+                    // is what the user sees. So picking an item has to
+                    // move the flag — otherwise the model still says
+                    // "the first item is checked" after the user picked
+                    // the second one, and the next sync pass pushes that
+                    // stale answer back into the native menu and the
+                    // check mark SNAPS BACK.
+                    //
+                    // For a RADIO item this also unchecks the other radio
+                    // items of the same menu, which is what makes the
+                    // group behave as a group.
+                    //
+                    // The native menu is NOT rebuilt here: Windows keeps
+                    // a radio item's own check mark consistent by itself,
+                    // and rebuilding the menu in the middle of the
+                    // command dispatch would tear down the menu the user
+                    // is still looking at.
+                    detail::ApplyMenuPick(mb->menus[i].items, (int)j);
                     ClickEvent ev;
                     ev.sender = mb;
                     // A menu command carries no position: the menu
@@ -9333,7 +13871,50 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
         sv->scrollBy(horizontal ? hstep : 0, horizontal ? 0 : vstep);
         return 0;
     }
+    case WM_TIMER: {
+        // A timer tick.
+        //
+        // The WM_TIMER is delivered to the window the timer was started
+        // on, and the id is the SDK's own id, so the entry is found
+        // directly in the table.
+        //
+        // A timer with NO window delivers its WM_TIMER to the thread's
+        // queue instead — that case is handled by the message loop
+        // (Application::Run), because there is no window procedure to
+        // receive it.
+        auto it = app->timers.find((UINT_PTR)wParam);
+        if (it == app->timers.end()) break;
+        // The callback is copied out first: it may stop the timer (or
+        // start another one), which would invalidate the iterator.
+        auto cb = it->second.callback;
+        if (cb) cb();
+        return 0;
+    }
     case WM_KEYDOWN: {
+        // ── the keyboard signals ─────────────────────────────────────────
+        //
+        // The key event is reported for the widget that has the focus.
+        // The top-level window never has the focus itself while a child
+        // control has it, so the focused widget is resolved from
+        // GetFocus() — the same source the keyboard-scrolling path below
+        // uses.
+        //
+        // The signal is fired BEFORE the SDK's own keyboard handling, so
+        // a handler sees the key first and can act on it (and the
+        // SDK's own handling still runs afterwards, unless the handler
+        // consumed it — see `handled`).
+        if (Widget* fw = app->findByHwnd(::GetFocus())) {
+            if (!fw->onKeyDown.empty()) {
+                KeyEvent ev;
+                ev.sender = fw;
+                ev.vkey = (int)wParam;
+                // The scan code says whether the key is being auto-
+                // repeated (the user held it down).
+                ev.repeat = ((lParam & (1LL << 30)) != 0);
+                ev.modifiers = detail::CurrentModifiers();
+                fw->onKeyDown.emit(ev);
+            }
+        }
         // Keyboard scrolling. Without it a ScrollView could only be
         // moved with the pointer, so the content below the fold was
         // unreachable for keyboard-only users (and for anyone whose wheel is
@@ -9388,6 +13969,45 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
         }
         break;
     }
+    case WM_CHAR: {
+        // The CHARACTER the key produced.
+        //
+        // WM_CHAR is the message that carries the actual text: the
+        // keyboard layout has already been applied, so `wParam` is the
+        // UNICODE code point the user typed. A key handler wants this —
+        // `e.ch` is the letter, not a scan code.
+        //
+        // The focused widget is resolved the same way as for WM_KEYDOWN.
+        if (Widget* fw = app->findByHwnd(::GetFocus())) {
+            if (!fw->onChar.empty()) {
+                KeyEvent ev;
+                ev.sender = fw;
+                // WM_CHAR carries the character in wParam; the virtual
+                // key is not in the message, so it is recovered from the
+                // current keyboard state — the same value the control
+                // would have seen.
+                ev.vkey = (int)::MapVirtualKeyW((UINT)wParam, MAPVK_VK_TO_VSC_EX);
+                ev.ch = (wchar_t)wParam;
+                ev.repeat = ((lParam & (1LL << 30)) != 0);
+                ev.modifiers = detail::CurrentModifiers();
+                fw->onChar.emit(ev);
+            }
+        }
+        break;
+    }
+    case WM_KEYUP: {
+        // The key coming up.
+        if (Widget* fw = app->findByHwnd(::GetFocus())) {
+            if (!fw->onKeyUp.empty()) {
+                KeyEvent ev;
+                ev.sender = fw;
+                ev.vkey = (int)wParam;
+                ev.modifiers = detail::CurrentModifiers();
+                fw->onKeyUp.emit(ev);
+            }
+        }
+        break;
+    }
     case detail::kWidgetEventMsg: {
         // A per-widget event that the stock control would have
         // swallowed, forwarded here by the widget's subclass.
@@ -9427,11 +14047,19 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
         if (!sender) return 0;
 
         if (origMsg == WM_CONTEXTMENU) {
+            const int x = (short)(wParam & 0xFFFF);
+            const int y = (short)((wParam >> 16) & 0xFFFF);
+            // A widget with a MODELLED context menu shows it — the
+            // right-click alone is enough, no handler needed. This is
+            // the path the EDIT and RichEdit controls take, because they
+            // handle WM_CONTEXTMENU themselves.
+            if (!sender->contextMenu.empty()) {
+                sender->ShowContextMenu({ (double)x, (double)y });
+                return 0;
+            }
             if (sender->onContextMenu.empty()) return 0;
             ClickEvent ev;
             ev.sender = sender;
-            const int x = (short)(wParam & 0xFFFF);
-            const int y = (short)((wParam >> 16) & 0xFFFF);
             ev.screenPos = {(double)x, (double)y};
             ev.modifiers = detail::CurrentModifiers();
             sender->onContextMenu.emit(ev);
@@ -9468,15 +14096,28 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
         // the SDK's subclass forwards those as kWidgetEventMsg above.
         HWND wh = (HWND)wParam;
         Widget* sender = app->findByHwnd(wh);
-        if (sender && !sender->onContextMenu.empty()) {
-            ClickEvent ev;
-            ev.sender = sender;
+        if (sender) {
             const int x = (short)LOWORD(lParam);
             const int y = (short)HIWORD(lParam);
-            ev.screenPos = {(double)x, (double)y};
-            ev.modifiers = detail::CurrentModifiers();
-            sender->onContextMenu.emit(ev);
-            return 0;
+            // A widget with a MODELLED context menu shows it — the
+            // right-click alone is enough, no handler needed.
+            //
+            // This is what makes `contextMenu` useful: the caller fills
+            // in the items and the menu appears where the user clicked.
+            // A handler is only needed when the caller wants to build
+            // the menu itself, or to change it per click.
+            if (!sender->contextMenu.empty()) {
+                sender->ShowContextMenu({ (double)x, (double)y });
+                return 0;
+            }
+            if (!sender->onContextMenu.empty()) {
+                ClickEvent ev;
+                ev.sender = sender;
+                ev.screenPos = {(double)x, (double)y};
+                ev.modifiers = detail::CurrentModifiers();
+                sender->onContextMenu.emit(ev);
+                return 0;
+            }
         }
         return DefWindowProcW(hWnd, msg, wParam, lParam);
     }
@@ -9584,6 +14225,46 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
 inline int Application::Run() {
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        // ── the accelerators ───────────────────────────────────────────
+        //
+        // The accelerator table is consulted BEFORE the message is
+        // translated and dispatched. That ordering is the whole point:
+        // an accelerator swallows the key, so Ctrl+S never reaches the
+        // text field the user is typing in.
+        //
+        // TranslateAccelerator returns TRUE when it consumed the key —
+        // the command has already been dispatched by then.
+        //
+        // The table is looked up by the window the message belongs to:
+        // a top-level window may have its OWN accelerators, and the
+        // message's hwnd says which window the key went to.
+        if (accelTable_ && msg.message == WM_KEYDOWN) {
+            HWND target = msg.hwnd;
+            // The focused control is what the key really went to; the
+            // accelerator belongs to the window that owns it.
+            HWND focus = ::GetFocus();
+            HWND root = focus ? ::GetAncestor(focus, GA_ROOT) : nullptr;
+            if (root) target = root;
+            if (target && ::TranslateAcceleratorW(target, accelTable_, &msg)) {
+                continue;   // the accelerator consumed the key
+            }
+        }
+        // ── the application timers ─────────────────────────────────────
+        //
+        // A timer with no window delivers its WM_TIMER to the THREAD's
+        // message queue, so the message arrives with a null hwnd. It is
+        // dispatched here rather than in the window procedure.
+        if (msg.message == WM_TIMER && !msg.hwnd) {
+            auto it = timers.find((UINT_PTR)msg.wParam);
+            if (it != timers.end()) {
+                // The callback is copied out first: it may stop the
+                // timer (or start another one), which would invalidate
+                // the iterator.
+                auto cb = it->second.callback;
+                if (cb) cb();
+            }
+            continue;
+        }
         // Do NOT call IsDialogMessageW. It is designed for modal
         // dialog boxes (controls parented to a window with WS_EX_DLGMODALFRAME /
         // DS_SETFONT). For a plain WS_OVERLAPPEDWINDOW top-level window,
@@ -9592,14 +14273,181 @@ inline int Application::Run() {
         // WM_KEYDOWN delivery to Edit and ComboBox child controls, so
         // typing into inputs breaks (the original PageBasic symptom).
         //
-        // Tab navigation between widgets is handled by Win32's built-in
-        // focus management: focus follows Tab traversal through child
-        // hwnds automatically, and we set WS_TABSTOP on the controls
-        // that should receive it (Edit, ComboBox, Button, etc.).
+        // Tab navigation between widgets is NOT handled by Win32's built-in
+        // focus management. That mechanism belongs to the DIALOG manager,
+        // and this is a plain WS_OVERLAPPEDWINDOW: the Tab key is delivered
+        // to the focused control and, with no dialog manager, nothing walks
+        // the tab order. Measured: a focused button that was sent
+        // WM_KEYDOWN/VK_TAB kept the focus.
+        //
+        // So the SDK drives the traversal itself, in the widget's own
+        // subclass: on WM_KEYDOWN/VK_TAB it asks GetNextDlgTabItem() for
+        // the next stop and calls SetFocus(), then swallows the key.
+        // See detail::MoveFocusToNextTabStop and DESIGN.md §16.26.
+        //
+        // That only works because every focusable widget carries
+        // WS_TABSTOP (the standard control classes do NOT add it
+        // themselves) and every container carries WS_EX_CONTROLPARENT (so
+        // the traversal descends into it).
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
     return (int)msg.wParam;
+}
+
+// ── the widget's timers ────────────────────────────────────────────────
+//
+// The definitions live here rather than in the class body because
+// Application is only forward-declared at that point — an inline member
+// function body is compiled where the class is, so it cannot call
+// Application's methods yet.
+inline UINT_PTR Widget::SetTimer(UINT intervalMs, std::function<void()> callback) {
+    Application* app = owner_;
+    if (!app) return 0;
+    // The timer belongs to the widget's WINDOW when it has one, so the
+    // tick is delivered through the normal message path and the widget's
+    // own state is up to date when the callback runs.
+    HWND h = hwnd ? ::GetAncestor(hwnd, GA_ROOT) : nullptr;
+    return app->StartTimer(intervalMs, std::move(callback), h, this);
+}
+
+inline bool Widget::StopTimer(UINT_PTR id) {
+    Application* app = owner_;
+    if (!app) return false;
+    return app->StopTimer(id);
+}
+
+// ── the accelerator table ──────────────────────────────────────────────
+//
+// The native table is a HACCEL: an array of ACCEL structures, built from
+// the model's (key, flags, command) triples.
+//
+// The table is owned by the Application and rebuilt whenever the model
+// changes, so the caller can change the shortcuts at runtime. The
+// previous table is destroyed — a HACCEL is a real GDI-ish resource and
+// the SDK must not leak one per rebuild.
+void Application::RebuildAccelerators() {
+    if (accelTable_) {
+        ::DestroyAcceleratorTable(accelTable_);
+        accelTable_ = nullptr;
+    }
+    if (accelerators.empty()) return;
+
+    // The table holds at most 64 entries per the platform's limit; a
+    // longer list is truncated rather than failing outright.
+    const size_t n = std::min<size_t>(accelerators.size(), 64);
+    std::vector<ACCEL> table;
+    table.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        // ACCEL::cmd is a WORD, and a WM_COMMAND carries the command id in
+        // the LOWORD of wParam — so the whole id space has to fit in 16
+        // bits. `Accelerator::cmd` is a UINT, so a caller CAN ask for an id
+        // that does not fit, and the old code truncated it silently:
+        //
+        //     cmd = 0x10001  ->  the native table holds 0x0001
+        //
+        // A truncated id does not just fail to match — it lands somewhere
+        // ELSE in the dispatch space, so Ctrl+D would dispatch the command
+        // the caller gave id 1. That is the same trap the menu bar's id
+        // scheme is sized against (see MenuBar::IdLimit).
+        //
+        // So an id that does not fit is REFUSED here, loudly, rather than
+        // truncated. The accelerator is left out of the table, so the key
+        // simply does nothing — which is a visible, harmless failure rather
+        // than a silent mis-dispatch.
+        if (accelerators[i].cmd > 0xFFFF) {
+            wchar_t b[160];
+            swprintf(b, 160,
+                L"  Accelerator: command id %u does not fit in 16 bits — "
+                L"the accelerator was skipped",
+                (unsigned)accelerators[i].cmd);
+            DbgLog(b);
+            continue;
+        }
+        ACCEL a{};
+        a.fVirt = (BYTE)accelerators[i].flags;
+        a.key   = (WORD)accelerators[i].vkey;
+        a.cmd   = (WORD)accelerators[i].cmd;
+        table.push_back(a);
+    }
+    if (table.empty()) return;
+    accelTable_ = ::CreateAcceleratorTableW(table.data(), (int)table.size());
+}
+
+// Dispatch an accelerator's command id.
+//
+// The id has to reach the same handler a menu command would, so it is
+// sent as a WM_COMMAND to the window that owns the accelerator — the
+// same message the menu bar's dispatch uses, with the same id.
+void Application::DispatchAccelerator(UINT cmd, HWND target) {
+    if (!target) return;
+    ::SendMessageW(target, WM_COMMAND, MAKEWPARAM(cmd, 0), 0);
+}
+
+// ── the timers ─────────────────────────────────────────────────────────
+//
+// The native timer (SetTimer) delivers WM_TIMER to the window it was
+// started on, so the callback is dispatched through the window's
+// message handler — the same path every other event takes.
+//
+// The id the SDK hands out is NOT the native timer id. The native id is
+// chosen by the platform (or is the caller's id, when one is given), and
+// the SDK needs an id it can look up in its own table. So the native id
+// is the SDK's id, and the lookup goes through the same map.
+//
+// A timer with no window is an APPLICATION timer: SetTimer with a null
+// HWND delivers WM_TIMER to the thread's message queue, which the
+// message loop picks up. That is why the Run loop has to handle
+// WM_TIMER with a null hwnd.
+UINT_PTR Application::StartTimer(UINT intervalMs, std::function<void()> callback,
+                                  HWND hwnd, Widget* owner) {
+    if (!callback) return 0;
+    if (intervalMs == 0) intervalMs = 1;   // a zero period is not legal
+
+    const UINT_PTR id = nextTimerId++;
+    TimerEntry entry;
+    entry.id = id;
+    entry.intervalMs = intervalMs;
+    entry.callback = std::move(callback);
+    entry.hwnd = hwnd;
+    entry.owner = owner;
+    timers[id] = std::move(entry);
+
+    // The native timer is started with the SDK's id, so the WM_TIMER
+    // handler can find the entry directly.
+    if (hwnd) {
+        ::SetTimer(hwnd, id, intervalMs, nullptr);
+    } else {
+        // An application-level timer: the WM_TIMER goes to the thread's
+        // queue, and the message loop routes it back here.
+        ::SetTimer(nullptr, id, intervalMs, nullptr);
+    }
+    return id;
+}
+
+bool Application::StopTimer(UINT_PTR id) {
+    auto it = timers.find(id);
+    if (it == timers.end()) return false;
+    // The native timer is killed before the entry is erased, so a WM_TIMER
+    // already in the queue finds no entry and does nothing.
+    if (it->second.hwnd) ::KillTimer(it->second.hwnd, id);
+    else                  ::KillTimer(nullptr, id);
+    timers.erase(it);
+    return true;
+}
+
+void Application::StopWidgetTimers(Widget* w) {
+    if (!w) return;
+    // The map is walked by id so the erase is safe.
+    for (auto it = timers.begin(); it != timers.end(); ) {
+        if (it->second.owner == w) {
+            if (it->second.hwnd) ::KillTimer(it->second.hwnd, it->first);
+            else                  ::KillTimer(nullptr, it->first);
+            it = timers.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 // ───────────────────── Window ─────────────────────
@@ -9651,17 +14499,50 @@ namespace detail {
     //
     // A style bit is not a value: there is no message for it, so the only
     // way to change one after the control exists is to rewrite the style
-    // and tell the window the frame changed. Both halves matter:
+    // word. What the rewrite has to be FOLLOWED BY depends on what the
+    // bit does, and the two cases are very different in cost.
     //
-    //   * SetWindowLong alone changes the bits but does NOT re-run the
-    //     non-client layout, so a control whose appearance depends on
-    //     the bit (ES_NUMBER, LBS_EXTENDEDSEL, ...) keeps rendering as
-    //     if the bit were not set;
-    //   * SWP_FRAMECHANGED without the style change does nothing.
+    // BEHAVIOUR bits change how the control RESPONDS, not how it looks:
+    //
+    //   * ES_NUMBER rejects a non-numeric character,
+    //   * ES_UPPERCASE / ES_LOWERCASE force the case of what is typed,
+    //   * ES_WANTRETURN decides whether Enter inserts a newline,
+    //   * BS_AUTO3STATE adds the third (indeterminate) state,
+    //   * WS_GROUP decides which radios exclude each other,
+    //   * WS_TABSTOP decides whether the control is in the tab order,
+    //   * ACS_AUTOPLAY starts the animation when a clip is opened.
+    //
+    // Measured: every one of these takes effect from the style word
+    // ALONE. `ApplyStyleBits` writes the style and issues a plain
+    // SetWindowPos (no SWP_FRAMECHANGED) — the control behaves correctly
+    // on the next keystroke, the next click, the next Tab.
+    //
+    // APPEARANCE bits change how the control DRAWS:
+    //
+    //   * SS_RIGHT / SS_CENTER move the caption,
+    //   * TVS_CHECKBOXES makes the tree draw check boxes,
+    //   * BS_LEFTTEXT moves the caption to the left of the box,
+    //   * SBS_VERT / PBS_VERTICAL / TBS_VERT rotate the control.
+    //
+    // These need the non-client layout to be recomputed, so they go
+    // through `ApplyStyleBitsFrame` below, which adds SWP_FRAMECHANGED.
+    //
+    // WHY the split matters: SWP_FRAMECHANGED is expensive. Measured on
+    // this machine (20000 style toggles, unthemed controls):
+    //
+    //     BUTTON    398 us/op  with SWP_FRAMECHANGED   33 us/op without
+    //     STATIC    395 us/op  with                    29 us/op without
+    //     EDIT      395 us/op  with                    28 us/op without
+    //     LISTVIEW  405 us/op  with                    27 us/op without
+    //     TREEVIEW  913 us/op  with                   401 us/op without
+    //
+    // So the flag costs 10-14x a plain style write. Paying it for a
+    // behaviour bit is pure waste — and the waste is on the path that
+    // runs during a sync pass.
     //
     // Returns true when the style actually moved, so callers can keep a
     // sync pass idempotent (re-issuing this on every layout would
-    // re-run WM_NCCALCSIZE on every frame).
+    // re-run the non-client layout on every frame).
     //
     // `mask` is the set of bits to touch; `value` decides which of them
     // end up set. The usual call is:
@@ -9673,11 +14554,120 @@ namespace detail {
         const DWORD want = ((DWORD)cur & ~mask) | (value & mask);
         if ((DWORD)cur == want) return false;      // already correct
         ::SetWindowLongW(h, GWL_STYLE, (LONG)want);
+        // NO SWP_FRAMECHANGED here: the bits this helper is used for are
+        // behaviour bits, and they take effect from the style word alone
+        // (measured — see the note above).
+        //
+        // The SetWindowPos is still needed: without it the window is not
+        // told that anything happened, and a control that caches its
+        // metrics would keep the old ones.
+        ::SetWindowPos(h, nullptr, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        return true;
+    }
+
+    // Set or clear a window STYLE bit that changes the control's
+    // APPEARANCE — and recompute the non-client layout so the control
+    // actually repaints in its new shape.
+    //
+    // This is `ApplyStyleBits` plus SWP_FRAMECHANGED, and it is for the
+    // bits where the drawing depends on the style: the caption's
+    // alignment, the presence of check boxes, the orientation.
+    //
+    // The flag triggers one WM_NCCALCSIZE, which is what makes the
+    // control re-measure itself against the new style. The cost is
+    // real (10-14x a plain style write — see `ApplyStyleBits`), so it is
+    // paid only where it is needed.
+    inline bool ApplyStyleBitsFrame(HWND h, DWORD mask, DWORD value) {
+        if (!h || mask == 0) return false;
+        const LONG cur = ::GetWindowLongW(h, GWL_STYLE);
+        const DWORD want = ((DWORD)cur & ~mask) | (value & mask);
+        if ((DWORD)cur == want) return false;      // already correct
+        ::SetWindowLongW(h, GWL_STYLE, (LONG)want);
         ::SetWindowPos(h, nullptr, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
         return true;
     }
 
+    // Repaint a control in ONE continuous update region.
+    //
+    // This is the pair the caption-style widgets (Button / Label /
+    // Checkbox / Radio) end their sync pass with:
+    //
+    //     ::InvalidateRect(hwnd, nullptr, TRUE);   // erase = TRUE
+    //     ::UpdateWindow(hwnd);                    // SYNCHRONOUS repaint
+    //
+    // WHY the full invalidate is needed — the "hole in the middle" bug:
+    //
+    // A STATIC paints its whole string ONCE, in a single DrawText, and
+    // GDI clips that one call to the update region. SetWindowTextW
+    // invalidates the OLD string's ink rectangle; SetWindowPos
+    // invalidates the NEW client rectangle. Those two rectangles are
+    // sized by DIFFERENT strings, so they can be offset from each other
+    // — and the region ends up as a union of two DISJOINT pieces with a
+    // gap. The characters landing in the gap are never drawn at all.
+    //
+    // Measured, at the pixel level (a STATIC whose caption changed and
+    // which was then resized): 9000 of the 9000 client pixels fall
+    // OUTSIDE the update region without the full invalidate, and 0 with
+    // it. UpdateWindow alone does NOT fix it — only the InvalidateRect
+    // does, because a whole-client rectangle unioned with anything is
+    // still a whole-client rectangle.
+    //
+    // WHY the UpdateWindow is needed — the paint must happen NOW:
+    //
+    // The invalidate only marks the region; the paint happens in the
+    // normal cycle, which is AFTER the sync pass. The SDK's own layout
+    // runs measure -> arrange -> sync, and the sync is what pushes the
+    // caption into the control. A deferred paint would show the OLD
+    // caption until the next frame.
+    //
+    // WHY it must be conditional — it is the most expensive thing in a
+    // sync pass:
+    //
+    //     InvalidateRect(TRUE) alone .......   0.30 us
+    //     UpdateWindow on an EMPTY region ...   0.02 us  (paints 0 times)
+    //     the pair .......................... 208 us  (inside the SDK)
+    //
+    // So the pair costs ~208 us per widget, and it was issued on EVERY
+    // sync pass — including the ones where nothing changed. That made
+    // an idempotent layout pass cost ~208 us per widget, ~95% of the
+    // whole pass (measured: 141.6 us per radio, of which the pair was
+    // 208 us — i.e. the pair WAS the pass).
+    //
+    // The fix is to issue the pair only when something that is DRAWN
+    // actually changed. When nothing changed there is nothing to repaint,
+    // and an empty update region makes UpdateWindow a no-op anyway.
+    //
+    // `changed` is the caller's knowledge of what it just pushed: a
+    // caption that was rewritten, a check state that moved, a style bit
+    // that flipped, a rectangle that changed size.
+    inline void RepaintIfChanged(HWND h, bool changed) {
+        if (!h || !changed) return;
+        ::InvalidateRect(h, nullptr, TRUE);
+        ::UpdateWindow(h);
+    }
+
+    // Is a native list control's content the SAME as the model's?
+    //
+    // The collection widgets keep a snapshot of what was last pushed to
+    // the native control ("itemsPushed_"), and the sync pass uses it to
+    // decide whether there is anything to push. The SDK's own mutators
+    // advance that snapshot after they push their one item — but that is
+    // only correct when the native list was IN SYNC with the model
+    // beforehand.
+    //
+    // `items` is a PUBLIC vector, so a caller can assign it wholesale,
+    // and that assignment does NOT reach the native control (the next
+    // layout pass does that). So the native list can be stale when a
+    // mutator runs:
+    //
+    //     cb->items = { L"Apple", L"Banana" };   // model has 2, native has 0
+    //     cb->AddItem(L"Cherry");               // native gets "Cherry" -> 1
+    //     // the snapshot now claims {Apple, Banana, Cherry} == the model
+    //     // so the next sync pass sees "no change" and pushes NOTHING
+    //     // -> the native list stays [Cherry] FOREVER
+    //
     // Read back the current window style.
     inline DWORD WindowStyle(HWND h) {
         return h ? (DWORD)::GetWindowLongW(h, GWL_STYLE) : 0u;
@@ -9729,6 +14719,18 @@ namespace detail {
         app->unregisterHWND(w.hwnd);
         ::DestroyWindow(w.hwnd);
         w.hwnd = nullptr;
+
+        // The position cache describes the OLD native window, and the new
+        // one is a different window that knows nothing about it. Leaving
+        // the cache in place would make the next sync pass skip the
+        // SetWindowPos — so a rebuilt control would keep whatever
+        // position and size it happened to be created with, while the
+        // model said something else.
+        w.posAppliedValid_ = false;
+        // A NEW native window starts VISIBLE, so the own-visibility cache
+        // has to be reset — otherwise the new window would keep the old
+        // window's hidden state.
+        w.visibleApplied_ = true;
 
         // The native children died with their parent; clear the stale
         // handles so the creation path re-creates them.
@@ -9941,6 +14943,21 @@ inline int Window::showImpl(Application& app, HWND owner, bool modal) {
     // it is cosmetic only, so the WndProc still treats this as an ordinary
     // GuiSdkWindow (no IsDialogMessage, no dialog template).
     DWORD exStyle = rightToLeft ? WS_EX_LAYOUTRTL : 0;
+    // WS_EX_CONTROLPARENT — the root window MANAGES the tab traversal of
+    // its children.
+    //
+    // A plain top-level window has NO built-in Tab navigation: the Tab key
+    // is delivered to the focused control, and without a dialog manager
+    // nothing walks the tab order. Measured against raw Win32, a focused
+    // button that was sent WM_KEYDOWN/VK_TAB kept the focus.
+    //
+    // The SDK therefore drives the traversal itself (see
+    // detail::MoveFocusToNextTabStop), and GetNextDlgTabItem() — the
+    // function that walks the order — only descends into a child that
+    // carries WS_EX_CONTROLPARENT. Without the bit on the root, the
+    // traversal would only ever see the root's DIRECT children and would
+    // miss every control that lives inside a container.
+    exStyle |= WS_EX_CONTROLPARENT;
     if (modal) {
         style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
         exStyle |= WS_EX_DLGMODALFRAME;
@@ -10304,6 +15321,41 @@ inline void Widget::OnAfterSync() {}
 // that this call just hid.
 inline void Widget::ApplyVisible(bool show) {
     if (!hwnd) return;
+    // The native state is READ BACK, not cached.
+    //
+    // The TabControl's visibility pass calls this for EVERY widget of
+    // EVERY page body on EVERY sync pass — so a tab control with four
+    // pages of twenty widgets each paid 80 no-op SetWindowPos calls per
+    // frame, at ~6.7 us each.
+    //
+    // A CACHE of the inputs (`show`, `visible`) was tried first and it
+    // was WRONG: anything else in the SDK can change the window's
+    // visibility behind the cache's back, and then the cache says
+    // "unchanged" and skips the call that would put it back.
+    //
+    // The witness: a ScrollView on a NON-SELECTED tab page. Its viewport
+    // is hidden by this pass, but `ScrollView_::OnSync` opens the
+    // viewport's paint valve with
+    //
+    //     ::SendMessageW(viewport, WM_SETREDRAW, TRUE, 0);
+    //
+    // and `WM_SETREDRAW TRUE` RESURRECTS the WS_VISIBLE bit on a hidden
+    // window (measured — see the note in ScrollView_::OnSync). The
+    // cached inputs had not changed, so the cache skipped the corrective
+    // hide, and the hidden page's viewport stayed on screen over the
+    // selected page.
+    //
+    // Reading the STYLE WORD back is a cheap, exact answer to "is this
+    // window currently shown?" — one GetWindowLongW, no message, no
+    // side effect. It cannot go stale, because it asks the window.
+    //
+    // The `visible` half of the answer is the widget's OWN flag, so the
+    // native bit alone is not enough: a widget the application hid stays
+    // hidden even when the container says "show".
+    const bool wantVisible = (show && visible);
+    const LONG style = ::GetWindowLongW(hwnd, GWL_STYLE);
+    const bool isVisible = (style & WS_VISIBLE) != 0;
+    if (isVisible == wantVisible) return;
     // SetWindowPos with SWP_SHOWWINDOW / SWP_HIDEWINDOW (rather than
     // ShowWindow) because ShowWindow's SW_SHOW is documented as
     // "activates the window" — for a child control that is at best
@@ -10312,7 +15364,7 @@ inline void Widget::ApplyVisible(bool show) {
     // the z-order behaviour is unchanged.
     ::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
-        ((show && visible) ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+        (wantVisible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
 }
 
 inline LRESULT Widget::OnWin32Message(HWND /*h*/, UINT /*m*/, WPARAM /*w*/, LPARAM /*l*/) {
@@ -11626,7 +16678,13 @@ inline void GroupBox_::OnArrange(Rect final) {
         body->OnArrange(bodyRect);    }
 }
 inline void GroupBox_::OnCreate(HWND parent, HINSTANCE hi) {
-    hwnd = CreateWindowDip(0, L"BUTTON", title.c_str(),
+    // WS_EX_CONTROLPARENT — the group box MANAGES the tab traversal of the
+    // controls in its body.
+    //
+    // GetNextDlgTabItem() only descends into a child that carries the
+    // bit, so without it the controls inside a group box were invisible
+    // to the Tab traversal: the Tab key jumped over the whole group.
+    hwnd = CreateWindowDip(WS_EX_CONTROLPARENT, L"BUTTON", title.c_str(),
         WS_CHILD | WS_VISIBLE | BS_GROUPBOX, bounds_, parent, hi);
     // BUTTON-class groupboxes do NOT forward WM_NOTIFY
     // up their parent chain, but child controls (SysLink, ListView,
@@ -11666,7 +16724,19 @@ inline void GroupBox_::OnCreate(HWND parent, HINSTANCE hi) {
 }
 inline void GroupBox_::OnSync() {
     if (hwnd) {
-        SetWindowTextW(hwnd, title.c_str());
+        // The caption is pushed only when it CHANGED.
+        //
+        // SetWindowTextW invalidates the OLD caption's ink rectangle, and
+        // the body's SetWindowPos invalidates the NEW client rectangle —
+        // two rectangles sized by different things, which can leave a gap
+        // in the middle of the caption (the same artefact the Button and
+        // Label avoid).
+        //
+        // It also copies the caption into the native window on EVERY sync
+        // pass otherwise, which is a cross-process string write for a
+        // caption that rarely changes.
+        if (detail::CaptionNeedsUpdate(hwnd, title))
+            SetWindowTextW(hwnd, title.c_str());
         SyncPosAndEnable();
     }
     // Bring the body's windows in line with the body.
@@ -12025,7 +17095,13 @@ inline void ScrollView_::OnCreate(HWND parent, HINSTANCE hi) {
     // parent's client area, which is what keeps the body's negative scroll
     // offset from painting outside the viewport. The bar is a sibling that
     // does not overlap the viewport, so it needs no z-order help.
-    viewport = CreateWindowExW(0, L"STATIC", nullptr,
+    // WS_EX_CONTROLPARENT — the viewport MANAGES the tab traversal of the
+    // body widgets inside it.
+    //
+    // GetNextDlgTabItem() only descends into a child that carries the
+    // bit, so without it the controls inside a scroll view were invisible
+    // to the Tab traversal: the Tab key jumped over the whole view.
+    viewport = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", nullptr,
         WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
         0, 0, vw, vh, parent, nullptr, hi, nullptr);
     // WM_COMMAND from any child (Button::onClick, ComboBox::onSelect,
@@ -12120,10 +17196,25 @@ inline void ScrollView_::OnSync() {
     const double gutW = gutterW();
     const double gutH = gutterH();
 
-    if (viewport)
-        SetWindowPosDip(viewport, Rect{ bounds_.x, bounds_.y,
-                                        std::max(1.0, bounds_.w - gutW),
-                                        std::max(1.0, bounds_.h - gutH) });
+    if (viewport) {
+        // The viewport's rectangle is pushed only when it CHANGED.
+        //
+        // A no-op SetWindowPos costs ~6.7 us (measured), and the sync
+        // pass runs this for EVERY ScrollView on EVERY layout — so an
+        // unchanged scroll view paid that twice (viewport + bar) for
+        // nothing.
+        const detail::RectPx p = detail::ToPx(Rect{
+            bounds_.x, bounds_.y,
+            std::max(1.0, bounds_.w - gutW),
+            std::max(1.0, bounds_.h - gutH) });
+        if (!viewportPosValid_ || p.x != viewportPos_.x || p.y != viewportPos_.y ||
+            p.w != viewportPos_.w || p.h != viewportPos_.h) {
+            ::SetWindowPos(viewport, nullptr, p.x, p.y, p.w, p.h,
+                           SWP_NOZORDER | SWP_NOACTIVATE);
+            viewportPos_ = p;
+            viewportPosValid_ = true;
+        }
+    }
     // The bar occupies exactly the gutter strip the viewport left empty, so
     // the two can never overlap and the bar stays hit-testable.
     //
@@ -12137,9 +17228,16 @@ inline void ScrollView_::OnSync() {
                                        : (bounds_.x + bounds_.w - gutW);
         const double barY = horizontal ? (bounds_.y + bounds_.h - gutH)
                                        : bounds_.y;
-        SetWindowPosDip(bar, Rect{ barX, barY,
+        const detail::RectPx p = detail::ToPx(Rect{ barX, barY,
                                    horizontal ? (bounds_.w - gutW) : kScrollBarWidth,
                                    horizontal ? kScrollBarWidth : (bounds_.h - gutH) });
+        if (!barPosValid_ || p.x != barPos_.x || p.y != barPos_.y ||
+            p.w != barPos_.w || p.h != barPos_.h) {
+            ::SetWindowPos(bar, nullptr, p.x, p.y, p.w, p.h,
+                           SWP_NOZORDER | SWP_NOACTIVATE);
+            barPos_ = p;
+            barPosValid_ = true;
+        }
     }
 
     if (body) {
@@ -12163,12 +17261,23 @@ inline void ScrollView_::OnSync() {
         //
         // `WM_SETREDRAW TRUE` must be followed by RedrawWindow — re-enabling
         // redraw alone does not flush the held paints.
+        //
+        // The paint valve is only touched when the viewport is actually
+        // VISIBLE. `WM_SETREDRAW TRUE` RESURRECTS the WS_VISIBLE bit on a
+        // hidden window (measured) — so opening the valve of a viewport
+        // that belongs to a hidden tab page silently SHOWED it, and the
+        // hidden page's content appeared over the selected page.
+        //
+        // A hidden viewport has nothing to repaint anyway, so skipping the
+        // whole redraw dance is both correct and cheaper.
+        const bool viewportShown = viewport &&
+            (::GetWindowLongW(viewport, GWL_STYLE) & WS_VISIBLE) != 0;
         const double viewW = std::max(1.0, bounds_.w - gutW);
         const double viewH = std::max(1.0, bounds_.h - gutH);
         Rect contentRect{ -(double)scrollX_, -(double)scrollY_,
             std::max(contentW_, viewW), std::max(contentH_, viewH) };
 
-        if (viewport) {
+        if (viewportShown) {
             ::SendMessageW(viewport, WM_SETREDRAW, FALSE, 0);
         }
 
@@ -12200,7 +17309,7 @@ inline void ScrollView_::OnSync() {
 
         detail::WalkDeepSync(body.get(), [&](Widget& cw) { cw.OnSync(); });
 
-        if (viewport) {
+        if (viewportShown) {
             ::SendMessageW(viewport, WM_SETREDRAW, TRUE, 0);
             // Single coherent repaint of the whole subtree. The children
             // already live in their new positions, so this paints the
@@ -12210,7 +17319,6 @@ inline void ScrollView_::OnSync() {
             //   RDW_ALLCHILDREN — the body widgets are grandchildren of the
             //                     viewport, so they are not covered by a
             //                     viewport-only invalidate.
-            ::SendMessageW(viewport, WM_SETREDRAW, TRUE, 0);
             RedrawWindow(viewport, nullptr, nullptr,
                 RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN | RDW_NOERASE);
         }
@@ -12298,19 +17406,48 @@ inline void ScrollView_::ApplyVisible(bool show) {
     //
     // `enabled` used to be dropped completely — `sv->enabled = false` left the
     // body widgets clickable — and so was `acceptFiles`, which is only applied
-    // from Widget::SyncAcceptFiles(). Both are cheap and idempotent, so they
-    // are applied unconditionally here rather than through a cache: this
-    // function only runs from OnSync and from the container's show/hide pass.
-    auto apply = [vis, this](HWND h) {
+    // from Widget::SyncAcceptFiles(). Both are now applied here too.
+    //
+    // The CACHES keep the calls off the hot path: this function runs from
+    // OnSync — i.e. on every sync pass — and a no-op SetWindowPos costs
+    // ~6.7 us, so an idempotent layout pass paid ~13 us per ScrollView
+    // for a viewport and a bar that had not changed at all.
+    //
+    // The VISIBILITY part is read back from the window rather than taken
+    // from the cache: `WM_SETREDRAW TRUE` (which `OnSync` sends to the
+    // viewport to reopen its paint valve) RESURRECTS the WS_VISIBLE bit
+    // on a hidden window, so a cached "hidden" would be a lie. Reading
+    // the style word back is exact and costs one GetWindowLongW.
+    //
+    // The ENABLED part is read back for the same reason: `SBM_SETSCROLLINFO`
+    // (which `OnSync` sends to the bar) CLEARS the WS_DISABLED bit — so a
+    // scrollbar that the application disabled came back ENABLED after the
+    // next sync pass, and a cached "disabled" would never be re-applied.
+    // Measured: `EnableWindow(bar, FALSE)` sets WS_DISABLED (style
+    // 0x58000001), and the very next `SBM_SETSCROLLINFO` reads back
+    // 0x50000001 — the disable is silently gone.
+    auto apply = [vis, this](HWND h, AppliedState& applied) {
         if (!h) return;
-        ::SetWindowPos(h, nullptr, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
-            (vis ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
-        ::EnableWindow(h, enabled ? TRUE : FALSE);
-        ::DragAcceptFiles(h, acceptFiles ? TRUE : FALSE);
+        const LONG style = ::GetWindowLongW(h, GWL_STYLE);
+        const bool isVisible = (style & WS_VISIBLE) != 0;
+        const bool isEnabled  = (style & WS_DISABLED) == 0;
+        const bool needVis = (isVisible != vis);
+        const bool needEnabled = (isEnabled != enabled);
+        const bool needFiles = (!applied.valid || applied.acceptFiles != acceptFiles);
+        if (needVis || needEnabled || needFiles) {
+            if (needVis) {
+                ::SetWindowPos(h, nullptr, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                    (vis ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+            }
+            if (needEnabled) ::EnableWindow(h, enabled ? TRUE : FALSE);
+            if (needFiles)  ::DragAcceptFiles(h, acceptFiles ? TRUE : FALSE);
+            applied.valid = true;
+            applied.acceptFiles = acceptFiles;
+        }
     };
-    apply(viewport);
-    apply(bar);
+    apply(viewport, viewportApplied_);
+    apply(bar, barApplied_);
 }
 
 inline LRESULT ScrollView_::OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -12430,7 +17567,20 @@ inline void Button::OnArrange(Rect final) {
     bounds_ = final;
 }
 inline void Button::OnCreate(HWND parent, HINSTANCE hi) {
-    DWORD style = WS_CHILD | WS_VISIBLE | (primary ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON);
+    // WS_TABSTOP — the button is a tab stop.
+    //
+    // The standard control classes do NOT add the bit themselves (measured
+    // against raw Win32: BUTTON / EDIT / COMBOBOX / LISTBOX all come back
+    // with WS_TABSTOP clear), and a window that is not a dialog has no tab
+    // order of its own — the traversal is driven by the STYLE BIT on each
+    // child. A control without it can be clicked and focused, but Tab
+    // skips it.
+    //
+    // Without this the Tab key did not move the focus between the SDK's
+    // controls at all: every widget was skipped, so the keyboard was
+    // unusable for navigating a form.
+    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP |
+                  (primary ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON);
     hwnd = CreateWindowDip(0, L"BUTTON", text.c_str(), style, bounds_, parent, hi);
 }
 inline void Button::OnSync() {
@@ -12443,11 +17593,24 @@ inline void Button::OnSync() {
     // resulting update region has a gap in the middle of the caption,
     // which makes the button paint with a hole in it. Skipping the
     // redundant write removes the extra invalidation.
+    bool painted = false;
     {
-        const std::wstring want = bindText ? bindText->get() : text;
-        if (detail::CaptionNeedsUpdate(hwnd, want)) SetWindowTextW(hwnd, want.c_str());
+        // A REFERENCE, not a copy: `bindText->get()` returns a const ref
+        // into the Observable, and `text` is this widget's own member. The
+        // old `const std::wstring want = ...` copied the whole string on
+        // every sync pass of every button — a heap allocation per widget
+        // per frame for a comparison that almost always says "no change".
+        const std::wstring& want = bindText ? bindText->get() : text;
+        if (detail::CaptionNeedsUpdate(hwnd, want)) {
+            SetWindowTextW(hwnd, want.c_str());
+            painted = true;
+        }
     }
     SyncPosAndEnable();
+    // A SIZE change leaves the update region partial — the old client
+    // rectangle and the new one are different rectangles, and the pixels
+    // of the client area that fall outside their union are never painted.
+    painted = painted || sizeChanged_;
     // The button TYPE is a creation-time style bit: BS_DEFPUSHBUTTON
     // (0x01) vs BS_PUSHBUTTON (0x00). `primary` used to be write-only —
     // the button kept the type it was created with.
@@ -12459,14 +17622,22 @@ inline void Button::OnSync() {
     // the two push-button types.
     {
         const DWORD wantType = primary ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON;
-        const DWORD curStyle = detail::WindowStyle(hwnd);
-        if ((curStyle & BS_TYPEMASK) != wantType) {
-            detail::ApplyStyleBits(hwnd, BS_TYPEMASK, wantType);
+        {
+            // The type changes how the button DRAWS (a default button has
+            // a heavier border), so the frame is recomputed.
+            //
+            // No pre-check here: `ApplyStyleBitsFrame` compares the style
+            // itself and does nothing when the bits already match — so the
+            // check would be done twice.
+            painted = detail::ApplyStyleBitsFrame(hwnd, BS_TYPEMASK, wantType) || painted;
         }
     }
     // One continuous repaint, so the caption is always drawn end to end.
-    ::InvalidateRect(hwnd, nullptr, TRUE);
-    ::UpdateWindow(hwnd);
+    //
+    // Only when something that is DRAWN actually changed — the pair costs
+    // ~208 us inside the SDK, and an idempotent layout pass was paying it
+    // for every widget (see `detail::RepaintIfChanged`).
+    detail::RepaintIfChanged(hwnd, painted);
 }
 inline LRESULT Button::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_COMMAND && HIWORD(w) == BN_CLICKED && (HWND)l == hwnd) {
@@ -12505,7 +17676,15 @@ inline void Edit::OnArrange(Rect final) {
     bounds_ = final;
 }
 inline void Edit::OnCreate(HWND parent, HINSTANCE hi) {
-    DWORD style = WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL;
+    // WS_TABSTOP — the field is a tab stop.
+    //
+    // The standard control classes do NOT add the bit themselves (measured
+    // against raw Win32: BUTTON / EDIT / COMBOBOX / LISTBOX all come back
+    // with WS_TABSTOP clear), and a window that is not a dialog has no tab
+    // order of its own — the traversal is driven by the STYLE BIT on each
+    // child. A control without it can be clicked and focused, but Tab
+    // skips it.
+    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL;
     if (password)   style |= ES_PASSWORD;
     if (multiline) {
         style |= ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL;
@@ -12518,7 +17697,17 @@ inline void Edit::OnCreate(HWND parent, HINSTANCE hi) {
     hwnd = CreateWindowDip(WS_EX_CLIENTEDGE, L"EDIT",
         text.empty() ? L"" : text.c_str(), style, bounds_, parent, hi);
     // EM_LIMITTEXT — enforce the configured maxChars cap.
-    if (maxChars > 0 && hwnd) ::SendMessageW(hwnd, EM_SETLIMITTEXT, (WPARAM)maxChars, 0);
+    //
+    // `maxChars == 0` means "no limit" in the model, and Win32 agrees:
+    // EM_LIMITTEXT with 0 sets the limit to the maximum (0x7FFFFFFE for a
+    // single-line field, 0xFFFFFFFF for a multi-line one) rather than to
+    // zero. So 0 IS pushed here — skipping it would leave the control's
+    // default 30000-character cap in place while the model claims
+    // "unlimited", and would make a later "lift the limit" impossible.
+    if (hwnd) {
+        ::SendMessageW(hwnd, EM_LIMITTEXT, (WPARAM)maxChars, 0);
+        limitApplied_ = maxChars;
+    }
     // EM_SETCUEBANNER (placeholder): only call when there's something to
     // show AND the edit is currently empty.
     //
@@ -12535,6 +17724,10 @@ inline void Edit::OnCreate(HWND parent, HINSTANCE hi) {
         // one that receives initial focus via Tab) had no visible
         // placeholder while subsequent edits did.
         ::SendMessageW(hwnd, EM_SETCUEBANNER, TRUE, (LPARAM)placeholder.c_str());
+        // The cache records the banner that is now on the control, so the
+        // first sync pass does not re-send the message for nothing.
+        cueBannerApplied_ = placeholder;
+        cueBannerSuppressed_ = false;
     }
     if (spin) {
         // Create UpDown as a *child of the Edit itself* (not the
@@ -12560,7 +17753,7 @@ inline void Edit::OnSync() {
     // every sync would make the caret jump back to the start of the
     // field after each keystroke.
     if (!applyingModel) {
-        if (detail::WindowCaption(hwnd) != text) SetWindowTextW(hwnd, text.c_str());
+        if (detail::CaptionNeedsUpdate(hwnd, text)) SetWindowTextW(hwnd, text.c_str());
     }
     // Re-assert the cue banner whenever the model says "empty". OnCreate
     // only set EM_SETCUEBANNER once, at creation time. After that the
@@ -12579,18 +17772,49 @@ inline void Edit::OnSync() {
     // empty string is the documented way to remove it, so the empty case
     // is issued the same way as the non-empty one — guarding on
     // `!placeholder.empty()` would make "clear the hint" unrepresentable.
+    //
+    // The push is CACHED: the message was sent on every sync pass while
+    // the field was empty, and a sync pass over an unchanged tree runs
+    // for every widget — so an empty Edit paid a cross-process message
+    // round trip per frame for a banner that was already showing.
+    //
+    // The banner's lifetime is tied to the field being EMPTY: Win32 hides
+    // it as soon as the control has text, and it does not come back on its
+    // own when the text is cleared programmatically. So the banner has to
+    // be re-asserted on the pass that finds the field empty AGAIN.
+    //
+    // `cueBannerSuppressed_` records exactly that: "the field had text
+    // since the banner was last asserted". It is set from the EN_CHANGE
+    // handler (the user's typing) as well as from this pass, so the
+    // banner comes back even when the field was emptied and refilled
+    // between two sync passes.
     if (text.empty()) {
-        ::SendMessageW(hwnd, EM_SETCUEBANNER, TRUE, (LPARAM)placeholder.c_str());
+        if (cueBannerApplied_ != placeholder || cueBannerSuppressed_) {
+            ::SendMessageW(hwnd, EM_SETCUEBANNER, TRUE, (LPARAM)placeholder.c_str());
+            cueBannerApplied_ = placeholder;
+            cueBannerSuppressed_ = false;
+        }
+    } else {
+        // The field has text, so Win32 hid the banner. The next pass that
+        // finds it empty has to re-assert it.
+        cueBannerSuppressed_ = true;
     }
     // `maxChars` is part of the model too: assigning it after creation
     // used to leave the native limit where OnCreate put it.
     //
-    // EM_SETLIMITTEXT with 0 means "no limit" in the model, but Win32
-    // reads 0 as "cap at zero characters" — so 0 is skipped rather than
-    // pushed. EM_GETLIMITTEXT's default (30000) is what an unlimited
-    // control reports, and pushing 0 would lock the field shut.
-    if (maxChars > 0) {
-        ::SendMessageW(hwnd, EM_LIMITTEXT, maxChars, 0);
+    // EM_LIMITTEXT with wParam == 0 LIFTS the cap (the control then
+    // reports 0x7FFFFFFE single-line / 0xFFFFFFFF multi-line); it does
+    // NOT lock the field shut. So 0 is pushed as well — skipping it is
+    // what made "remove the character cap" unrepresentable.
+    //
+    // The push is guarded by `limitApplied_` so a sync pass is
+    // idempotent: the limit is only re-sent when the model's value
+    // actually changed. Without the guard every sync would re-send
+    // EM_LIMITTEXT, and for a multi-line field the "unlimited" sentinel
+    // (0xFFFFFFFF) would drift back toward the control's 30000 default.
+    if (maxChars != limitApplied_) {
+        ::SendMessageW(hwnd, EM_LIMITTEXT, (WPARAM)maxChars, 0);
+        limitApplied_ = maxChars;
     }
     // `readOnly` is part of the model too. ES_READONLY is a creation-time
     // style bit that cannot be flipped with SetWindowLong, but
@@ -12622,10 +17846,16 @@ inline void Edit::OnSync() {
     // It used to be write-only: `wantReturn = true` after creation left
     // the control without the bit.
     {
-        DWORD mask = ES_NUMBER | ES_PASSWORD | ES_UPPERCASE | ES_LOWERCASE;
+        // The two groups are separated because they are different kinds of
+        // change, and the difference is measurable (see
+        // `detail::ApplyStyleBits`).
+        //
+        // BEHAVIOUR: ES_NUMBER rejects non-numeric input, ES_UPPERCASE /
+        // ES_LOWERCASE transform what is typed. All three take effect
+        // from the style word alone — no frame recomputation needed.
+        DWORD mask = ES_NUMBER | ES_UPPERCASE | ES_LOWERCASE;
         DWORD want = 0;
         if (number) want |= ES_NUMBER;
-        if (password) want |= ES_PASSWORD;
         // ES_UPPERCASE and ES_LOWERCASE are MUTUALLY EXCLUSIVE: with both
         // set Win32 forces uppercase. The model has two independent
         // booleans, so the conflict is resolved here — `lower` wins, and
@@ -12633,6 +17863,10 @@ inline void Edit::OnSync() {
         if (lower) want |= ES_LOWERCASE;
         else if (upper) want |= ES_UPPERCASE;
         detail::ApplyStyleBits(hwnd, mask, want);
+        // APPEARANCE: ES_PASSWORD turns the text into dots. That is a
+        // change to how the control DRAWS, so the frame is recomputed.
+        detail::ApplyStyleBitsFrame(hwnd, ES_PASSWORD,
+                                    password ? ES_PASSWORD : 0);
         // ES_WANTRETURN only means anything on a multiline edit, so the
         // bit follows `multiline` — the same pairing OnCreate uses.
         detail::ApplyStyleBits(hwnd, ES_WANTRETURN,
@@ -12679,6 +17913,11 @@ inline LRESULT Edit::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, L
         std::wstring cur = detail::WindowCaption(hwnd);
         if (cur == text) return 0;   // no change → no event spam
         text = std::move(cur);
+        // The field now has text, so Win32 hid the cue banner. The next
+        // sync pass that finds the field empty has to re-assert it — and
+        // it can only know that if this handler says so, because the
+        // user's typing does not go through a sync pass.
+        cueBannerSuppressed_ = true;
         // Propagate the new text to any bound Observable BEFORE emitting
         // onChange, so the observer's callback reads the up-to-date value
         // rather than the previous one.
@@ -12694,9 +17933,15 @@ inline LRESULT Edit::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, L
         // The guard tells the Edit that the text currently in the control
         // already came from the model, so the model's echo can be skipped
         // instead of rewriting the control.
+        //
+        // `set_if_different`, not `set`: the model may already hold this
+        // exact text (another widget bound to the same Observable can
+        // write it), and a plain `set` would then notify the observers
+        // of a change that had not happened. The same rule as
+        // `Slider::SetValue`.
         if (bindText) {
             applyingModel = true;
-            bindText->set(text);
+            bindText->set_if_different(text);
             applyingModel = false;
         }
         { ChangeEvent ev; ev.sender = this; onChange.emit(ev); }
@@ -12707,7 +17952,7 @@ inline LRESULT Edit::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, L
 
 // ───────────────────── Label ─────────────────────
 
-inline Size Label::OnMeasure([[maybe_unused]] Size available) {
+inline Size Label::OnMeasure(Size available) {
     applyDefaultGrow(0, 0);
     // Honour a caller-pinned size first. Without this, every layout that
     // uses fixedWidth/fixedHeight to reserve space for a Label discovers
@@ -12747,6 +17992,55 @@ inline Size Label::OnMeasure([[maybe_unused]] Size available) {
     }
     if (link) {
         if (fixedWidthDip() <= 0) prefW_ = 200;
+    }
+    // ---- Wrapping ---------------------------------------------------------
+    //
+    // A wrapping label is sized by the WIDTH it is given, and its height
+    // follows from how many lines the text needs at that width.
+    //
+    // The width to wrap at is the PINNED width when there is one, and
+    // otherwise the width the layout OFFERED (`available.w`). The offered
+    // width is the content box of the parent container - the measure
+    // pass subtracts the parent's padding before offering it (see
+    // VStack::OnMeasure), so it is exactly the width the label will be
+    // arranged into.
+    //
+    // Without this the label would wrap at whatever width the PREVIOUS
+    // layout pass gave it, so resizing the window would leave the text
+    // broken at the old width - the label would be too tall (or too
+    // short) for its box, and the text would be clipped or leave a gap.
+    //
+    // A LINK is excluded: the SysLink control interprets its text as
+    // HTML, so a "\r\n" inside the anchor text breaks the markup rather
+    // than producing a second row. A link stays a single row.
+    if (wrap && !link) {
+        double wrapWidth = fixedWidthDip() > 0 ? fixedWidthDip() : available.w;
+        // The label cannot be narrower than one character, and a width
+        // of zero would make the breaker produce one character per line.
+        if (wrapWidth < 1.0) wrapWidth = 1.0;
+
+        const int lines = detail::WrappedLineCount(text, wrapWidth);
+        // An empty label still occupies one row - a zero-height widget
+        // would collapse the row it sits in.
+        const int rowCount = lines > 0 ? lines : 1;
+
+        // Remember the width, so OnSync wraps the text at exactly the
+        // width the height was computed for.
+        wrapWidth_ = wrapWidth;
+
+        // The FRAMED row height already includes the frame's extra
+        // pixels; a wrapped label stacks plain rows, so the frame adds
+        // its allowance ONCE, not once per line.
+        const double rowH = (frameBlackRect || frameEtched || frameBlackFrame ||
+                             frameEtchedHorz || frameEtchedVert)
+            ? (detail::kFramedRowHeight - detail::kTextRowHeight)
+            : 0.0;
+        prefH_ = detail::kTextRowHeight * (double)rowCount + rowH;
+
+        // The wrapped label's width is the width it was given, not the
+        // width of the longest word - the whole point is that the text
+        // fills the box it was handed.
+        if (fixedWidthDip() <= 0) prefW_ = wrapWidth;
     }
     minW_ = prefW_; minH_ = prefH_;
     return { prefW_, prefH_ };
@@ -12795,7 +18089,23 @@ inline void Label::OnCreate(HWND parent, HINSTANCE hi) {
         std::wstring s = L"<a href=\"" + linkUrl + L"\">" + text + L"</a>";
         SetWindowTextW(hwnd, s.c_str());
     } else {
-        hwnd = CreateWindowDip(0, L"STATIC", text.c_str(), style, bounds_, parent, hi);
+        // A wrapping label pushes the PRE-BROKEN text, because the native
+        // STATIC does not auto-wrap but does honour an explicit "\r\n".
+        // The initial text is broken at the label's own width - the
+        // measure pass has already run by the time the control is
+        // created, so `wrapWidth_` holds the right value.
+        std::wstring initial = text;
+        if (wrap && !link) {
+            double w = wrapWidth_;
+            if (w <= 0.0) {
+                // No measurement happened yet: break at the width the
+                // widget was given, which is the best guess available.
+                w = fixedWidthDip() > 0 ? fixedWidthDip()
+                    : (bounds_.w > 0.0 ? bounds_.w : 200.0);
+            }
+            initial = detail::WrapText(text, w);
+        }
+        hwnd = CreateWindowDip(0, L"STATIC", initial.c_str(), style, bounds_, parent, hi);
         if (icon != StockIcon::None) {
             HICON h = detail::StockIconHandle(icon);
             if (h) ::SendMessageW(hwnd, STM_SETICON, (WPARAM)h, 0);
@@ -12804,16 +18114,86 @@ inline void Label::OnCreate(HWND parent, HINSTANCE hi) {
 }
 inline void Label::OnSync() {
     if (!hwnd) return;
-    // When this is a SysLink, restore the <a href="...">text</a> wrap.
-    // Without this, OnSync (called on every resize / DPI change) would
-    // strip the HTML and turn the link into plain text.
+    // Tracks whether anything that is DRAWN changed during this pass. The
+    // trailing repaint is issued only then — see `detail::RepaintIfChanged`.
+    bool painted = false;
+    // The text that goes to the control.
+    //
+    // A wrapping label pushes the PRE-BROKEN text: the native STATIC
+    // does not auto-wrap (verified against a real STATIC - the same long
+    // string painted exactly one row in both a wide and a narrow box),
+    // but it DOES honour an explicit "\r\n" as a line break (also
+    // verified). So the SDK breaks the text itself and the control
+    // draws the lines the SDK chose.
+    //
+    // The wrap width is the one the MEASURE pass used, not the width the
+    // control happens to have now. The height the label claims comes
+    // from that measurement, so wrapping at any other width would make
+    // the label's own text disagree with the box it was given.
+    //
+    // The COMMON case — no wrap, no link — uses `text` DIRECTLY. The old
+    // code copied it into a local `std::wstring caption` on every sync
+    // pass of every label: a heap allocation per widget per frame, for a
+    // comparison that almost always answers "no change".
+    //
+    // `owned` holds the composed caption only for the two cases that
+    // need one, and `caption` points at it.
+    std::wstring owned;
+    const std::wstring* caption = &text;
     if (link) {
-        std::wstring s = L"<a href=\"" + linkUrl + L"\">" + text + L"</a>";
-        if (detail::CaptionNeedsUpdate(hwnd, s)) SetWindowTextW(hwnd, s.c_str());
-    } else {
-        if (detail::CaptionNeedsUpdate(hwnd, text)) SetWindowTextW(hwnd, text.c_str());
+        // When this is a SysLink, restore the <a href="...">text</a> wrap.
+        // Without this, OnSync (called on every resize / DPI change) would
+        // strip the HTML and turn the link into plain text.
+        //
+        // A wrapping SysLink is NOT supported: the SysLink control
+        // interprets the text as HTML, and a "\r\n" inside the anchor text
+        // would break the markup rather than produce a second row. The
+        // label therefore pushes the unwrapped text for a link - the link
+        // stays a single row, exactly as it was before `wrap` existed.
+        owned = L"<a href=\"" + linkUrl + L"\">" + text + L"</a>";
+        caption = &owned;
+    } else if (wrap) {
+        double w = wrapWidth_;
+        // A measure pass that never ran (a label that was created and
+        // synced without ever being measured) leaves the width at zero.
+        // Fall back to the control's own width so the text is broken
+        // sensibly rather than one character per line.
+        if (w <= 0.0) {
+            RECT rc{};
+            ::GetClientRect(hwnd, &rc);
+            w = detail::PxToDip((double)(rc.right - rc.left));
+        }
+        if (w > 0.0) {
+            // The wrapping is CACHED: breaking the text costs a word
+            // split plus a text measurement per word, and a sync pass
+            // over an unchanged tree paid all of it for every wrapping
+            // label, every frame - even though the result cannot have
+            // changed.
+            //
+            // The cache is keyed on BOTH the text and the width: the
+            // width changes when the window is resized, and the text
+            // changes when the model changes.
+            if (!wrapCacheValid_ || wrapCacheText_ != text ||
+                wrapCacheWidth_ != w || wrapCacheScale_ != detail::Scale()) {
+                wrapCacheText_ = text;
+                wrapCacheWidth_ = w;
+                wrapCacheScale_ = detail::Scale();
+                wrapCacheResult_ = detail::WrapText(text, w);
+                wrapCacheValid_ = true;
+            }
+            owned = wrapCacheResult_;
+            caption = &owned;
+        }
+    }
+    if (detail::CaptionNeedsUpdate(hwnd, *caption)) {
+        SetWindowTextW(hwnd, caption->c_str());
+        painted = true;
     }
     SyncPosAndEnable();
+    // A SIZE change leaves the update region partial — the old client
+    // rectangle and the new one are different rectangles, and the pixels
+    // of the client area that fall outside their union are never painted.
+    painted = painted || sizeChanged_;
     // The STATIC style bits are creation-time only, so they are pushed by
     // rewriting the style. `frame*` and `align` used to be write-only
     // fields: assigning them after construction left the label with the
@@ -12845,7 +18225,10 @@ inline void Label::OnSync() {
             case Align::Stretch: break;
             }
         }
-        detail::ApplyStyleBits(hwnd, 0x1F, want);
+        // The alignment bits change how the caption is DRAWN, so the
+        // non-client layout has to be recomputed — this is an appearance
+        // change, not a behaviour change (see `ApplyStyleBitsFrame`).
+        painted = detail::ApplyStyleBitsFrame(hwnd, 0x1F, want) || painted;
     }
     // Repaint the whole control, in one continuous update region.
     //
@@ -12862,8 +18245,11 @@ inline void Label::OnSync() {
     //
     // Forcing one full repaint makes the update region a single rectangle,
     // so the string is always drawn end to end.
-    ::InvalidateRect(hwnd, nullptr, TRUE);
-    ::UpdateWindow(hwnd);
+    //
+    // It is issued only when something that is DRAWN actually changed: the
+    // pair costs ~208 us inside the SDK, and an idempotent layout pass was
+    // paying it for every label (see `detail::RepaintIfChanged`).
+    detail::RepaintIfChanged(hwnd, painted);
 }
 inline LRESULT Label::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[maybe_unused]] WPARAM w, LPARAM l) {
     if (m == WM_NOTIFY) {
@@ -13249,7 +18635,7 @@ inline void Checkbox::OnArrange(Rect final) {
 }
 inline void Checkbox::OnCreate(HWND parent, HINSTANCE hi) {
     parentHwnd = parent;
-    DWORD style = WS_CHILD | WS_VISIBLE;
+    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
     if (triState) style |= BS_AUTO3STATE;
     else style |= BS_AUTOCHECKBOX;
     if (leftText) style |= BS_LEFTTEXT;
@@ -13284,10 +18670,20 @@ inline void Checkbox::OnCreate(HWND parent, HINSTANCE hi) {
 }
 inline void Checkbox::OnSync() {
     if (!hwnd) return;
+    // Tracks whether anything that is DRAWN changed during this pass. The
+    // trailing repaint is issued only then — see `detail::RepaintIfChanged`.
+    bool painted = false;
     {
-        if (detail::CaptionNeedsUpdate(hwnd, text)) SetWindowTextW(hwnd, text.c_str());
+        if (detail::CaptionNeedsUpdate(hwnd, text)) {
+            SetWindowTextW(hwnd, text.c_str());
+            painted = true;
+        }
     }
     SyncPosAndEnable();
+    // A SIZE change leaves the update region partial — the old client
+    // rectangle and the new one are different rectangles, and the pixels
+    // of the client area that fall outside their union are never painted.
+    painted = painted || sizeChanged_;
     // The checked state is part of the model (DESIGN.md §3.6: whatever the
     // model says, the control has to show — in BOTH directions), so a sync
     // pass has to push it.
@@ -13324,9 +18720,9 @@ inline void Checkbox::OnSync() {
                       : want == 2 ? BST_INDETERMINATE
                       : BST_UNCHECKED);
         ::SendMessageW(hwnd, BM_SETCHECK, v, 0);
+        // The box's GLYPH changed, so the control has to be redrawn.
+        painted = true;
     }
-    ::InvalidateRect(hwnd, nullptr, TRUE);
-    ::UpdateWindow(hwnd);
     // The button TYPE is a creation-time style bit and has to be
     // rewritten, not just re-checked: BS_AUTO3STATE (0x11) and
     // BS_AUTOCHECKBOX (0x03) share bits, so the type field is replaced
@@ -13337,14 +18733,27 @@ inline void Checkbox::OnSync() {
     // construction could never show the indeterminate state.
     {
         const DWORD wantType = triState ? BS_AUTO3STATE : BS_AUTOCHECKBOX;
-        const DWORD curStyle = detail::WindowStyle(hwnd);
-        if ((curStyle & BS_TYPEMASK) != wantType) {
-            detail::ApplyStyleBits(hwnd, BS_TYPEMASK, wantType);
+        {
+            // The type changes how the box DRAWS (a tri-state box has a
+            // third, greyed state), so the frame is recomputed.
+            //
+            // No pre-check here: `ApplyStyleBitsFrame` compares the style
+            // itself and does nothing when the bits already match — so the
+            // check would be done twice.
+            painted = detail::ApplyStyleBitsFrame(hwnd, BS_TYPEMASK, wantType) || painted;
         }
     }
     // BS_LEFTTEXT moves the caption to the left of the box. It is a plain
     // flag with no overlap, so it can be toggled independently.
-    detail::ApplyStyleBits(hwnd, BS_LEFTTEXT, leftText ? BS_LEFTTEXT : 0);
+    // It changes where the caption is DRAWN, so the frame is recomputed.
+    painted = detail::ApplyStyleBitsFrame(hwnd, BS_LEFTTEXT, leftText ? BS_LEFTTEXT : 0) || painted;
+    // One continuous repaint, so the caption and the box glyph are always
+    // drawn end to end.
+    //
+    // Only when something that is DRAWN actually changed — the pair costs
+    // ~208 us inside the SDK, and an idempotent layout pass was paying it
+    // for every checkbox (see `detail::RepaintIfChanged`).
+    detail::RepaintIfChanged(hwnd, painted);
     // Read the hwnd state into checkState (so tristate values
     // round-trip correctly across OnSync).
     cur = ::SendMessageW(hwnd, BM_GETCHECK, 0, 0);
@@ -13357,7 +18766,14 @@ inline void Checkbox::OnSync() {
         // Push to bind target if any. Note: only fires on
         // indeterminate<->checked transitions for bindValue (Observable<bool>);
         // we map indeterminate→false for the bool binding by convention.
-        if (bindValue) bindValue->set(checked);
+        //
+        // `set_if_different`, not `set`: the bool binding only sees
+        // checked/un-checked, so a transition from unchecked to
+        // INDETERMINATE leaves the bound value at false — and a plain
+        // `set` would announce "false" to the observers even though
+        // nothing they can observe had changed. The same rule as
+        // `Slider::SetValue`.
+        if (bindValue) bindValue->set_if_different(checked);
     }
 }
 inline LRESULT Checkbox::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -13368,7 +18784,12 @@ inline LRESULT Checkbox::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM 
                    : (c == BST_INDETERMINATE) ? 2
                    : 0;
         checked = (checkState == 1);
-        if (bindValue) bindValue->set(checked);
+        // `set_if_different`, not `set`: a click on an already-checked
+        // tristate box can move it to INDETERMINATE, which maps to
+        // false — and a plain `set` would announce that to the observers
+        // even though the bound bool had not changed. The same rule as
+        // `Slider::SetValue`.
+        if (bindValue) bindValue->set_if_different(checked);
         { ChangeEvent ev; ev.sender = this; onChange.emit(ev); }
         return 0;
     }
@@ -13385,18 +18806,93 @@ inline void Radio::OnArrange(Rect final) {
 }
 inline void Radio::OnCreate(HWND parent, HINSTANCE hi) {
       parentHwnd = parent;  // needed so OnWin32Message can find siblings
+    // WS_TABSTOP — but ONLY on the group's START radio.
+    //
+    // A radio group is ONE tab stop: Tab steps past the whole group, and
+    // the ARROW keys move between the radios inside it. Measured against
+    // raw Win32:
+    //
+    //   WS_TABSTOP on the group start only -> tab order: radio, tail
+    //   WS_TABSTOP on EVERY radio         -> tab order: radio, radio, radio, tail
+    //   WS_TABSTOP on no radio at all     -> tab order: tail
+    //
+    // So the bit goes on the first radio of the group only. Putting it on
+    // every radio would turn one stop into N and break the group's
+    // keyboard semantics; putting it on none would leave the group
+    // unreachable by keyboard.
+    //
+    // The group's start is the nearest radio at or before this one that
+    // carries `groupStart` — the same rule `ClearSiblingsInGroup` uses to
+    // find the group, so the tab stop and the mutual exclusion agree.
+    const bool isGroupStart = IsGroupStart();
     DWORD style = WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON;
     if (leftText) style |= BS_LEFTTEXT;
-    if (groupStart) style |= WS_GROUP;
+    // WS_GROUP goes on the MODEL's group start — NOT only on the radios
+    // that carry the `groupStart` flag.
+    //
+    // This was the source of a model/screen disagreement. The MODEL rule
+    // ("a radio with `groupStart` starts a group; the group runs until the
+    // NEXT radio with `groupStart`; a run with no `groupStart` at all is
+    // one implicit group") and the NATIVE rule did not always agree, and
+    // they disagreed in exactly the layouts where the FIRST radio of a
+    // run had no `groupStart`.
+    //
+    // Measured against raw Win32 (4 radios, every WS_GROUP pattern, the
+    // native partition measured pairwise and compared with the model's):
+    //
+    //   mask  native  model   (native = which radios are in one group)
+    //   0000  AAAA    AAAA    ok
+    //   0100  AAAA    ABBB    MISMATCH
+    //   0010  AAAA    AABB    MISMATCH
+    //   0110  ABAA    ABCC    MISMATCH
+    //   0001  AAAA    AAAB    MISMATCH
+    //   0101  ABBA    ABBC    MISMATCH
+    //   0011  AABA    AABC    MISMATCH
+    //   0111  ABCA    ABCD    MISMATCH
+    //   1100  ABBB    ABBB    ok
+    //   1010  AABB    AABB    ok
+    //   1110  ABCC    ABCC    ok
+    //   1111  ABCD    ABCD    ok
+    //
+    // Every mismatch has radio 0 WITHOUT WS_GROUP. Win32 then does not
+    // bound the first group at radio 0, so radio 0 ends up in the group of
+    // the LAST WS_GROUP radio instead of in its own group — while the
+    // model had it in a group of its own. The screen and the model
+    // disagreed about what was selected:
+    //
+    //     Radio A, B(groupStart), C
+    //     click A; click B;
+    //     the model:  A and B are in DIFFERENT groups -> A stays selected
+    //     the screen: A and B are in the SAME group     -> A is cleared
+    //
+    // Giving radio 0 the WS_GROUP bit makes the native partition follow
+    // the model exactly — with the SAME bit set, the native partition
+    // equals the model's partition in all 16 patterns (0000 -> AAAA,
+    // 0100 -> ABBB, 0110 -> ABCC, 0111 -> ABCD, ...).
+    //
+    // So the bit goes on the model's group start, which is always the
+    // first radio of the run when no earlier radio carries `groupStart`.
+    if (isGroupStart) style |= WS_GROUP;
+    if (isGroupStart) style |= WS_TABSTOP;
     hwnd = CreateWindowDip(0, L"BUTTON", text.c_str(), style, bounds_, parent, hi);
     if (checked) ::SendMessageW(hwnd, BM_SETCHECK, BST_CHECKED, 0);
 }
 inline void Radio::OnSync() {
     if (!hwnd) return;
+    // Tracks whether anything that is DRAWN changed during this pass. The
+    // trailing repaint is issued only then — see `detail::RepaintIfChanged`.
+    bool painted = false;
     {
-        if (detail::CaptionNeedsUpdate(hwnd, text)) SetWindowTextW(hwnd, text.c_str());
+        if (detail::CaptionNeedsUpdate(hwnd, text)) {
+            SetWindowTextW(hwnd, text.c_str());
+            painted = true;
+        }
     }
     SyncPosAndEnable();
+    // A SIZE change leaves the update region partial — the old client
+    // rectangle and the new one are different rectangles, and the pixels
+    // of the client area that fall outside their union are never painted.
+    painted = painted || sizeChanged_;
     // The checked state is part of the model (DESIGN.md §3.6: whatever the
     // model says, the control has to show — in BOTH directions), so a sync
     // pass has to push it.
@@ -13442,38 +18938,159 @@ inline void Radio::OnSync() {
         // uses: a radio with WS_GROUP starts a new group, and the group
         // runs until the NEXT radio with WS_GROUP.
         if (wantChecked) ClearSiblingsInGroup();
+        // The radio's GLYPH changed, so the control has to be redrawn.
+        painted = true;
     }
     // BS_LEFTTEXT moves the caption to the left of the radio. It is a
     // plain flag with no overlap, so it can be toggled independently.
-    detail::ApplyStyleBits(hwnd, BS_LEFTTEXT, leftText ? BS_LEFTTEXT : 0);
-    ::InvalidateRect(hwnd, nullptr, TRUE);
-    ::UpdateWindow(hwnd);
+    // It changes where the caption is DRAWN, so the frame is recomputed.
+    painted = detail::ApplyStyleBitsFrame(hwnd, BS_LEFTTEXT, leftText ? BS_LEFTTEXT : 0) || painted;
+    // WS_GROUP has to follow the MODEL's group start, not just the
+    // `groupStart` field — the same rule `OnCreate` uses.
+    //
+    // `groupStart` is a PUBLIC, mutable field, so an application can flip
+    // it after the control exists. The native grouping has to follow, or
+    // the screen and the model disagree about which radios are in one
+    // group:
+    //
+    //     Radio A, B, C          // one implicit group
+    //     b->groupStart = true;  // the model now says {A} and {B, C}
+    //
+    // Without this the WS_GROUP bit is still only on A, so Win32 keeps
+    // {A, B, C} in ONE native group and clicking B unchecks A — while the
+    // model says they are in different groups.
+    //
+    // Win32 honours a RUNTIME change of the WS_GROUP bit (measured: the
+    // grouping changes as soon as the style is updated, no re-creation
+    // needed), so the native side can be kept in step here.
+    //
+    // `IsGroupStart()` walks the sibling radios, so it is computed ONCE
+    // and reused for both bits — the two bits follow the same rule.
+    //
+    // Both bits are BEHAVIOUR: WS_GROUP decides which radios exclude each
+    // other, WS_TABSTOP decides whether the control is in the tab order.
+    // Measured: both take effect from the style word alone — a radio
+    // that was given WS_GROUP excludes its group-mate on the very next
+    // click, and the tab order follows the bit — so neither needs the
+    // frame recomputation (which costs 10-14x a plain style write).
+    const bool isGroupStart = IsGroupStart();
+    detail::ApplyStyleBits(hwnd, WS_GROUP, isGroupStart ? WS_GROUP : 0);
+    // WS_TABSTOP follows the same rule — the group's start is the group's
+    // ONE tab stop (Tab steps past the whole group, the arrow keys move
+    // inside it). When the groups change at runtime, the tab stop has to
+    // move with them, or the keyboard would step into a group that is no
+    // longer one.
+    detail::ApplyStyleBits(hwnd, WS_TABSTOP, isGroupStart ? WS_TABSTOP : 0);
+    // One continuous repaint, so the caption and the radio glyph are always
+    // drawn end to end.
+    //
+    // Only when something that is DRAWN actually changed — the pair costs
+    // ~208 us inside the SDK, and an idempotent layout pass was paying it
+    // for every radio (see `detail::RepaintIfChanged`).
+    detail::RepaintIfChanged(hwnd, painted);
 }
 inline LRESULT Radio::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_COMMAND && HIWORD(w) == BN_CLICKED && (HWND)l == hwnd) {
-        checked = true;
-        if (bindValue) bindValue->set(true);
-        // WS_GROUP-style auto-mutexing happens at the HWND
-        // level (Win32 takes care of unchecking other BS_AUTORADIOBUTTON
-        // buttons in the same group), but the model-level `checked`
-        // field on every other Radio would stay at its old value. We
-        // walk the sibling Radio widgets and explicitly set checked=false
-        // on the ones in OUR group, so the model stays in sync with what
-        // the user sees.
-        // We also push the new state to bindValue (single source of
-        // truth flows back to other bound widgets).
-        ClearSiblingsInGroup();
+        // The click goes through `SetChecked`, so the click path and the
+        // programmatic path share ONE implementation of the rule:
+        //
+        //   * the radio is checked,
+        //   * the OTHER radios in its group are cleared — in the field,
+        //     in the native control and in their bound models,
+        //   * this radio's bound model is set.
+        //
+        // Before this, the click path wrote `checked` and the model by
+        // hand and then called ClearSiblingsInGroup() separately, while
+        // the programmatic path did neither — so a radio group behaved
+        // differently depending on who moved the selection.
+        SetChecked(true);
         { ChangeEvent ev; ev.sender = this; onChange.emit(ev); }
         return 0;
     }
     return 1;
 }
+// Is this radio the START of its group?
+//
+// The rule is the same one `ClearSiblingsInGroup` uses: walk BACKWARDS
+// through the group's radios to the nearest one carrying `groupStart`;
+// if there is none, the FIRST radio of the run is the start of an
+// implicit group.
+//
+// The radios are collected the same way — from the WIDGET tree (which
+// works before the window exists) and from the NATIVE children (which
+// covers a radio that is not in the widget tree).
+bool Radio::IsGroupStart() const {
+    std::vector<const Radio*> radios;
+    if (parentWidget_) {
+        for (const auto& ch : parentWidget_->children) {
+            if (!ch) continue;
+            if (!ch->kind() || wcscmp(ch->kind(), L"Radio") != 0) continue;
+            radios.push_back(static_cast<const Radio*>(ch.get()));
+        }
+    }
+    if (parentHwnd) {
+        Application* app = detail::g_currentApp;
+        for (HWND ch = GetWindow(parentHwnd, GW_CHILD); ch;
+             ch = GetWindow(ch, GW_HWNDNEXT)) {
+            Widget* wgt = app ? app->findByHwnd(ch) : nullptr;
+            if (!wgt) continue;
+            if (!wgt->kind() || wcscmp(wgt->kind(), L"Radio") != 0) continue;
+            const auto* r = static_cast<const Radio*>(wgt);
+            if (std::find(radios.begin(), radios.end(), r) != radios.end()) continue;
+            radios.push_back(r);
+        }
+    }
+    // Where are we in that list?
+    int self = -1;
+    for (size_t i = 0; i < radios.size(); ++i) {
+        if (radios[i] == this) { self = (int)i; break; }
+    }
+    if (self < 0) return true;   // not in any list: treat as its own start
+    // Walk BACKWARDS to the group's start.
+    //
+    // The rule is the same one `ClearSiblingsInGroup` uses: the group's
+    // start is the nearest radio at or before this one that carries
+    // `groupStart`; if there is none, the FIRST radio of the run starts an
+    // implicit group.
+    //
+    // So the group's start index is what has to be computed, and this radio
+    // is the start only when that index IS this radio. Returning "true"
+    // merely because no `groupStart` was found would make EVERY radio of an
+    // implicit group a tab stop — one stop per radio instead of one per
+    // group.
+    int grpBegin = 0;
+    for (int i = self; i >= 0; --i) {
+        if (radios[i]->groupStart) { grpBegin = i; break; }
+        if (i == 0) { grpBegin = 0; break; }
+    }
+    return grpBegin == self;
+}
 inline void Radio::ClearSiblingsInGroup() {
-    if (!parentHwnd) return;
     Application* app = detail::g_currentApp;
-    // Iterate children of parentHwnd and find ones that are
-    // also Radio widgets — App's widgetOf map gives us O(1)
-    // lookup by hwnd.
+    // Iterate the siblings and find the ones that are also Radio widgets.
+    //
+    // There are two sources, and BOTH are needed:
+    //
+    //  * the NATIVE child windows of `parentHwnd`, and
+    //  * the WIDGET tree — this widget's parent's `children`.
+    //
+    // The native walk alone was not enough: `parentHwnd` is only set in
+    // OnCreate, so before the window exists the group could not be found
+    // at all and the helper returned at once. The radio group therefore
+    // did not mutex BEFORE the window was created:
+    //
+    //     Radio a(...), b(...);        // not created yet
+    //     a.SetChecked(true);  b.SetChecked(true);
+    //     a.checked == true    b.checked == true    <- both!
+    //
+    // That matters because the SDK's own construction path builds the
+    // radios, binds them and applies the model's value — all before the
+    // window exists. An application that set the initial selection from
+    // the model ended up with every radio in the group checked.
+    //
+    // The widget tree is the authoritative source for the GROUP (it is
+    // the same list the application built); the native windows are used
+    // only to push the cleared state into the controls.
     //
     // The old code cleared EVERY sibling Radio regardless of
     // group, so two independent radio groups on one form (say
@@ -13495,12 +19112,29 @@ inline void Radio::ClearSiblingsInGroup() {
     // one backwards to find the group's start, one forwards to
     // clear the members.
     std::vector<Radio*> radios;
-    for (HWND ch = GetWindow(parentHwnd, GW_CHILD); ch;
-         ch = GetWindow(ch, GW_HWNDNEXT)) {
-        Widget* wgt = app ? app->findByHwnd(ch) : nullptr;
-        if (!wgt) continue;
-        if (!wgt->kind() || wcscmp(wgt->kind(), L"Radio") != 0) continue;
-        radios.push_back(static_cast<Radio*>(wgt));
+    // The widget tree — the source that works before creation.
+    if (parentWidget_) {
+        for (auto& ch : parentWidget_->children) {
+            if (!ch) continue;
+            if (!ch->kind() || wcscmp(ch->kind(), L"Radio") != 0) continue;
+            radios.push_back(static_cast<Radio*>(ch.get()));
+        }
+    }
+    // The native windows — used when the widget tree does not know
+    // about a radio (a radio added to a container that is not this
+    // widget's parent, say). The native walk also covers the case
+    // where this radio is not in the widget tree at all.
+    if (parentHwnd) {
+        for (HWND ch = GetWindow(parentHwnd, GW_CHILD); ch;
+             ch = GetWindow(ch, GW_HWNDNEXT)) {
+            Widget* wgt = app ? app->findByHwnd(ch) : nullptr;
+            if (!wgt) continue;
+            if (!wgt->kind() || wcscmp(wgt->kind(), L"Radio") != 0) continue;
+            auto* r = static_cast<Radio*>(wgt);
+            // Skip the ones the widget tree already contributed.
+            if (std::find(radios.begin(), radios.end(), r) != radios.end()) continue;
+            radios.push_back(r);
+        }
     }
     // Where are we in that list?
     int self = -1;
@@ -13544,6 +19178,21 @@ inline void Radio::ClearSiblingsInGroup() {
         if (radios[i]->hwnd) {
             ::SendMessageW(radios[i]->hwnd, BM_SETCHECK, BST_UNCHECKED, 0);
         }
+        // The sibling's MODEL has to follow too.
+        //
+        // The sibling's `checked` field said false, but its BOUND model
+        // still said true — so the screen showed one radio selected while
+        // the model claimed two were:
+        //
+        //     click B;  click A;
+        //     a.checked == true   b.checked == false
+        //     a.model   == true   b.model   == true   <- stale
+        //
+        // A bound model OWNS the state, so clearing the radio clears the
+        // model. The same rule as `Slider::SetValue`.
+        if (radios[i]->bindValue) {
+            radios[i]->bindValue->set_if_different(false);
+        }
     }
 }
 
@@ -13581,10 +19230,21 @@ inline Size ComboBox_::OnMeasure([[maybe_unused]] Size available) {
 }
 inline void ComboBox_::OnArrange(Rect final) { bounds_ = final; }
 inline void ComboBox_::OnCreate(HWND parent, HINSTANCE hi) {
-  DWORD style = WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_AUTOHSCROLL;
+  // WS_TABSTOP — the drop list is a tab stop. The standard control classes
+  // do NOT add the bit themselves, and a window that is not a dialog has no
+  // tab order of its own, so without it Tab skips the combo entirely.
+  DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_AUTOHSCROLL;
+    // The parent is recorded so the control can be REBUILT later — the
+    // sort bit is a creation-time style bit, and changing it means
+    // creating the control again (see OnSync).
+    parentHwnd = parent;
     if (dropListOnly) style |= CBS_DROPDOWNLIST;
     else if (simple) style |= CBS_SIMPLE;
     else style |= CBS_DROPDOWN;
+  // CBS_SORT makes the control keep its own list sorted. It is a
+    // creation-time style bit with no message behind it, so it is
+    // applied here and re-applied by the style sync (see OnSync).
+    if (sort) style |= CBS_SORT;
 
     // Win32 sizes the DROP LIST from the control's height AT CREATION TIME,
     // and it keeps that size for the lifetime of the control — a control
@@ -13622,7 +19282,11 @@ inline void ComboBox_::OnCreate(HWND parent, HINSTANCE hi) {
     // style, which is what we get by skipping this call.
     // detail::UseModernVisualStyle(hwnd);
     for (auto& s : items) ::SendMessageW(hwnd, CB_ADDSTRING, 0, (LPARAM)s.c_str());
-    if (selectedIndex >= 0) ::SendMessageW(hwnd, CB_SETCURSEL, selectedIndex, 0);
+    // The native ROW that shows the model's item — with CBS_SORT the two
+    // are different numbers, and selecting the model's index in the
+    // control would highlight the wrong item.
+    if (selectedIndex >= 0)
+        ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)NativeRowOfModelIndex(selectedIndex), 0);
     // The native list now matches the model — record that, so the first
     // OnSync does not treat it as a pending model change and rebuild it.
     itemsPushed_ = items;
@@ -13671,6 +19335,37 @@ inline void ComboBox_::OnSync() {
     // through the shared helper means a future step added there cannot be
     // missed here again.
     SyncPosAndEnable();
+    // CBS_SORT is a creation-time style bit with no message behind it,
+    // so `sort` has to be pushed by REBUILDING the control.
+    //
+    // It CANNOT be pushed with a style rewrite: the combo box reads the
+    // bit when it is created and keeps its behaviour afterwards, so
+    // `SetWindowLongW` changes the style WORD without changing what the
+    // control actually does. Measured: after the rewrite the style word
+    // read back with the bit set, but adding "Apple" to a list holding
+    // "Zebra" still landed it LAST — the drop list was not sorted.
+    //
+    // That was worse than a write-only field, because the rest of the SDK
+    // BELIEVES the control sorts: `NativeIsSorted()` reads the style
+    // word, so the sync pass compared the list as a SET and pushed the
+    // items in the MODEL's order — undoing the sort the caller asked for
+    // on every layout pass (see the item-list diff below).
+    //
+    // The only way to change the bit is to create the control again —
+    // see detail::RecreateWidget.
+    {
+        const bool isSorted = (detail::WindowStyle(hwnd) & CBS_SORT) != 0;
+        if (isSorted != sort) {
+            // The rebuild restores the items and the selection — OnCreate
+            // pushes both, and the selection is resolved by TEXT so the
+            // sorted order does not break it.
+            if (detail::RecreateWidget(*this, parentHwnd,
+                                       detail::g_currentApp ? detail::g_currentApp->hInst : nullptr)) {
+                return;    // OnCreate pushed the items and the selection
+            }
+            // The rebuild failed — fall through and keep the old window.
+        }
+    }
     LRESULT cur = ::SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
     // Always sync the native selection, including to -1. When the user
     // clicks the blank area of an open CBS_DROPDOWNLIST, Win32 reports
@@ -13683,8 +19378,19 @@ inline void ComboBox_::OnSync() {
     // both the "can't clear" case and the "index past end of list" case.
     int want = selectedIndex;
     if (want < 0 || want >= (int)items.size()) want = -1;   // clamp out-of-range
-    if (cur != want) {
-        ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)want, 0);
+    // The CLAMPED value is written back into the model, so the field can
+    // never name an item that does not exist.
+    //
+    // `items` is a PUBLIC vector, so a caller can replace it wholesale
+    // and leave `selectedIndex` pointing past the end. The same fix
+    // guards `ListBox_::OnSync` and `ListView_::OnSync`.
+    if (selectedIndex != want) selectedIndex = want;
+    // The native ROW is derived from the model's index — with CBS_SORT
+    // the control's own order is different, and pushing the model index
+    // straight into the control highlighted the wrong item.
+    const int wantRow = NativeRowOfModelIndex(want);
+    if (cur != wantRow) {
+        ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)wantRow, 0);
     }
     // The combo TYPE (CBS_DROPDOWN / CBS_DROPDOWNLIST / CBS_SIMPLE) is a
     // creation-time style bit, and the three overlap: CBS_DROPDOWN is
@@ -13698,13 +19404,35 @@ inline void ComboBox_::OnSync() {
     //
     // `dropListOnly` and `simple` used to be write-only — the control kept
     // whatever type OnCreate gave it.
+    //
+    // It CANNOT be pushed with a style rewrite: the combo box decides what
+    // it IS from its style when it is created, and it keeps that decision
+    // afterwards. Measured against a raw combo:
+    //
+    //   created CBS_DROPDOWNLIST -> style word rewritten to CBS_DROPDOWN
+    //       GetComboBoxInfo().hwndItem  = NULL   (still no edit field)
+    //       a natively created CBS_DROPDOWN has an edit field
+    //
+    // So the style word said one thing and the control was another: the
+    // field stayed read-only, and a CBS_SIMPLE combo never grew past one
+    // row even with a dozen items in it.
+    //
+    // The only way to change the type is to create the control again —
+    // see detail::RecreateWidget (the same rule CBS_SORT follows above).
     {
         DWORD wantType = CBS_DROPDOWN;
         if (simple)           wantType = CBS_SIMPLE;
         else if (dropListOnly) wantType = CBS_DROPDOWNLIST;
         const DWORD curStyle = detail::WindowStyle(hwnd);
         if ((curStyle & 0x03) != wantType) {
-            detail::ApplyStyleBits(hwnd, 0x03, wantType);
+            // The rebuild restores the items and the selection — OnCreate
+            // pushes both, and the selection is resolved by TEXT so the
+            // sorted order does not break it.
+            if (detail::RecreateWidget(*this, parentHwnd,
+                                       detail::g_currentApp ? detail::g_currentApp->hInst : nullptr)) {
+                return;    // OnCreate pushed the items and the selection
+            }
+            // The rebuild failed — fall through and keep the old window.
         }
     }
     // The item list is part of the model too (DESIGN.md §3.6): assigning
@@ -13728,10 +19456,50 @@ inline void ComboBox_::OnSync() {
     // CB_RESETCONTENT per push would drop the selection the code above
     // just pushed (and flicker the drop list). Common-prefix/suffix rows
     // are left alone; only the changed middle is deleted and re-inserted.
+    //
+    // With CBS_SORT the positional diff CANNOT be used: the control keeps
+    // its OWN sorted copy of the list, so the native rows are never in the
+    // model's order and the comparison always fails. The whole list was
+    // then deleted and re-inserted in the MODEL's order — which undoes
+    // the sort the caller asked for, on every layout pass.
+    //
+    // Measured (probe_combo_sort_sync2): with items = {Zebra, Apple,
+    // Mango} and sort = true, one AddItem + one sync left the drop list
+    // reading "Zebra, Apple, Mango, Bee" — the model's order, not the
+    // sorted one.
+    //
+    // So a sorted control is compared as a SET (the same items, in
+    // whatever order the control chose) and re-pushed by handing it every
+    // item and letting IT do the placing — exactly what happens when an
+    // item is added at runtime.
     if (items != itemsPushed_) {
+        const bool sorted = NativeIsSorted();
         const LRESULT nativeCount = ::SendMessageW(hwnd, CB_GETCOUNT, 0, 0);
         bool same = (nativeCount >= 0 && (size_t)nativeCount == items.size());
-        for (size_t i = 0; same && i < items.size(); ++i) {
+        if (same && sorted) {
+            // A sorted control: the two lists are the same when they hold
+            // the same items, whatever order they are in. Duplicates count
+            // — a list with two "Apple" rows is not the same as one with
+            // a single "Apple".
+            std::vector<std::wstring> nativeTexts;
+            nativeTexts.reserve((size_t)nativeCount);
+            for (LRESULT i = 0; i < nativeCount; ++i) {
+                const LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)i, 0);
+                if (n < 0) { same = false; break; }
+                std::wstring s((size_t)n + 1, L'\0');
+                const LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT, (WPARAM)i, (LPARAM)&s[0]);
+                if (got < 0) { same = false; break; }
+                s.resize((size_t)got);
+                nativeTexts.push_back(std::move(s));
+            }
+            if (same) {
+                std::vector<std::wstring> modelTexts = items;
+                std::sort(modelTexts.begin(), modelTexts.end());
+                std::sort(nativeTexts.begin(), nativeTexts.end());
+                if (modelTexts != nativeTexts) same = false;
+            }
+        }
+        for (size_t i = 0; same && !sorted && i < items.size(); ++i) {
             LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)i, 0);
             if (n < 0) { same = false; break; }
             std::wstring s((size_t)n + 1, L'\0');
@@ -13740,7 +19508,17 @@ inline void ComboBox_::OnSync() {
             s.resize((size_t)got);
             if (s != items[i]) same = false;
         }
-        if (!same) {
+        if (!same && sorted) {
+            // A sorted control is re-pushed by handing it every item and
+            // letting IT decide the order.
+            //
+            // The selection is dropped by CB_RESETCONTENT, so the model's
+            // index is re-applied afterwards.
+            ::SendMessageW(hwnd, CB_RESETCONTENT, 0, 0);
+            for (const auto& s : items)
+                ::SendMessageW(hwnd, CB_ADDSTRING, 0, (LPARAM)s.c_str());
+            ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)NativeRowOfModelIndex(want), 0);
+        } else if (!same) {
             size_t head = 0;
             while (head < items.size() && (LRESULT)head < nativeCount) {
                 LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)head, 0);
@@ -13776,24 +19554,45 @@ inline void ComboBox_::OnSync() {
             for (size_t i = head; i + tail < items.size(); ++i)
                 ::SendMessageW(hwnd, CB_INSERTSTRING, (WPARAM)i, (LPARAM)items[i].c_str());
             // The splice above can move the cursor, so the model's index
-            // is re-applied after it.
-            ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)want, 0);
+            // is re-applied after it — as the native ROW that shows it.
+            ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)NativeRowOfModelIndex(want), 0);
         }
         // The model is now reflected in the native list — remember what it
         // looked like, so the next pass only acts on a REAL change.
         itemsPushed_ = items;
     }
+    // A bound TEXT may have been waiting for its item to arrive.
+    //
+    // This runs AFTER the item list is pushed, because the text can only
+    // be applied once the item it names exists — and the item may have
+    // been added by this very pass.
+    //
+    // The same rule the sibling widgets follow (see `ListBox_` /
+    // `ListView_` / `TabControl_` :: `ApplyPendingSelection`), just
+    // expressed in TEXT rather than in an index. Without it a model that
+    // named an item before the item existed was never applied — the
+    // bound callback only runs when the MODEL changes, and the model did
+    // not change when the items arrived.
+    ApplyPendingText();
 }
 inline LRESULT ComboBox_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_COMMAND && HIWORD(w) == CBN_SELCHANGE && (HWND)l == hwnd) {
-        selectedIndex = (int)::SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
+        // The native row is mapped to the MODEL's index.
+        //
+        // With CBS_SORT the control keeps its own sorted copy of the
+        // list, so the native row and the model index are different
+        // numbers. Writing the native row into the model named the wrong
+        // item — and because the row's text was then looked up in the
+        // model by that (wrong) index, the bound text came out EMPTY.
+        selectedIndex = ModelIndexOfNativeRow(
+            (int)::SendMessageW(hwnd, CB_GETCURSEL, 0, 0));
         if (selectedIndex >= 0 && selectedIndex < (int)items.size()) {
-            if (bindText) bindText->set(items[selectedIndex]);
+            if (bindText) bindText->set_if_different(items[selectedIndex]);
         } else {
             // The user cleared the selection (clicked the blank
             // area of the dropped list). bindText must be cleared too, or
             // the model and the visible UI disagree.
-            if (bindText) bindText->set(std::wstring());
+            if (bindText) bindText->set_if_different(std::wstring());
         }
         { SelectEvent ev; ev.sender = this; ev.index = selectedIndex; onSelect.emit(ev); }
         return 0;
@@ -13813,7 +19612,11 @@ inline Size ListBox_::OnMeasure([[maybe_unused]] Size available) {
 }
 inline void ListBox_::OnArrange(Rect final) { bounds_ = final; }
 inline void ListBox_::OnCreate(HWND parent, HINSTANCE hi) {
-    DWORD style = WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY;
+    // The parent is recorded so the control can be REBUILT later — the
+    // multi-select mode is a creation-time style bit, and changing it
+    // means creating the control again (see OnSync).
+    parentHwnd = parent;
+    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY;
     // LBS_EXTENDEDSEL and LBS_MULTICOLUMN are mutually
     // exclusive per MSDN. Only add LBS_EXTENDEDSEL for multiSelect;
     // LBS_MULTICOLUMN is not added (would require a separate multiColumn
@@ -13840,7 +19643,7 @@ inline void ListBox_::OnCreate(HWND parent, HINSTANCE hi) {
     hwnd = CreateWindowDip(WS_EX_CLIENTEDGE, L"LISTBOX", nullptr, style, bounds_, parent, hi);
     detail::UseModernVisualStyle(hwnd);
     for (auto& s : items) ::SendMessageW(hwnd, LB_ADDSTRING, 0, (LPARAM)s.c_str());
-    if (selectedIndex >= 0) ::SendMessageW(hwnd, LB_SETCURSEL, selectedIndex, 0);
+    if (selectedIndex >= 0) detail::SetListBoxCaret(hwnd, selectedIndex);
     // The native list now matches the model — record that, so the first
     // OnSync does not treat it as a pending model change and rebuild it.
     itemsPushed_ = items;
@@ -13848,8 +19651,36 @@ inline void ListBox_::OnCreate(HWND parent, HINSTANCE hi) {
 inline void ListBox_::OnSync() {
     SyncPosAndEnable();
     if (!hwnd) return;
-    // Mirror programmatic selectedIndex into the native listbox so
-    // changing it in code (e.g. after AddItem) moves the highlight and
+    // A bound selection may have been waiting for the items to arrive.
+    ApplyPendingSelection();
+    // The model's selection index has to be validated against the item
+    // list, and it has to be validated AFTER the item list is pushed.
+    //
+    // `items` is a PUBLIC vector, so a caller can replace it wholesale
+    // and make the model's index stale. A stale index that names a row
+    // which no longer exists must NOT reach the native control: the
+    // list box would highlight an arbitrary row, and the model and the
+    // screen would disagree about what is selected.
+    //
+    // Measured: with 3 items and the model selecting row 1, replacing
+    // `items` with a single item left the native list on row 1 — a row
+    // that did not exist. The model said 1, the screen said 1, and the
+    // list had one row.
+    //
+    // So the index is clamped here, and the CLAMPED value is what goes
+    // into the model and into the control. The clamp runs before the
+    // splice below, so the splice's re-push uses the same value.
+    //
+    // DESIGN.md §3.6: an out-of-range index means "no selection" — the
+    // model must never point at a row that does not exist.
+    //
+    // A BOUND model is NOT rewritten by this clamp. The model said "row
+    // 1"; the rows are not there (yet). That is the deferral the
+    // binding promises — see ApplyPendingSelection — so the model
+    // keeps the index and the widget shows "no selection" until the
+    // rows come back.
+    if (selectedIndex >= (int)items.size()) selectedIndex = -1;
+    // Mirror programmatic selectedIndex into the native listbox so    // changing it in code (e.g. after AddItem) moves the highlight and
     // scrolled-into-view state together. Skip when already in sync to
     // avoid re-entrant spurious LBN_SELCHANGE.
     //
@@ -13859,13 +19690,50 @@ inline void ListBox_::OnSync() {
     // An out-of-range index means "no selection".
     const int want = (selectedIndex >= 0 && selectedIndex < (int)items.size())
         ? selectedIndex : -1;
-    LRESULT cur = ::SendMessageW(hwnd, LB_GETCURSEL, 0, 0);
-    if ((int)cur != want) ::SendMessageW(hwnd, LB_SETCURSEL, (WPARAM)want, 0);
     // LBS_EXTENDEDSEL is a creation-time style bit with no message
-    // behind it, so `multiSelect` has to be pushed by rewriting the
-    // style. It used to be a write-only field.
-    detail::ApplyStyleBits(hwnd, LBS_EXTENDEDSEL,
-                            multiSelect ? LBS_EXTENDEDSEL : 0);
+    // behind it, so `multiSelect` has to be pushed by rebuilding the
+    // control.
+    //
+    // It CANNOT be pushed with a style rewrite: the list box reads the
+    // bit when it is created and keeps its behaviour afterwards, so
+    // `SetWindowLongW` changes the style WORD without changing what the
+    // control actually does. Measured: after the rewrite the style word
+    // read back with the bit set, but `LB_GETSELCOUNT` still answered
+    // -1 — the message that only works on a multi-select control — and
+    // `LB_SETSEL` was ignored, so a bound SELECTED SET could not be
+    // expressed AT ALL.
+    //
+    // The only way to change the bit is to create the control again —
+    // see detail::RecreateWidget.
+    {
+        const bool isMulti = (detail::WindowStyle(hwnd) & LBS_EXTENDEDSEL) != 0;
+        if (isMulti != multiSelect) {
+            // The rebuild has to restore the SELECTED SET as well as the
+            // caret: the model holds both, and a rebuilt control starts
+            // with nothing selected.
+            const std::vector<int> wantSet =
+                bindSelection ? bindSelection->get() : std::vector<int>();
+            if (detail::RecreateWidget(*this, parentHwnd,
+                                       detail::g_currentApp ? detail::g_currentApp->hInst : nullptr)) {
+                // OnCreate restored the items and the caret. The set is
+                // restored here — through the same path the user-driven
+                // selection uses, so the two agree.
+                if (!wantSet.empty()) {
+                    for (int i : wantSet) {
+                        if (i < 0 || i >= (int)items.size()) continue;
+                        ::SendMessageW(hwnd, LB_SETSEL, TRUE, (LPARAM)i);
+                    }
+                    const int caret = wantSet.front();
+                    detail::SetListBoxCaret(hwnd, caret);
+                    selectedIndex = caret;
+                }
+                return;    // OnCreate pushed the items and the caret
+            }
+            // The rebuild failed — fall through and keep the old window.
+        }
+    }
+    LRESULT cur = ::SendMessageW(hwnd, LB_GETCURSEL, 0, 0);
+    if ((int)cur != want) detail::SetListBoxCaret(hwnd, want);
     // The item list is part of the model too (DESIGN.md §3.6): assigning
     // `items` directly used to leave the native list where OnCreate put
     // it (measured: 2 assigned, LB_GETCOUNT still 0).
@@ -13924,16 +19792,55 @@ inline void ListBox_::OnSync() {
                 ::SendMessageW(hwnd, LB_INSERTSTRING, (WPARAM)i, (LPARAM)items[i].c_str());
             // The splice above can move the cursor, so the model's index
             // is re-applied after it.
-            ::SendMessageW(hwnd, LB_SETCURSEL, (WPARAM)want, 0);
+            detail::SetListBoxCaret(hwnd, want);
         }
         // The model is now reflected in the native list — remember what it
         // looked like, so the next pass only acts on a REAL change.
         itemsPushed_ = items;
     }
+    // ── the bound selection SET ─────────────────────────────────────────
+    //
+    // A bound SET model owns the whole selection, so it has to be pushed
+    // like every other model field (DESIGN.md §3.6).
+    //
+    // The comparison is against the NATIVE selection, so a pick the user
+    // made is not undone: the user's action is already reflected in the
+    // model by the notification handler, and the native selection agrees
+    // with it, so nothing is pushed.
+    //
+    // This runs AFTER the item splice above, because the splice rebuilds
+    // the native list and drops the selection along with it.
+    //
+    // A request that names rows the list does NOT have is DEFERRED, not
+    // partially applied: the model keeps its value and the rows are
+    // applied once they exist (see ApplyPendingSelectionSet). Applying
+    // the half that IS there would leave the control showing a selection
+    // the model did not ask for — and the next sync would push the
+    // model's full request back, so the two would disagree.
+    if (bindSelection) {
+        const std::vector<int> wantSel = bindSelection->get();
+        bool allPresent = true;
+        for (int i : wantSel) {
+            if (i < 0 || i >= (int)items.size()) { allPresent = false; break; }
+        }
+        if (allPresent && wantSel != GetSelectedIndices()) {
+            SetSelectedIndices(wantSel);
+        }
+    }
 }
 inline LRESULT ListBox_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_COMMAND && HIWORD(w) == LBN_SELCHANGE && (HWND)l == hwnd) {
         selectedIndex = (int)::SendMessageW(hwnd, LB_GETCURSEL, 0, 0);
+        // The user picked something: the model follows.
+        //
+        // `set_if_different` rather than `set`, so a pick that lands on
+        // the row that was already selected does not fire the watchers a
+        // second time for no reason.
+        if (bindValue) bindValue->set_if_different(selectedIndex);
+        // The SET model follows too — on a multi-select list box the
+        // single index only says where the CARET is, and the set says
+        // what is actually selected.
+        WriteBackSelection();
         { SelectEvent ev; ev.sender = this; ev.index = selectedIndex; onSelect.emit(ev); }
         return 0;
     }
@@ -13953,7 +19860,7 @@ inline Size ListView_::OnMeasure(Size available) {
 }
 inline void ListView_::OnArrange(Rect final) { bounds_ = final; }
 inline void ListView_::OnCreate(HWND parent, HINSTANCE hi) {
-    DWORD style = WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS;
+    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS;
     // NOTE: there is deliberately NO `LVS_CHECKBOXES` here.
     //
     // The check boxes come from the EXTENDED style (LVS_EX_CHECKBOXES,
@@ -14023,6 +19930,21 @@ inline void ListView_::pushRowToHwnd(int i, const ListViewRow& r) {
     for (int c = 1; c < (int)r.cells.size(); ++c) {
         ListView_SetItemText(hwnd, i, c, const_cast<wchar_t*>(r.cells[c].c_str()));
     }
+    // The check state is part of the row, so it has to be pushed with the
+    // row. Without this the tick was lost every time a row was rebuilt —
+    // an insert, a remove or a sort all rebuild the rows, and the
+    // checkmarks silently disappeared.
+    //
+    // LVM_SETITEMSTATE is the only way to set it: the check boxes come
+    // from the EXTENDED style (LVS_EX_CHECKBOXES) and their state lives
+    // in the item's state-image bits.
+    //
+    // The state change does not touch the selection, so no notification
+    // suppression is needed — the handler only reacts to bits that
+    // CHANGED, and this call's echo matches the model exactly.
+    ListView_SetItemState(hwnd, i,
+        INDEXTOSTATEIMAGEMASK(r.checked ? kStateImageChecked : kStateImageUnchecked),
+        LVIS_STATEIMAGEMASK);
 }
 
 // ── ListView column sizing ──────────────────────────────────────────────
@@ -14175,6 +20097,17 @@ inline void ListView_::ApplyColumnLayout(double availableWidth) {
 inline void ListView_::OnSync() {
     SyncPosAndEnable();
     if (!hwnd) return;
+    // A bound selection may have been waiting for the rows to arrive.
+    ApplyPendingSelection();
+    // The model's selection index has to be validated against the row
+    // list, and it has to be validated AFTER the rows are known.
+    //
+    // `items` is a PUBLIC vector, so a caller can replace it wholesale
+    // and make the model's index stale. A stale index that names a row
+    // which no longer exists must NOT reach the native control — see
+    // the same fix on `ListBox_::OnSync`, which had the identical
+    // defect.
+    if (selectedIndex >= (int)items.size()) selectedIndex = -1;
     // Push the model's selection into the native control.
     //
     // An out-of-range index is treated as "no selection" — the same
@@ -14201,8 +20134,11 @@ inline void ListView_::OnSync() {
     // The check boxes are NOT here: they come from the EXTENDED style
     // (LVS_EX_CHECKBOXES), which is set at creation and lives in a
     // different word of the window's style.
-    detail::ApplyStyleBits(hwnd, LVS_EDITLABELS,
-                            editable ? LVS_EDITLABELS : 0);
+    //
+    // LVS_EDITLABELS changes how the control DRAWS (the edit box around
+    // a renamed item), so the frame is recomputed.
+    detail::ApplyStyleBitsFrame(hwnd, LVS_EDITLABELS,
+                                 editable ? LVS_EDITLABELS : 0);
     // The check boxes live in the EXTENDED style, and there IS a message
     // for them (LVM_SETEXTENDEDLISTVIEWSTYLE) — so unlike the plain
     // style bits they can be pushed without rewriting the style.
@@ -14270,6 +20206,34 @@ inline void ListView_::OnSync() {
     // been resized since the last pass (a window resize, a DPI change),
     // and a flexible column has to follow the new width.
     ApplyColumnLayout(AvailableWidth());
+    // ── check-box state ────────────────────────────────────────────────
+    //
+    // The check state is part of the row model, so it has to be pushed
+    // like every other model field (DESIGN.md §3.6). It is checked
+    // SEPARATELY from the row diff above, because the row diff only
+    // compares the cell TEXTS: a row whose check state changed but whose
+    // cells did not compares equal and keeps the old tick.
+    //
+    // The comparison is against the NATIVE state, not against a
+    // snapshot, so a tick the user made is not undone — the user's
+    // action is already reflected in the model by the notification
+    // handler, and the native state agrees with it, so nothing is pushed.
+    {
+        const bool wasSuppressed = suppressSelectionNotify;
+        suppressSelectionNotify = true;
+        for (int i = 0; i < (int)items.size(); ++i) {
+            const UINT state = (UINT)::SendMessageW(hwnd, LVM_GETITEMSTATE,
+                (WPARAM)i, LVIS_STATEIMAGEMASK);
+            const int image = (int)((state & LVIS_STATEIMAGEMASK) >> 12);
+            const bool nativeChecked = (image == kStateImageChecked);
+            if (nativeChecked == items[i].checked) continue;
+            ListView_SetItemState(hwnd, i,
+                INDEXTOSTATEIMAGEMASK(items[i].checked ? kStateImageChecked
+                                                       : kStateImageUnchecked),
+                LVIS_STATEIMAGEMASK);
+        }
+        suppressSelectionNotify = wasSuppressed;
+    }
     // The row list is part of the model too (DESIGN.md §3.6): assigning
     // `items` directly used to leave the native rows where OnCreate put
     // them (measured: 2 assigned, LVM_GETITEMCOUNT still 0).
@@ -14376,6 +20340,42 @@ inline void ListView_::OnSync() {
           NMHDR* nm = (NMHDR*)l;
           if (nm->hwndFrom != hwnd) return 1;
           if (nm->code == LVN_ITEMCHANGED) {
+              NMLISTVIEW* nml = (NMLISTVIEW*)l;
+
+              // ── check-box state ──────────────────────────────────────
+              //
+              // The state IMAGE bits carry the check-box state. A user
+              // ticking a check box sends LVN_ITEMCHANGED with the
+              // state image changed from 1 (unchecked) to 2 (checked).
+              //
+              // This has to be handled BEFORE the selection check below:
+              // ticking a check box does NOT change the selection, so
+              // `uNewState & LVIS_SELECTED` is false and the selection
+              // path would return without reporting anything — the tick
+              // would change on screen and the model would never hear
+              // about it.
+              //
+              // `uOldState` and `uNewState` hold the item's state before
+              // and after the change, so the state-image bits that
+              // actually CHANGED are the ones that differ.
+              {
+                  const UINT oldImg = (nml->uOldState & LVIS_STATEIMAGEMASK);
+                  const UINT newImg = (nml->uNewState & LVIS_STATEIMAGEMASK);
+                  if (oldImg != newImg && nml->iItem >= 0 &&
+                      nml->iItem < (int)items.size())
+                  {
+                      const bool nowChecked =
+                          ((newImg >> 12) == kStateImageChecked);
+                      // The model follows the user's tick.
+                      items[nml->iItem].checked = nowChecked;
+                      SelectEvent ev;
+                      ev.sender  = this;
+                      ev.index   = nml->iItem;
+                      ev.checked = nowChecked;
+                      onItemCheck.emit(ev);
+                  }
+              }
+
               // The SDK changed the selection itself (a programmatic
               // SetSelectedIndex, a row removal, a sort). That echo is not
               // a user action: it must not fire onItemSelect, and it must
@@ -14402,7 +20402,6 @@ inline void ListView_::OnSync() {
               // reported. `uNewState` holds the item's state AFTER the
               // change, so LVIS_SELECTED in it means "this item is now
               // selected".
-              NMLISTVIEW* nml = (NMLISTVIEW*)l;
               if (!(nml->uNewState & LVIS_SELECTED)) return 0;
               const int cur = ListView_GetNextItem(hwnd, -1, LVNI_SELECTED);
               // The selected item must be the one the notification is
@@ -14411,6 +20410,8 @@ inline void ListView_::OnSync() {
               // The selection did not actually change.
               if (cur == selectedIndex) return 0;
               selectedIndex = cur;
+              // The user picked a row: the model follows.
+              if (bindValue) bindValue->set_if_different(cur);
               { SelectEvent ev; ev.sender = this; ev.index = cur; onItemSelect.emit(ev); }
               return 0;
           }
@@ -14430,10 +20431,12 @@ inline void ListView_::OnSync() {
               if (suppressSelectionNotify) return 0;
               NMITEMACTIVATE* ia = (NMITEMACTIVATE*)l;
               if (ia->iItem < 0) return 0;
-              if (ia->iItem == selectedIndex) return 0;
-              selectedIndex = ia->iItem;
-              { SelectEvent ev; ev.sender = this; ev.index = ia->iItem; onItemSelect.emit(ev); }
-              return 0;
+            if (ia->iItem == selectedIndex) return 0;
+            selectedIndex = ia->iItem;
+            // The user clicked a row: the model follows.
+            if (bindValue) bindValue->set_if_different(ia->iItem);
+            { SelectEvent ev; ev.sender = this; ev.index = ia->iItem; onItemSelect.emit(ev); }
+            return 0;
           }
           // NM_DBLCLK — a double click on a row. `subIndex` carries the
           // clicked column (-1 for the row itself).
@@ -14554,7 +20557,7 @@ inline HTREEITEM AddTreeNodeAndReturn(HWND hTv, HTREEITEM parent, const TreeNode
         is.item.state = n.state;
         is.item.stateMask = TVIS_STATEIMAGEMASK;
     } else if (n.checked) {
-        is.item.state = INDEXTOSTATEIMAGEMASK(2);
+        is.item.state = INDEXTOSTATEIMAGEMASK(kTreeStateImageChecked);
         is.item.stateMask = TVIS_STATEIMAGEMASK;
     }
     // The bold / disabled flags come from the MODEL, so they survive a
@@ -14663,7 +20666,7 @@ inline void RebuildTreeViewIndex(TreeView& tv) {
 }
 }
 inline void TreeView_::OnCreate(HWND parent, HINSTANCE hi) {
-    DWORD style = WS_CHILD | WS_VISIBLE | TVS_HASBUTTONS | TVS_HASLINES |
+    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | TVS_HASBUTTONS | TVS_HASLINES |
                   TVS_LINESATROOT | TVS_SHOWSELALWAYS;
     if (checkboxes) style |= TVS_CHECKBOXES;
     // TVS_EDITLABELS is what makes the in-place rename work at all.
@@ -14681,6 +20684,10 @@ inline void TreeView_::OnCreate(HWND parent, HINSTANCE hi) {
     // The native tree now matches the model — record that, so the first
     // OnSync does not treat it as a pending model change and rebuild it.
     rootsPushed_ = roots;
+    // A bound path selects a node, and the native tree only exists now.
+    // Without this the bound selection was applied when there was no
+    // control to apply it to, and never took effect.
+    if (bindValue) SelectPath(bindValue->get());
 }
 inline void TreeView_::OnSync() {
     if (!hwnd) return;
@@ -14694,7 +20701,10 @@ inline void TreeView_::OnSync() {
         DWORD want = 0;
         if (checkboxes) want |= TVS_CHECKBOXES;
         if (editable)   want |= TVS_EDITLABELS;
-        detail::ApplyStyleBits(hwnd, TVS_CHECKBOXES | TVS_EDITLABELS, want);
+        // Both bits change how the tree DRAWS — the check boxes appear
+        // next to the items, the labels get an edit box — so the frame
+        // is recomputed.
+        detail::ApplyStyleBitsFrame(hwnd, TVS_CHECKBOXES | TVS_EDITLABELS, want);
     }
     // Mirror the model's `roots` into the native tree.
     //
@@ -14798,6 +20808,41 @@ inline void TreeView_::OnSync() {
             suppressSelectNotify = wasSuppressed;
         }
         rootsPushed_ = roots;
+        // A BOUND path owns the selection. The rebuild above restored
+        // the selection by INDEX, and an index moves when the tree's
+        // shape changes — the path does not. So the bound path is
+        // re-applied after the rebuild.
+        if (bindValue) SelectPath(bindValue->get());
+    }
+    // ── check-box state ────────────────────────────────────────────────
+    //
+    // The check state is part of the node model, so it has to be pushed
+    // like every other model field (DESIGN.md §3.6). It is checked
+    // SEPARATELY from the rebuild above, because the rebuild is
+    // triggered by "did `roots` change" — and a tick that the user made
+    // changes the model's `checked` field WITHOUT changing the tree's
+    // shape.
+    //
+    // The comparison is against the NATIVE state, not against a
+    // snapshot, so a tick the user made is not undone: the user's action
+    // is already reflected in the model by the notification handler, and
+    // the native state agrees with it, so nothing is pushed.
+    if (checkboxes) {
+        for (size_t idx = 0; idx < nodeHandles.size(); ++idx) {
+            const TreeNode* n = detail::TreeNodeAt(roots, (int)idx);
+            if (!n) continue;
+            const UINT state = (UINT)::SendMessageW(hwnd, TVM_GETITEMSTATE,
+                (WPARAM)nodeHandles[idx], TVIS_STATEIMAGEMASK);
+            if (detail::TreeItemChecked(state) == n->checked) continue;
+            TVITEMW it{};
+            it.mask = TVIF_STATE;
+            it.hItem = nodeHandles[idx];
+            it.state = INDEXTOSTATEIMAGEMASK(n->checked
+                ? detail::kTreeStateImageChecked
+                : detail::kTreeStateImageUnchecked);
+            it.stateMask = TVIS_STATEIMAGEMASK;
+            ::SendMessageW(hwnd, TVM_SETITEM, 0, (LPARAM)&it);
+        }
     }
 }
 inline HTREEITEM TreeView_::AddNode(const TreeNode& n, HTREEITEM parent, int* parentRootIdx) {
@@ -14922,6 +20967,38 @@ inline void TreeView_::RemoveNode(HTREEITEM h) {
     // snapshot has to follow — otherwise the next sync would see a
     // "change" and rebuild the whole tree for nothing.
     rootsPushed_ = roots;
+
+    // The bound value is the selected node's PATH, and removing a node
+    // can invalidate it.
+    //
+    // Removing the SELECTED node takes the selection with it — the
+    // control moves the caret, but the SDK suppresses that notification
+    // (it is the SDK's own edit, not a user action), so nothing
+    // corrects the model. The model kept naming the node that was just
+    // deleted:
+    //
+    //     select "root/leaf";  remove "leaf";
+    //     model = "root/leaf"      <- a path that names nothing
+    //
+    // and the next sync pushed that dead path back with SelectPath(),
+    // which cleared the selection — so the model and the screen
+    // disagreed about what was selected.
+    //
+    // So the path is re-derived from the control's ACTUAL selection
+    // after the removal. When the removed node was the selected one,
+    // the control has moved on to a different node (or to nothing), and
+    // the model follows it.
+    if (bindValue) {
+        std::wstring path;
+        const HTREEITEM sel = TreeView_GetSelection(hwnd);
+        if (sel) {
+            auto sit = handleIndex.find(sel);
+            if (sit != handleIndex.end()) {
+                path = detail::TreeNodePath(roots, (int)sit->second);
+            }
+        }
+        bindValue->set_if_different(path);
+    }
 }
 
 // The model's DFS index space: index 0 is the first root, and each
@@ -14984,6 +21061,50 @@ inline std::wstring TreeView_::GetNodeText(int index) const {
     return node ? node->text : std::wstring();
 }
 
+inline std::wstring TreeView_::GetSelectedPath() const {
+    if (!hwnd) return std::wstring();
+    const HTREEITEM sel = TreeView_GetSelection(hwnd);
+    if (!sel) return std::wstring();
+    const auto it = handleIndex.find(sel);
+    if (it == handleIndex.end()) return std::wstring();
+    return detail::TreeNodePath(roots, (int)it->second);
+}
+
+inline void TreeView_::SelectPath(const std::wstring& path) {
+    if (path.empty()) {
+        // Clearing the selection.
+        if (hwnd) Select(nullptr);
+        // The model follows a programmatic change too — a bound model
+        // OWNS the selection. The same rule as `Slider::SetValue`.
+        if (bindValue) bindValue->set_if_different(std::wstring());
+        return;
+    }
+    const int index = detail::TreeNodeIndexByPath(roots, path);
+    if (index < 0) {
+        if (hwnd) Select(nullptr);
+        // The path names no node. The selection is cleared, so the model
+        // says "nothing selected" too.
+        if (bindValue) bindValue->set_if_different(std::wstring());
+        return;
+    }
+    // The handle table is in the same DFS order as the model's index
+    // space, so the index maps straight onto it.
+    if (hwnd && (size_t)index < nodeHandles.size()) {
+        // `Select` suppresses the notification, so this stays a
+        // programmatic change — see DESIGN.md §3.6.
+        Select(nodeHandles[(size_t)index]);
+    }
+    // The model follows a programmatic change too — a bound model OWNS
+    // the selection, so a change made in code has to reach it. The same
+    // rule as `Slider::SetValue`.
+    //
+    // The path is written back, NOT `GetSelectedPath()`: that reads the
+    // NATIVE selection, which does not exist yet when the tree has no
+    // window yet — and the model would then be written with an empty
+    // string, undoing the selection that was just asked for.
+    if (bindValue) bindValue->set_if_different(path);
+}
+
 inline LRESULT TreeView_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[maybe_unused]] WPARAM w, LPARAM l) {
     if (m == WM_NOTIFY) {
         NMHDR* nm = (NMHDR*)l;
@@ -15009,9 +21130,85 @@ inline LRESULT TreeView_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[mayb
                 auto it = handleIndex.find(sel);
                 if (it != handleIndex.end()) ev.index = (int)it->second;
             }
+            // The user picked a node: the model follows.
+            //
+            // The bound value is the node's PATH, not its index — an
+            // index moves whenever a sibling is added or removed.
+            //
+            // A selection the SDK made itself (Select() / RemoveNode())
+            // is not a user action, so it does NOT write back — see
+            // DESIGN.md §3.6.
+            if (!suppressSelectNotify && bindValue) {
+                std::wstring path;
+                if (sel) {
+                    auto it = handleIndex.find(sel);
+                    if (it != handleIndex.end())
+                        path = detail::TreeNodePath(roots, (int)it->second);
+                }
+                bindValue->set_if_different(path);
+            }
             // A selection the SDK made itself (Select() / RemoveNode()) is
             // not a user action. See DESIGN.md §3.6.
             if (!suppressSelectNotify) onSelect.emit(ev);
+            return 0;
+        }
+
+        // TVN_ITEMCHANGED — the user ticked or unticked a node's check
+        // box.
+        //
+        // This is the ONLY way to learn about a check-box click: the
+        // tree view sends no dedicated notification for it, and the
+        // click does NOT change the selection, so TVN_SELCHANGED does
+        // not fire either. Before this handler existed the tick changed
+        // on screen and the model never heard about it — the model's
+        // `checked` field stayed at whatever it was set to at build
+        // time.
+        if (nm->code == TVN_ITEMCHANGED) {
+            NMTREEVIEW* tv = (NMTREEVIEW*)l;
+            // The notification reports the OLD and the NEW state.
+            //
+            // A check box in a tree view has TWO representations, and
+            // which one the control uses depends on how the item was
+            // created: the STATE IMAGE index (1 = unchecked, 2 = checked,
+            // 3 = indeterminate) and the TVIS_CHECKED bit. The control
+            // keeps them in step when it draws its own check boxes, but
+            // the notification's OLD state may only carry one of them.
+            //
+            // So the change is detected on EITHER representation, and
+            // the new state is read from whichever one changed. Reading
+            // only TVIS_CHECKED would miss a tick on a tree whose items
+            // carry a state image; reading only the state image would
+            // miss a tick on a tree whose items carry the bit.
+            const UINT oldState = tv->itemOld.state;
+            const UINT newState = tv->itemNew.state;
+            const bool oldChecked = detail::TreeItemChecked(oldState);
+            const bool newChecked = detail::TreeItemChecked(newState);
+            if (oldChecked == newChecked) return 0;
+            HTREEITEM item = tv->itemNew.hItem;
+            int index = -1;
+            if (item) {
+                auto it = handleIndex.find(item);
+                if (it != handleIndex.end()) index = (int)it->second;
+            }
+            // The model follows the user's tick. Without this the
+            // model's `checked` field was stale — and because the tree
+            // is rebuilt from the model on every structural change, the
+            // tick disappeared at the next AddNode / RemoveNode.
+            if (index >= 0) {
+                if (TreeNode* n = ModelNodeFor(item)) n->checked = newChecked;
+                // The snapshot has to follow the model, or the next sync
+                // pass would see "the model changed" and rebuild the
+                // whole tree — for a tick that is already applied.
+                if ((size_t)index < rootsPushed_.size()) {
+                    if (TreeNode* p = detail::TreeNodeAt(rootsPushed_, index))
+                        p->checked = newChecked;
+                }
+            }
+            SelectEvent ev;
+            ev.sender  = this;
+            ev.index   = index;
+            ev.checked = newChecked;
+            onNodeCheck.emit(ev);
             return 0;
         }
 
@@ -15185,7 +21382,7 @@ inline void TabControl_::OnCreate(HWND parent, HINSTANCE hi) {
     // remembers the default frame size). Use a 100x100 placeholder
     // positioned at (0,0); the first OnSync will resize to the
     // real bounds_ once the layout pass has run.
-    DWORD style = WS_CHILD | WS_VISIBLE | TCS_TABS | TCS_FIXEDWIDTH;
+    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | TCS_TABS | TCS_FIXEDWIDTH;
     // Optional tab visual styles. TCS_VERTICAL rotates the strip;
     // TCS_BUTTONS uses Word-2003-style buttons; TCS_FLATBUTTONS uses
     // the modern flat look; TCS_HOTTRACK adds hover tracking;
@@ -15198,9 +21395,26 @@ inline void TabControl_::OnCreate(HWND parent, HINSTANCE hi) {
     // The initial size is a placeholder — OnSync resizes the control to the
     // measured bounds. It is still expressed in DIPs so the control never
     // briefly appears at a size the DPI scale would have blown up.
-    hwnd = CreateWindowDip(0, WC_TABCONTROLW, nullptr, style,
+    // WS_EX_CONTROLPARENT — the tab control MANAGES the tab traversal of
+    // the page bodies inside it.
+    //
+    // GetNextDlgTabItem() only descends into a child that carries the
+    // bit, so without it the controls on a tab page were invisible to the
+    // Tab traversal: the Tab key jumped over the whole page.
+    hwnd = CreateWindowDip(WS_EX_CONTROLPARENT, WC_TABCONTROLW, nullptr, style,
                            Rect{ 0, 0, 100, 100 }, parent, hi);
     detail::UseModernVisualStyle(hwnd);
+    // The close button is an EXTENDED style bit, so it is set with
+    // TCM_SETEXTENDEDSTYLE — NOT by adding it to the ordinary style.
+    //
+    // It used to be added to the ordinary style as 0x0001, which is
+    // TCS_SCROLLOPPOSITE: the tab strip flipped its scroll buttons and
+    // drew no X at all.
+    if (closeButton) {
+        const DWORD ex = (DWORD)::SendMessageW(hwnd, TCM_GETEXTENDEDSTYLE, 0, 0);
+        ::SendMessageW(hwnd, TCM_SETEXTENDEDSTYLE, 0,
+                       (LPARAM)(ex | detail::kTcsExCloseButton));
+    }
     // Also forward WM_NOTIFY out of the TabControl
     // — some notifications (TCN_SELCHANGE etc.) target the parent,
     // but if a tab's body contains its own GroupBox → SysLink chain
@@ -15269,8 +21483,12 @@ inline void TabControl_::OnCreate(HWND parent, HINSTANCE hi) {
     }
     ShowWindow(hwnd, SW_SHOW);
     // Clamp selectedIndex for the initial show pass too.
-    int si = tabs.size() > 0
-        ? std::clamp(selectedIndex, 0, (int)tabs.size() - 1)
+    //
+    // A NEGATIVE index means "no tab is selected" (DESIGN.md §3.6) and
+    // must NOT be clamped up into tab 0 — the old `std::clamp` did
+    // exactly that, so a cleared selection came back on the next pass.
+    int si = (tabs.size() > 0 && selectedIndex >= 0)
+        ? std::min(selectedIndex, (int)tabs.size() - 1)
         : -1;
     // Push the model's selection into the NATIVE control.
     //
@@ -15323,6 +21541,11 @@ inline void TabControl_::OnCreate(HWND parent, HINSTANCE hi) {
             ApplySelection();
         }
     }
+    // A BOUND selection owns the selection: the model said which tab
+    // should be current, and inserting a tab must not quietly move the
+    // selection somewhere else. The model is re-applied here, once the
+    // new tab exists, so the two agree again.
+    if (bindValue) ApplyPendingSelection();
     return i;
 }
 inline void TabControl_::SetTabBody(int i, std::unique_ptr<Widget> body) {
@@ -15410,8 +21633,13 @@ inline void TabControl_::RemoveTab(int i) {
     //   * i == oldSel — the selected tab is gone; the neighbour that
     //     slides into its place (or the new last tab) takes over.
     //   * i >  oldSel — the selection is unaffected.
+    //
+    // An EMPTY tab list has no tab to select, so the selection is
+    // cleared (-1) — "no tab is selected" (DESIGN.md §3.6). It used to
+    // become 0, which names a tab that does not exist: the model pointed
+    // at tab 0 while the strip was empty.
     if (tabs.empty()) {
-        selectedIndex = 0;
+        selectedIndex = -1;
     } else if (i < oldSel) {
         --selectedIndex;
     } else if (i == oldSel) {
@@ -15421,11 +21649,19 @@ inline void TabControl_::RemoveTab(int i) {
     // require lo <= hi, and with an empty tab list that is 0 <= -1 — an
     // assertion failure under _GLIBCXX_ASSERTIONS (and undefined
     // behaviour otherwise).
+    //
+    // A CLEARED selection (-1) survives: it means "no tab is selected"
+    // (DESIGN.md §3.6), and removing an unrelated tab is no reason to
+    // select one. Clamping it to 0 made a cleared tab control spring
+    // back to the first tab as soon as any tab was removed.
     if (!tabs.empty()) {
-        if (selectedIndex < 0) selectedIndex = 0;
-        if (selectedIndex > (int)tabs.size() - 1) selectedIndex = (int)tabs.size() - 1;
+        if (selectedIndex >= 0) {
+            if (selectedIndex > (int)tabs.size() - 1) {
+                selectedIndex = (int)tabs.size() - 1;
+            }
+        }
     } else {
-        selectedIndex = 0;
+        selectedIndex = -1;
     }
 
     // Re-apply the selection to the NATIVE control and re-apply the body
@@ -15439,6 +21675,15 @@ inline void TabControl_::RemoveTab(int i) {
     // the SELECTED tab left the newly selected tab's body still hidden,
     // so the panel went blank.
     ApplySelection();
+
+    // The model follows the shift — a bound model OWNS the selection.
+    //
+    // Removing a tab renumbers the later ones, so the selection moved
+    // (from 2 to 1, say) and the model has to move with it. Without this
+    // the model kept the OLD index and pointed at a different tab than
+    // the widget showed — the two disagreed about what was selected, and
+    // the next sync pass pushed the stale index back into the control.
+    if (bindValue) bindValue->set_if_different(selectedIndex);
 }
 inline void TabControl_::SetTabTitle(int i, const std::wstring& title) {
     if (i < 0 || i >= (int)tabs.size()) return;
@@ -15453,12 +21698,30 @@ inline void TabControl_::SetTabTitle(int i, const std::wstring& title) {
     }
 }
 inline void TabControl_::OnSync() {
+    // A bound selection may have been waiting for the tabs to arrive.
+    ApplyPendingSelection();
     // Do NOT use SWP_FRAMECHANGED here. For a TabControl, the frame is
     // the tab strip + body, and SWP_FRAMECHANGED triggers WM_NCCALCSIZE
     // which can cause Windows to auto-resize the hwnd to "fit" the tab
     // strip — observed root TabControl ended up at (6, 68) 551x373
     // instead of the requested (0, 45) 1240x687.
     SyncPosAndEnable();
+    // The close button is an EXTENDED style bit, so it is pushed with
+    // TCM_SETEXTENDEDSTYLE — the ordinary style cannot carry it.
+    //
+    // The push is CONDITIONAL: the extended style is read first and only
+    // written when the bit is not already where it should be, so a sync
+    // pass stays idempotent (re-sending it on every layout would make
+    // the control redraw its whole strip on every frame).
+    if (hwnd) {
+        const DWORD ex = (DWORD)::SendMessageW(hwnd, TCM_GETEXTENDEDSTYLE, 0, 0);
+        const bool has = (ex & detail::kTcsExCloseButton) != 0;
+        if (has != closeButton) {
+            const DWORD want = closeButton ? (ex | detail::kTcsExCloseButton)
+                                           : (ex & ~detail::kTcsExCloseButton);
+            ::SendMessageW(hwnd, TCM_SETEXTENDEDSTYLE, 0, (LPARAM)want);
+        }
+    }
 // Do NOT call TCM_SETITEMSIZE again — OnCreate already computed the
 // correct per-tab width from the actual text lengths and set it
 // once. Re-sending a different value (especially a raw DIP value
@@ -15484,13 +21747,31 @@ inline void TabControl_::OnSync() {
 // The index is clamped against the tab list: the model is a public field,
 // so it can name a tab that does not exist. An out-of-range index would
 // leave the native strip on a tab the model does not describe.
-const int want = tabs.empty()
+//
+// `-1` means "no tab is selected" (DESIGN.md §3.6 — `SetSelectedIndex(-1)`
+// CLEARS the selection). The native strip has NO such state: a tab
+// control always has a current tab, and TCM_SETCURSEL(-1) is rejected
+// by the control. So "no selection" is expressed by leaving the strip
+// where it is and keeping the MODEL at -1.
+//
+// The old code used `std::clamp(selectedIndex, 0, size - 1)`, which
+// turned a cleared selection straight back into tab 0 — so a cleared
+// selection was undone by the next sync pass.
+//
+// The clamp therefore only applies to a NON-NEGATIVE index; a negative
+// one means "clear" and is not clamped up into a tab.
+const int want = (selectedIndex < 0 || tabs.empty())
     ? -1
-    : std::clamp(selectedIndex, 0, (int)tabs.size() - 1);
+    : std::min(selectedIndex, (int)tabs.size() - 1);
 const int cur = TabCtrl_GetCurSel(hwnd);
-if (want != cur) {
+if (want >= 0 && want != cur) {
     selectedIndex = want;
     ApplySelection();
+} else if (want < 0 && selectedIndex != -1) {
+    // The model says "nothing selected" but the field still names a
+    // tab: record the clear.
+    selectedIndex = -1;
+    ApplyBodyVisibility();
 }
 // Mirror the model's `tabs` into the native tab strip.
 //
@@ -15519,10 +21800,20 @@ if (want != cur) {
 // update the native strip and the model together; without the snapshot,
 // every layout would rebuild the strip and the bodies with it.
 {
-    std::vector<std::wstring> titles;
-    titles.reserve(tabs.size());
-    for (auto& p : tabs) titles.push_back(p.title);
-    if (titles != tabsPushed_) {
+    // The comparison walks the model and the stored snapshot side by
+    // side, so an unchanged tab control costs no allocation at all. The
+    // title vector is only BUILT when something actually changed — the
+    // rebuild below needs it, the common case does not.
+    bool titlesChanged = (tabsPushed_.size() != tabs.size());
+    if (!titlesChanged) {
+        for (size_t i = 0; i < tabs.size(); ++i) {
+            if (tabsPushed_[i] != tabs[i].title) { titlesChanged = true; break; }
+        }
+    }
+    if (titlesChanged) {
+        std::vector<std::wstring> titles;
+        titles.reserve(tabs.size());
+        for (auto& p : tabs) titles.push_back(p.title);
         // 0. Destroy the windows the OLD bodies owned.
         //
         //    `tabs` is a public vector, so replacing it destroys the old
@@ -15602,8 +21893,13 @@ if (want != cur) {
         // The strip was rebuilt, so the selection index may no longer
         // point at the same tab, and the bodies have to be re-laid-out
         // and re-shown.
+        //
+        // A CLEARED selection (-1) is a real state, not an error: the
+        // application uses it to show no tab at all (DESIGN.md §3.6).
+        // It has to survive the rebuild — forcing it back to 0 made a
+        // cleared tab control spring back to the first tab the moment
+        // any title changed.
         if (selectedIndex >= (int)tabs.size()) selectedIndex = (int)tabs.size() - 1;
-        if (selectedIndex < 0) selectedIndex = 0;
         ApplySelection();
         if (app) app->relayout(this);
     }
@@ -15692,8 +21988,8 @@ inline void TabControl_::ApplyBodyVisibility() {
       // (Edit's UpDown buddy, ComboBox's internal Edit, ...). Two separate
       // passes would cost 2× SetWindowPos and risk races between the
       // EnumChildWindows inner walk and the outer WalkDeep.
-    int si = (int)tabs.size() > 0
-        ? std::clamp(selectedIndex, 0, (int)tabs.size() - 1)
+    int si = ((int)tabs.size() > 0 && selectedIndex >= 0)
+        ? std::min(selectedIndex, (int)tabs.size() - 1)
         : -1;
     // EnumChildWindows requires a non-capturing C-style callback.
     // We pass `show` via LPARAM cast to INT_PTR (1=show, 0=hide) and
@@ -15749,7 +22045,13 @@ inline void TabControl_::ApplySelection() {
     // Push the model's selection into the native control. TCM_SETCURSEL
     // does NOT send TCN_SELCHANGE, so this cannot re-enter the
     // notification handler and cannot fire onSelect.
-    if (!tabs.empty()) {
+    //
+    // A NEGATIVE index means "no tab is selected" (DESIGN.md §3.6). The
+    // native control has no such state — TCM_SETCURSEL always selects
+    // something — so the message is simply not sent, and the body
+    // visibility pass below hides every page. Sending -1 would be
+    // meaningless to the control anyway.
+    if (!tabs.empty() && selectedIndex >= 0) {
         ::SendMessageW(hwnd, TCM_SETCURSEL, (WPARAM)selectedIndex, 0);
     }
     // Re-apply the body visibility so the newly selected page's body
@@ -15759,13 +22061,51 @@ inline void TabControl_::ApplySelection() {
 inline LRESULT TabControl_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[maybe_unused]] WPARAM w, LPARAM l) {
     if (m == WM_NOTIFY) {
         NMHDR* nm = (NMHDR*)l;
-        if (nm->hwndFrom == hwnd && nm->code == TCN_SELCHANGE) {
-            int newIdx = TabCtrl_GetCurSel(hwnd);
-            if (newIdx >= 0) selectedIndex = newIdx;
-            OnSync();      // re-position everything
-            OnAfterSync(); // enforce body visibility (last)
-            { SelectEvent ev; ev.sender = this; ev.index = selectedIndex; onSelect.emit(ev); }
-            return 0;
+          if (nm->hwndFrom == hwnd && nm->code == TCN_SELCHANGE) {
+              int newIdx = TabCtrl_GetCurSel(hwnd);
+              if (newIdx >= 0) selectedIndex = newIdx;
+              // The user picked a tab: the model follows.
+              if (bindValue) bindValue->set_if_different(selectedIndex);
+              OnSync();      // re-position everything
+              OnAfterSync(); // enforce body visibility (last)
+              { SelectEvent ev; ev.sender = this; ev.index = selectedIndex; onSelect.emit(ev); }
+              return 0;
+          }
+        // ── the custom-drawn close button ───────────────────────────────
+        //
+        // Windows' own TCS_EX_CLOSEBUTTON draws nothing — the feature
+        // is reserved but not implemented — so the SDK draws the X
+        // itself, over the tab control's own rendering.
+        //
+        // NM_CUSTOMDRAW with CDDS_ITEMPREPAINT is the hook: the control
+        // has already drawn the tab, and the SDK paints the X on top of
+        // it. The result code is CDRF_DODEFAULT, so the control's own
+        // painting is not skipped.
+        if (nm->hwndFrom == hwnd && nm->code == NM_CUSTOMDRAW && closeButton) {
+            NMTBCUSTOMDRAW* cd = (NMTBCUSTOMDRAW*)l;
+            if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                const int idx = (int)cd->nmcd.dwItemSpec;
+                if (idx >= 0 && idx < (int)tabs.size()) {
+                    RECT r{};
+                    if (::SendMessageW(hwnd, TCM_GETITEMRECT, (WPARAM)idx, (LPARAM)&r)) {
+                        const int btn = detail::TabCloseButtonSize();
+                        RECT br{};
+                        br.left   = r.right - btn - detail::DipToPx(2);
+                        br.right  = br.left + btn;
+                        br.top    = r.top + ((r.bottom - r.top) - btn) / 2;
+                        br.bottom = br.top + btn;
+                        // The X is drawn in the tab's own text colour, so
+                        // it reads on both the selected (white) and the
+                        // unselected (grey) tab.
+                        const COLORREF color =
+                            (cd->nmcd.uItemState & CDIS_SELECTED)
+                                ? RGB(32, 32, 32)
+                                : RGB(96, 96, 96);
+                        detail::DrawTabCloseButton(cd->nmcd.hdc, br, color);
+                    }
+                }
+                return CDRF_DODEFAULT;
+            }
         }
     }
     return 1;
@@ -15789,7 +22129,10 @@ inline Size Slider::OnMeasure([[maybe_unused]] Size available) {
 }
 inline void Slider::OnArrange(Rect final) { bounds_ = final; }
 inline void Slider::OnCreate(HWND parent, HINSTANCE hi) {
-    DWORD style = WS_CHILD | WS_VISIBLE;
+    // WS_TABSTOP — the slider is a tab stop. The standard control classes do
+    // NOT add the bit themselves, and a window that is not a dialog has no
+    // tab order of its own, so without it Tab skips the slider.
+    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
     if (vertical) {
         style |= TBS_VERT;
     } else {
@@ -15841,6 +22184,12 @@ inline void Slider::OnSync() {
         //
         value = detail::ClampToRange(value, minValue, maxValue);
         detail::PushTrackbarRange(hwnd, minValue, maxValue);
+        // The clamp may have moved the value — tell the model.
+        //
+        // The bound model OWNS the value, so a range change that moved the
+        // position has to reach it. Without this the model kept the
+        // out-of-range value while the control showed the clamped one.
+        if (bindValue) bindValue->set_if_different(value);
     }
     int cur = (int)::SendMessageW(hwnd, TBM_GETPOS, 0, 0);
     if (cur != value) ::SendMessageW(hwnd, TBM_SETPOS, TRUE, value);
@@ -15869,7 +22218,9 @@ inline void Slider::OnSync() {
         // TBS_HORZ / TBS_VERT are mutually exclusive and share the low
         // bit, so the orientation is written separately.
         const DWORD orient = vertical ? TBS_VERT : TBS_HORZ;
-        detail::ApplyStyleBits(hwnd,
+        // The orientation and the tick placement change how the track is
+        // DRAWN, so the frame is recomputed.
+        detail::ApplyStyleBitsFrame(hwnd,
             TBS_TOP | TBS_BOTTOM | TBS_NOTHUMB | TBS_ENABLESELRANGE |
             TBS_AUTOTICKS | TBS_VERT | TBS_HORZ,
             want | orient);
@@ -15888,11 +22239,30 @@ inline LRESULT Slider::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w,
             case SB_LINEDOWN:
             case SB_LINEUP:
             case SB_PAGEDOWN:
-            case SB_PAGEUP:
+            case SB_PAGEUP: {
+                const int before = value;
                 value = (int)::SendMessageW(hwnd, TBM_GETPOS, 0, 0);
-                if (bindValue) bindValue->set(value);
-                { ChangeEvent ev; ev.sender = this; onChange.emit(ev); }
+                // `set_if_different`, not `set`.
+                //
+                // Releasing the thumb fires BOTH SB_THUMBPOSITION and
+                // SB_ENDSCROLL, so a single drag produced TWO model
+                // notifications for ONE change — and `set` notifies
+                // unconditionally, even when the position did not move.
+                // A watcher that appends to a log, or that pushes the
+                // value into a store, saw the same value twice.
+                if (bindValue) bindValue->set_if_different(value);
+                // The SIGNAL is deduplicated the same way.
+                //
+                // SB_ENDSCROLL follows SB_THUMBPOSITION at the end of a
+                // drag, and the value has not moved in between — so
+                // emitting on both reported the SAME release twice. The
+                // model's writeback was already guarded above; this
+                // guards the application's own handler.
+                if (value != before) {
+                    { ChangeEvent ev; ev.sender = this; onChange.emit(ev); }
+                }
                 return 0;
+            }
             default:
                 return 0; // consume SB_THUMBTRACK etc silently
         }
@@ -15961,6 +22331,12 @@ inline void Progress::OnCreate(HWND parent, HINSTANCE hi) {
           //
           value = detail::ClampToRange(value, minValue, maxValue);
           detail::PushProgressRange(hwnd, minValue, maxValue);
+          // The clamp may have moved the value — tell the model.
+          //
+          // The bound model OWNS the value, so a range change that moved
+          // the position has to reach it. Without this the model kept the
+          // out-of-range value while the bar showed the clamped one.
+          if (bindValue) bindValue->set_if_different(value);
       }
       // Only push to hwnd if the value actually changed. Without
       // this, every layout pass (e.g. window resize, DPI change) re-issued
@@ -16012,7 +22388,10 @@ inline void Progress::OnCreate(HWND parent, HINSTANCE hi) {
       // The progress bar keeps a rewritten style (measured: the bit
       // survives SetWindowLongW plus SWP_FRAMECHANGED and a repaint), so
       // a style rewrite is enough — no rebuild.
-      detail::ApplyStyleBits(hwnd, PBS_VERTICAL, vertical ? PBS_VERTICAL : 0);
+      //
+      // The orientation changes how the bar is DRAWN, so the frame is
+      // recomputed.
+      detail::ApplyStyleBitsFrame(hwnd, PBS_VERTICAL, vertical ? PBS_VERTICAL : 0);
   }
 
 inline Size Scrollbar_::OnMeasure([[maybe_unused]] Size available) {
@@ -16031,7 +22410,10 @@ inline Size Scrollbar_::OnMeasure([[maybe_unused]] Size available) {
 }
 inline void Scrollbar_::OnArrange(Rect final) { bounds_ = final; }
 inline void Scrollbar_::OnCreate(HWND parent, HINSTANCE hi) {
-    DWORD style = WS_CHILD | WS_VISIBLE | (vertical ? SBS_VERT : SBS_HORZ);
+    // WS_TABSTOP — the bar is a tab stop. The standard control classes do
+    // NOT add the bit themselves, and a window that is not a dialog has no
+    // tab order of its own, so without it Tab skips the scrollbar.
+    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | (vertical ? SBS_VERT : SBS_HORZ);
     hwnd = CreateWindowDip(0, L"SCROLLBAR", nullptr, style, bounds_, parent, hi);
     SetScrollInfo(minValue, maxValue, page, value);
 }
@@ -16047,7 +22429,10 @@ inline void Scrollbar_::OnSync() {
     // Unlike the common controls, a plain SCROLLBAR keeps the rewritten
     // style (measured: the bit survives SetWindowLongW plus
     // SWP_FRAMECHANGED), so a style rewrite is enough — no rebuild.
-    detail::ApplyStyleBits(hwnd, SBS_VERT, vertical ? SBS_VERT : 0);
+    //
+    // The orientation changes where the arrow buttons are DRAWN, so the
+    // frame is recomputed.
+    detail::ApplyStyleBitsFrame(hwnd, SBS_VERT, vertical ? SBS_VERT : 0);
     // Range + page + position have to go out together through
     // SBM_SETSCROLLINFO.
     //
@@ -16067,6 +22452,18 @@ inline void Scrollbar_::OnSync() {
     if (cur.nMin != minValue || cur.nMax != maxValue ||
         (int)cur.nPage != pg || cur.nPos != value) {
         SetScrollInfo(minValue, maxValue, pg, value);
+    }
+    // `SBM_SETSCROLLINFO` CLEARS the WS_DISABLED bit (measured: a disabled
+    // scrollbar reads back enabled right after the call), so the enabled
+    // state has to be re-asserted AFTER the range push — otherwise a
+    // disabled scrollbar comes back enabled on every sync.
+    //
+    // The shared helper already pushed it, but this push happens after it,
+    // so the state has to be checked and repaired here.
+    if (!enabled) {
+        const bool isEnabled =
+            (::GetWindowLongW(hwnd, GWL_STYLE) & WS_DISABLED) == 0;
+        if (isEnabled) ::EnableWindow(hwnd, FALSE);
     }
 }
 inline LRESULT Scrollbar_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -16103,7 +22500,7 @@ inline LRESULT Scrollbar_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARA
                 // Write back to the bound Observable BEFORE emitting the
                 // event, so the observer reads the up-to-date value —
                 // the same ordering `Slider` uses.
-                if (bindValue) bindValue->set(value);
+                if (bindValue) bindValue->set_if_different(value);
                 { ScrollEvent ev; ev.sender = this; ev.value = newPos; ev.code = code; onScroll.emit(ev); }
             }
         }
@@ -16115,15 +22512,15 @@ inline LRESULT Scrollbar_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARA
 // ───────────────────── Hotkey / DateTime / IpAddress / MonthCalendar ─────────────────────
 
 inline Size Hotkey::OnMeasure([[maybe_unused]] Size available) {
-    applyDefaultGrow(0, 0);
-    prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : 180.0;
-    prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : 22.0;
-    minW_ = prefW_; minH_ = prefH_;
-    return { prefW_, prefH_ };
+    // 180 x 22 DIPs is the hotkey control's own default field size.
+    return measureFixedDefault(180.0, 22.0);
 }
 inline void Hotkey::OnArrange(Rect final) { bounds_ = final; }
 inline void Hotkey::OnCreate(HWND parent, HINSTANCE hi) {
-    hwnd = CreateWindowDip(0, HOTKEY_CLASS, nullptr, WS_CHILD | WS_VISIBLE, bounds_, parent, hi);
+    // WS_TABSTOP — the combo is a tab stop. The standard control classes do
+    // NOT add the bit themselves, and a window that is not a dialog has no
+    // tab order of its own, so without it Tab skips the hotkey field.
+    hwnd = CreateWindowDip(0, HOTKEY_CLASS, nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP, bounds_, parent, hi);
     ::SendMessageW(hwnd, HKM_SETHOTKEY, MAKEWORD(vkey, modifiers), 0);
 }
 inline void Hotkey::OnSync() {
@@ -16144,6 +22541,8 @@ inline LRESULT Hotkey::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w,
     if (m == WM_COMMAND && HIWORD(w) == EN_CHANGE && (HWND)l == hwnd) {
         WORD r = (WORD)::SendMessageW(hwnd, HKM_GETHOTKEY, 0, 0);
         vkey = LOBYTE(r); modifiers = HIBYTE(r);
+        // The user picked a combo: the model follows.
+        if (bindValue) bindValue->set_if_different(GetHotkeyText());
         { ChangeEvent ev; ev.sender = this; onChange.emit(ev); }
         return 0;
     }
@@ -16151,67 +22550,81 @@ inline LRESULT Hotkey::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w,
 }
 
 inline Size DateTimePicker::OnMeasure([[maybe_unused]] Size available) {
-    applyDefaultGrow(0, 0);
-    prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : 180.0;
-    prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : 22.0;
-    minW_ = prefW_; minH_ = prefH_;
-    return { prefW_, prefH_ };
+    // 180 x 22 DIPs is the date-time field's own default size.
+    return measureFixedDefault(180.0, 22.0);
 }
 inline void DateTimePicker::OnArrange(Rect final) { bounds_ = final; }
 inline void DateTimePicker::OnCreate(HWND parent, HINSTANCE hi) {
-    DWORD style = WS_CHILD | WS_VISIBLE;
-    if (kind_ == Kind::Time)     style |= DTS_TIMEFORMAT;
-    else if (kind_ == Kind::Date) style |= (longFormat ? DTS_LONGDATEFORMAT : DTS_SHORTDATEFORMAT);
-    // Kind::DateTime combines DTS_SHORTDATEFORMAT and DTS_TIMEFORMAT so
-    // the picker actually shows both date AND time components.
-    else                          style |= DTS_SHORTDATEFORMAT | DTS_TIMEFORMAT;
+    // WS_TABSTOP — the picker is a tab stop. The standard control classes
+    // do NOT add the bit themselves, and a window that is not a dialog has
+    // no tab order of its own, so without it Tab skips the picker.
+    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
+    style |= detail::DateTimePickerStyleBits(kind_ == Kind::Time,
+                                             kind_ == Kind::DateTime,
+                                             longFormat);
     // Optional spin-button mode (DTS_UPDOWN) and null-state mode
     // (DTS_SHOWNONE). With DTS_SHOWNONE the user can clear the picker;
     // the resulting value is read back as GDT_NONE.
-    if (showUpDown) style |= DTS_UPDOWN;
-    if (showNone)   style |= DTS_SHOWNONE;
-      if (rightAlign) style |= DTS_RIGHTALIGN;
+    if (showUpDown) style |= detail::kDTS_UPDOWN;
+    if (showNone)   style |= detail::kDTS_SHOWNONE;
+      if (rightAlign) style |= detail::kDTS_RIGHTALIGN;
     hwnd = CreateWindowDip(0, DATETIMEPICK_CLASS, nullptr, style, bounds_, parent, hi);
-    if (value.wYear) DateTime_SetSystemtime(hwnd, GDT_VALID, &value);
-    // Apply custom format string after creation (only when user
-    // provided one; default format is the locale-default).
-    if (!customFormat.empty()) ::SendMessageW(hwnd, DTM_SETFORMAT, 0, (LPARAM)customFormat.c_str());
+    // Apply the display format after creation.
+    //
+    // DTM_SETFORMATW is used, not the TCHAR-mapped DTM_SETFORMAT: the
+    // SDK is Unicode-only (it forces UNICODE before <windows.h>), and the
+    // TCHAR macro would resolve to the ANSI variant on a build that
+    // somehow undefines UNICODE afterwards — sending an ANSI format
+    // string to a Unicode control.
+    //
+    // The format a date-and-time picker gets is the canonical
+    // "yyyy-MM-dd HH:mm", because Win32 has no built-in format that
+    // shows both parts.
+    {
+        const std::wstring& fmt = effectiveFormat();
+        if (!fmt.empty())
+            ::SendMessageW(hwnd, DTM_SETFORMATW, 0, (LPARAM)fmt.c_str());
+    }
     // The cache has to record what was actually applied, or the first
     // sync pass would re-issue DTM_SETFORMAT for nothing.
-    formatApplied_ = customFormat;
+    formatApplied_ = effectiveFormat();
+    // The model has to agree with the shape the control now has.
+    NormalizeValueForKind();
+    // The range is model state, so a REBUILT control gets it back — the
+    // new control starts with no range at all.
+    ApplyRange();
+    // Push the value LAST: the format decides how the value is rendered,
+    // so the value has to be written after the format is in place.
+    if (value.wYear) PushValueToControl(value);
 }
 inline void DateTimePicker::OnSync() {
     SyncPosAndEnable();
     if (!hwnd) return;
-    // The picker BEHAVIOUR bits are creation-time style bits:
-    // DTS_UPDOWN (spin buttons instead of a drop-down), DTS_SHOWNONE
-    // (the "no date" state) and DTS_RIGHTALIGN.
+    // Every style bit the SDK manages on this control is CREATION-TIME:
+    // SysDateTimePick32 re-asserts its own style when it sees
+    // WM_STYLECHANGED, so the SetWindowLongW is silently undone.
+    // Measured: the style word reads back exactly as it was before the
+    // rewrite.
     //
-    // They used to be write-only fields: assigning them after creation
-    // left the control with whatever OnCreate had set.
-    //
-    // They CANNOT be pushed with a style rewrite: SysDateTimePick32
-    // re-asserts its own style when it sees WM_STYLECHANGED, so the
-    // SetWindowLongW is silently undone. Measured: the style word reads
-    // back exactly as it was before the rewrite. The only way to change
-    // these bits is to create the control again — see
-    // detail::RecreateWidget.
+    // That covers more than the BEHAVIOUR bits. The FORMAT bits
+    // (DTS_LONGDATEFORMAT / DTS_TIMEFORMAT) are creation-time too, and
+    // DTM_SETFORMAT cannot change them — it only takes a CUSTOM format
+    // string; it cannot switch a control between "short date" and "long
+    // date", nor turn a date picker into a time picker. So flipping
+    // `longFormat` or `kind_` after construction needs a REBUILD, the
+    // same way the behaviour bits do.
     {
-        DWORD want = 0;
-        if (kind_ == Kind::Time)         want |= DTS_TIMEFORMAT;
-        else if (kind_ == Kind::Date)     want |= (longFormat ? DTS_LONGDATEFORMAT : DTS_SHORTDATEFORMAT);
-        else                              want |= DTS_SHORTDATEFORMAT | DTS_TIMEFORMAT;
-        if (showUpDown) want |= DTS_UPDOWN;
-        if (showNone)   want |= DTS_SHOWNONE;
-        if (rightAlign) want |= DTS_RIGHTALIGN;
-
-        // Only the BEHAVIOUR bits force a rebuild. The format bits can be
-        // changed with DTM_SETFORMAT (a message), which is what the
-        // customFormat path below uses — so a plain `longFormat` flip
-        // does not have to recreate the window.
-        constexpr DWORD kBehaviour = DTS_UPDOWN | DTS_SHOWNONE | DTS_RIGHTALIGN;
+        const DWORD want = detail::DateTimePickerStyleBits(kind_ == Kind::Time,
+                                                           kind_ == Kind::DateTime,
+                                                           longFormat) |
+                           (showUpDown ? detail::kDTS_UPDOWN : 0) |
+                           (showNone   ? detail::kDTS_SHOWNONE : 0) |
+                           (rightAlign ? detail::kDTS_RIGHTALIGN : 0);
         const DWORD cur = detail::WindowStyle(hwnd);
-        if (((cur & kBehaviour) != (want & kBehaviour))) {
+        if ((cur & detail::kDTS_MANAGED) != (want & detail::kDTS_MANAGED)) {
+            // The model has to agree with the shape the control is about
+            // to have — a date that became a time must lose its date.
+            NormalizeValueForKind();
             // Recreate with the new style. The model already holds
             // everything the control needs (value, customFormat), and
             // OnCreate applies them.
@@ -16229,14 +22642,42 @@ inline void DateTimePicker::OnSync() {
     //
     // It used to be write-only: assigning it after construction left the
     // control on its creation-time format.
-    if (customFormat != formatApplied_) {
-        // An empty format means "the locale default". DTM_SETFORMAT with
-        // an empty string would produce an empty field, so the format is
-        // CLEARED with a null pointer instead — that is the documented
-        // way to go back to the default format.
-        ::SendMessageW(hwnd, DTM_SETFORMAT, 0,
-            customFormat.empty() ? (LPARAM)nullptr : (LPARAM)customFormat.c_str());
-        formatApplied_ = customFormat;
+    {
+        const std::wstring& want = effectiveFormat();
+        if (want != formatApplied_) {
+            // An empty format means "the locale default". DTM_SETFORMAT
+            // with an empty string would produce an empty field, so the
+            // format is CLEARED with a null pointer instead — that is the
+            // documented way to go back to the default format.
+            ::SendMessageW(hwnd, DTM_SETFORMATW, 0,
+                want.empty() ? (LPARAM)nullptr : (LPARAM)want.c_str());
+            formatApplied_ = want;
+            // The format changed, so the field's text has to be rebuilt
+            // from the value — otherwise the control keeps rendering the
+            // OLD format until the next value change.
+            if (value.wYear) PushValueToControl(value);
+        }
+    }
+    // The selectable RANGE is model state too, and it has to be re-applied
+    // whenever the control was rebuilt (a rebuilt control starts with no
+    // range). The comparison is against what the control actually
+    // enforces, so a sync pass stays idempotent — re-issuing
+    // DTM_SETRANGE on every layout would reset the calendar popup's
+    // scroll position.
+    {
+        SYSTEMTIME cur[2] = {};
+        const DWORD have = (DWORD)::SendMessageW(hwnd, DTM_GETRANGE, 0, (LPARAM)cur);
+        const bool wantMin = rangeMin.wYear != 0;
+        const bool wantMax = rangeMax.wYear != 0;
+        const bool same = (wantMin == ((have & GDTR_MIN) != 0)) &&
+                          (wantMax == ((have & GDTR_MAX) != 0)) &&
+                          (!wantMin || (cur[0].wYear == rangeMin.wYear &&
+                                        cur[0].wMonth == rangeMin.wMonth &&
+                                        cur[0].wDay == rangeMin.wDay)) &&
+                          (!wantMax || (cur[1].wYear == rangeMax.wYear &&
+                                        cur[1].wMonth == rangeMax.wMonth &&
+                                        cur[1].wDay == rangeMax.wDay));
+        if (!same) ApplyRange();
     }
     // Mirrors the model into the control, both directions.
     //
@@ -16261,26 +22702,46 @@ inline void DateTimePicker::OnSync() {
         return;
     }
     if (!isValid) {
-        DateTime_SetSystemtime(hwnd, GDT_VALID, &value);
+        PushValueToControl(value);
         return;
     }
-    // Both valid: compare what the control actually displays. Second and
-    // millisecond are included because the SDK exposes them.
-    if (cur.wYear   != value.wYear   || cur.wMonth  != value.wMonth  ||
-        cur.wDay    != value.wDay    || cur.wHour   != value.wHour   ||
-        cur.wMinute != value.wMinute || cur.wSecond != value.wSecond ||
-        cur.wMilliseconds != value.wMilliseconds) {
-        DateTime_SetSystemtime(hwnd, GDT_VALID, &value);
-    }
+    // Both valid: compare what the control actually displays.
+    //
+    // A TIME-only control's SYSTEMTIME carries TODAY's date, because
+    // Win32 rejects a dateless value — so the DATE part must be
+    // excluded from the comparison, or the model and the control would
+    // disagree about a date the user never picked, and every sync pass
+    // would rewrite the value.
+    const bool same = (kind_ == Kind::Time)
+        ? (cur.wHour == value.wHour && cur.wMinute == value.wMinute &&
+           cur.wSecond == value.wSecond)
+        : (cur.wYear   == value.wYear   && cur.wMonth  == value.wMonth  &&
+           cur.wDay    == value.wDay    && cur.wHour   == value.wHour   &&
+           cur.wMinute == value.wMinute && cur.wSecond == value.wSecond &&
+           cur.wMilliseconds == value.wMilliseconds);
+    if (!same) PushValueToControl(value);
 }
 inline LRESULT DateTimePicker::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[maybe_unused]] WPARAM w, LPARAM l) {
     if (m == WM_NOTIFY) {
         NMHDR* nm = (NMHDR*)l;
-        if (nm->hwndFrom == hwnd && nm->code == DTN_DATETIMECHANGE) {
-            DateTime_GetSystemtime(hwnd, &value);
-            { ChangeEvent ev; ev.sender = this; onChange.emit(ev); }
-            return 0;
-        }
+          if (nm->hwndFrom == hwnd && nm->code == DTN_DATETIMECHANGE) {
+              DateTime_GetSystemtime(hwnd, &value);
+              // A TIME-only control's SYSTEMTIME carries TODAY's date,
+              // because Win32 rejects a dateless value. The model must
+              // NOT take that date — the user picked a clock, not a
+              // date — so the date part is put back to what the model
+              // already held (the marker year, or the date the app had
+              // set before the picker became a time picker).
+              if (kind_ == Kind::Time) {
+                  value.wYear  = detail::kTimeMarkerYear;
+                  value.wMonth = 1;
+                  value.wDay   = 1;
+              }
+              // The user picked a date: the model follows.
+              WriteBackDate();
+              { ChangeEvent ev; ev.sender = this; onChange.emit(ev); }
+              return 0;
+          }
     }
     return 1;
 }
@@ -16292,16 +22753,12 @@ inline Size IpAddress_::OnMeasure([[maybe_unused]] Size available) {
     //
     // The natural width is DERIVED from the parts, not guessed as 170.
     // The field width depends on the font and the DPI scale, so a
-    // hard-coded total could be too narrow (and the HStack's overflow-shrink
-    // pass would then squeeze the fields until the octets were unreadable).
+    // hard-coded total could be too narrow (and the HStack's
+    // overflow-shrink pass would then squeeze the fields until the
+    // octets were unreadable).
     if (fixedWidthDip() > 0) {
         prefW_ = fixedWidthDip();
     } else {
-        // The natural width is DERIVED from the parts, not guessed as 170.
-        // The field width depends on the font and the DPI scale, so a
-        // hard-coded total could be too narrow (and the HStack's
-        // overflow-shrink pass would then squeeze the fields until the
-        // octets were unreadable).
         prefW_ = detail::IpRowNaturalWidthDip() + 8.0;   // + breathing room
     }
     prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : 22.0;
@@ -16379,7 +22836,13 @@ inline void IpAddress_::OnCreate(HWND parent, HINSTANCE hi) {
     // an empty band. The container is a plain STATIC with no SS_* style, so
     // it paints nothing itself; it exists only to be a clipping parent.
     const detail::RectPx host = detail::ToPx(bounds_);
-    hwnd = CreateWindowExW(0, L"STATIC", nullptr,
+    // WS_EX_CONTROLPARENT — the host MANAGES the tab traversal of the four
+    // Edit fields inside it.
+    //
+    // GetNextDlgTabItem() only descends into a child that carries the
+    // bit, so without it the four fields were invisible to the Tab
+    // traversal: the Tab key jumped over the whole address group.
+    hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", nullptr,
         WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
         host.x, host.y, host.w, host.h, parent, nullptr, hi, nullptr);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)this);
@@ -16450,6 +22913,8 @@ inline void IpAddress_::OnCreate(HWND parent, HINSTANCE hi) {
                 case 2: c = (uint8_t)v; break;
                 case 3: d = (uint8_t)v; break;
             }
+            // The user edited an octet: the model follows.
+            if (bindValue) bindValue->set_if_different(GetValueText());
             ChangeEvent ev; ev.sender = this; onChange.emit(ev);
         });
     }
@@ -16501,15 +22966,20 @@ inline void IpAddress_::OnSync() {
 inline void IpAddress_::SetValue(uint8_t a_, uint8_t b_, uint8_t c_, uint8_t d_) {
     a = a_; b = b_; c = c_; d = d_;
     auto it = detail::ipCompositeFields.find(this);
-    if (it == detail::ipCompositeFields.end()) return;
-    const uint8_t vals[4] = { a, b, c, d };
-    for (int i = 0; i < 4; ++i) {
-        Edit* f = it->second[i];
-        if (!f) continue;
-        wchar_t buf[8];
-        std::swprintf(buf, 8, L"%u", (unsigned)vals[i]);
-        if (f->text != buf) f->SetText(buf);
+    if (it != detail::ipCompositeFields.end()) {
+        const uint8_t vals[4] = { a, b, c, d };
+        for (int i = 0; i < 4; ++i) {
+            Edit* f = it->second[i];
+            if (!f) continue;
+            wchar_t buf[8];
+            std::swprintf(buf, 8, L"%u", (unsigned)vals[i]);
+            if (f->text != buf) f->SetText(buf);
+        }
     }
+    // The model follows a programmatic change too — a bound model OWNS
+    // the address, so a change made in code has to reach it. The same
+    // rule as `Slider::SetValue`.
+    if (bindValue) bindValue->set_if_different(GetValueText());
 }
 
 inline IpAddress_::~IpAddress_() {
@@ -16535,11 +23005,91 @@ inline Size MonthCalendar_::OnMeasure([[maybe_unused]] Size available) {
     return { prefW_, prefH_ };
 }
 inline void MonthCalendar_::OnArrange(Rect final) { bounds_ = final; }
+inline std::wstring MonthCalendar_::GetSelectionText() const {
+    SYSTEMTIME from{}, to{};
+    GetSelection(from, to);
+    const std::wstring a = detail::FormatSystemTime(from, false);
+    if (a.empty()) return std::wstring();
+    if (!multiSelect) return a;
+    const std::wstring b = detail::FormatSystemTime(to, false);
+    // A one-day range is just the day itself.
+    if (b.empty() || b == a) return a;
+    return a + L" .. " + b;
+}
+inline void MonthCalendar_::SetSelectionText(const std::wstring& s) {
+    if (s.empty()) {
+        // Clear the selection. MCM_SETCURSEL with a zeroed SYSTEMTIME
+        // clears the current selection.
+        SYSTEMTIME none{};
+        if (hwnd) {
+            if (multiSelect) {
+                SYSTEMTIME r[2] = { none, none };
+                ::SendMessageW(hwnd, MCM_SETSELRANGE, 0, (LPARAM)r);
+            } else {
+                ::SendMessageW(hwnd, MCM_SETCURSEL, 0, (LPARAM)&none);
+            }
+        }
+        value = none;
+        valueEnd = none;
+        // The model follows a programmatic change too — a bound model
+        // OWNS the selection. The same rule as `Slider::SetValue`.
+        if (bindValue) bindValue->set_if_different(std::wstring());
+        return;
+    }
+    // A range is written "from .. to"; a single date is just the date.
+    std::wstring fromText = s, toText;
+    const size_t sep = s.find(L" .. ");
+    if (sep != std::wstring::npos) {
+        fromText = s.substr(0, sep);
+        toText = s.substr(sep + 4);
+    }
+    const SYSTEMTIME from = detail::ParseSystemTime(fromText);
+    if (from.wYear == 0) return;   // unparseable: leave the selection alone
+    const SYSTEMTIME to = toText.empty() ? from : detail::ParseSystemTime(toText);
+    value = from;
+    valueEnd = to.wYear ? to : from;
+    // The CONTROL is updated FIRST.
+    //
+    // The write-back used to come first, and it read the selection back
+    // OUT of the control (`GetSelectionText()`) — so the model received
+    // the selection the control had BEFORE the call, not the one that
+    // was just requested. Worse, that stale value was DIFFERENT from the
+    // model's, so the model fired its watcher, which called
+    // `SetSelectionText()` again — and the re-entrant call overwrote
+    // `value` with the stale date. The control then got the stale date
+    // too.
+    //
+    // Measured: `SetSelectionText("2024-06-15")` left BOTH the model and
+    // the control on TODAY.
+    if (hwnd) {
+        if (multiSelect) {
+            SYSTEMTIME r[2] = { value, valueEnd };
+            ::SendMessageW(hwnd, MCM_SETSELRANGE, 0, (LPARAM)r);
+        } else {
+            ::SendMessageW(hwnd, MCM_SETCURSEL, 0, (LPARAM)&value);
+        }
+    }
+    // The model follows a programmatic change too — a bound model OWNS
+    // the selection, so a change made in code has to reach it. The same
+    // rule as `Slider::SetValue`.
+    //
+    // The text is built from the MODEL's value, not from a read-back of
+    // the control: the model is what was just set, and reading the
+    // control back here would re-introduce the ordering bug above.
+    if (bindValue) bindValue->set_if_different(SelectionTextFromModel());
+}
 inline void MonthCalendar_::OnCreate(HWND parent, HINSTANCE hi) {
-    DWORD style = WS_CHILD | WS_VISIBLE | MCS_NOTODAY;
+    // WS_TABSTOP — the calendar is a tab stop. The standard control classes
+    // do NOT add the bit themselves, and a window that is not a dialog has
+    // no tab order of its own, so without it Tab skips the calendar.
+    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | MCS_NOTODAY;
     if (multiSelect) style |= MCS_MULTISELECT;
     hwnd = CreateWindowDip(0, MONTHCAL_CLASS, nullptr, style, bounds_, parent, hi);
     ApplyRange();
+    // The day of week and "today" are MODEL state, so a rebuilt control
+    // gets them back — a fresh calendar starts with the system's default
+    // day and with the real today.
+    ApplyModelFields();
     // Apply the initial selection.
     //
     // `value` is a documented field (it exists in Options and as a public
@@ -16613,6 +23163,25 @@ inline void MonthCalendar_::OnSync() {
                                         cur[1].wDay == rangeMax.wDay));
         if (!same) ApplyRange();
     }
+    // Mirror the model's day-of-week and "today" into the control.
+    //
+    // Both are MODEL state, so they have to be re-applied after a
+    // REBUILD — a fresh calendar starts with the system's default day of
+    // week and with the real today. The comparison against the control
+    // keeps the sync pass idempotent.
+    {
+        const bool wantDow = firstDayOfWeek >= 0;
+        const int haveDow = (int)(::SendMessageW(hwnd, MCM_GETFIRSTDAYOFWEEK, 0, 0) & 0xFFFF);
+        const bool dowSame = !wantDow || (haveDow == firstDayOfWeek);
+        bool todaySame = true;
+        if (hasToday) {
+            SYSTEMTIME cur{};
+            ::SendMessageW(hwnd, MCM_GETTODAY, 0, (LPARAM)&cur);
+            todaySame = (cur.wYear == today.wYear && cur.wMonth == today.wMonth &&
+                         cur.wDay == today.wDay);
+        }
+        if (!dowSame || !todaySame) ApplyModelFields();
+    }
     // Mirror the model's `value` into the control, but only when it
     // actually DIFFERS.
     //
@@ -16663,12 +23232,20 @@ inline LRESULT MonthCalendar_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [
             // MonthCal_GetCurSel is ignored on a multi-select calendar, so
             // using it there would leave `value` zeroed out — the model
             // would lose the very selection the user just made.
-            SYSTEMTIME from{}, to{};
-            GetSelection(from, to);
-            value = from;
-            valueEnd = to;
-            SelectEvent ev; ev.sender = this; ev.index = 0; onSelect.emit(ev);
-            return 0;
+              SYSTEMTIME from{}, to{};
+              GetSelection(from, to);
+              value = from;
+              valueEnd = to;
+              // The user picked a date: the model follows.
+              //
+              // The text is built from the MODEL's value — which was just
+              // read from the control — rather than from a second read-back
+              // of the control. The two agree, but building it from the
+              // model keeps the write-back and the query on one source of
+              // truth.
+              if (bindValue) bindValue->set_if_different(SelectionTextFromModel());
+              SelectEvent ev; ev.sender = this; ev.index = 0; onSelect.emit(ev);
+              return 0;
         }
     }
     return 1;
@@ -16914,8 +23491,10 @@ inline void Toolbar_::OnSync() {
         const DWORD curStyle = detail::WindowStyle(hwnd);
         const bool hasList = (curStyle & TBSTYLE_LIST) != 0;
         if (hasList != textRightOfIcon) {
-            detail::ApplyStyleBits(hwnd, TBSTYLE_LIST,
-                                    textRightOfIcon ? TBSTYLE_LIST : 0);
+            // TBSTYLE_LIST changes how the button row is DRAWN, so the
+            // frame is recomputed.
+            detail::ApplyStyleBitsFrame(hwnd, TBSTYLE_LIST,
+                                         textRightOfIcon ? TBSTYLE_LIST : 0);
             // The existing buttons keep the OLD layout, so they have to
             // be rebuilt for the new style to show.
             RebuildButtons();
@@ -16936,12 +23515,12 @@ inline void Toolbar_::OnSync() {
     // the SDK's OWN mutators (InsertButton / RemoveButton / the state
     // setters) already update the native row and the model together;
     // without the snapshot, every layout would rebuild the row.
-    {
-        const std::vector<ButtonSignature> sig = Signature();
-        if (sig != buttonsPushed_) {
-            RebuildButtons();
-            buttonsPushed_ = sig;
-        }
+    //
+    // The comparison walks the model and the stored signature side by
+    // side, so an unchanged toolbar costs no allocation at all.
+    if (!MatchesSignature(buttonsPushed_)) {
+        RebuildButtons();
+        buttonsPushed_ = Signature();
     }
     // TB_AUTOSIZE re-lays-out the toolbar's buttons to fit the new
     // bounds. Without this, after a window resize the toolbar keeps
@@ -17029,7 +23608,36 @@ inline void Statusbar_::OnCreate(HWND parent, HINSTANCE hi) {
 inline void Statusbar_::SyncParts() {
     if (!hwnd) return;
     const int n = (int)parts.size();
-    if (n <= 0) return;
+    // An EMPTY model is a real state, not "nothing to do": the caller
+    // cleared `parts` to say "this bar has no parts any more", and the
+    // native control still showed the boundaries and the texts it had.
+    //
+    // `parts` is a PUBLIC vector, so replacing it with an empty one is
+    // the natural way to clear the bar — and the early return that used
+    // to be here made the model and the screen disagree about what the
+    // bar contained (DESIGN.md §3.6: whatever the model says, the
+    // control has to show).
+    //
+    // "No parts" is not directly representable: Win32's status bar
+    // ALWAYS has at least one part, and SB_SETPARTS with a count of
+    // zero is silently IGNORED (measured — the control kept reporting
+    // three parts after the call). So the empty model is expressed as a
+    // single part with no text, which is what a freshly created status
+    // bar looks like anyway (measured: SB_GETPARTS answers 1).
+    if (n <= 0) {
+        int edge = -1;
+        ::SendMessageW(hwnd, SB_SETPARTS, 1, (LPARAM)&edge);
+        // The single remaining part has to be blank — the old texts
+        // belonged to parts that no longer exist.
+        ::SendMessageW(hwnd, SB_SETTEXT, 0, (LPARAM)L"");
+        ::SendMessageW(hwnd, SB_SETICON, 0, (LPARAM)nullptr);
+        partsApplied_.clear();
+        partsCountApplied_ = 1;
+        partsWidthApplied_ = -1;
+        partsPrevEdges_.clear();
+        partsEdges_.clear();
+        return;
+    }
 
     // SB_SETPARTS expects physical pixels, not user DIPs.
     // bounds_.w and parts[i].width are in user DIPs and need DPI scaling
@@ -17056,7 +23664,14 @@ inline void Statusbar_::SyncParts() {
     // rest of the bar".
     const double s = detail::Scale();
     const int wPx = (int)std::lround(bounds_.w * s);
-    std::vector<int> pp(n + 1);
+    // The boundary buffer is REUSED: the array is built on every sync pass
+    // and the old code threw it away, so a status bar cost one heap
+    // allocation per layout for nothing.
+    //
+    // The PREVIOUS boundaries are kept in `partsPrevEdges_` so the
+    // comparison against them survives the rebuild of the buffer.
+    std::vector<int>& pp = partsEdges_;
+    pp.assign((size_t)n + 1, 0);
     // The right edge is built in DIPs and converted ONCE, instead of converting
     // each part's width and adding up the results.
     //
@@ -17094,20 +23709,59 @@ inline void Statusbar_::SyncParts() {
         pp[i] = edge;
     }
     pp[n] = -1;   // the right edge of the whole bar
-    ::SendMessageW(hwnd, SB_SETPARTS, (WPARAM)n, (LPARAM)pp.data());
+    // SB_SETPARTS is a message round trip that re-lays-out the whole bar,
+    // so it is only sent when the boundaries actually CHANGED.
+    //
+    // The cache is the boundary array itself: the PREVIOUS boundaries are
+    // kept in `partsPrevEdges_`, so the comparison is a vector compare
+    // against the array that was last pushed. The bar's WIDTH is part of
+    // the key, because the auto-sized parts are resolved against it.
+    bool edgesChanged = (partsCountApplied_ != n) || (partsWidthApplied_ != wPx);
+    if (!edgesChanged) {
+        edgesChanged = (partsPrevEdges_ != pp);
+    }
+    if (edgesChanged) {
+        ::SendMessageW(hwnd, SB_SETPARTS, (WPARAM)n, (LPARAM)pp.data());
+        partsCountApplied_ = n;
+        partsWidthApplied_ = wPx;
+        partsPrevEdges_ = pp;
+    }
 
     // Push the part text too — user code that mutates parts[i].text after
     // construction (the common case) needs its edits to reach the HWND.
+    //
+    // The push is CACHED per part: SB_SETTEXT and SB_SETICON are message
+    // round trips, and a status bar with four parts paid eight of them per
+    // sync pass for a bar that had not changed.
+    if ((int)partsApplied_.size() != n) {
+        partsApplied_.assign((size_t)n, PartApplied{});
+    }
     for (int i = 0; i < n; ++i) {
-        ::SendMessageW(hwnd, SB_SETTEXT, (WPARAM)i, (LPARAM)parts[i].text.c_str());
-        // The icon is pushed every time, including the "no icon" case.
+        PartApplied& ap = partsApplied_[(size_t)i];
+        const bool first = !ap.valid;
+        // The TEXT is only re-sent when it changed. SB_SETTEXT with the
+        // same string is not free — it invalidates the part's ink
+        // rectangle and repaints it.
+        if (first || ap.text != parts[i].text) {
+            ::SendMessageW(hwnd, SB_SETTEXT, (WPARAM)i, (LPARAM)parts[i].text.c_str());
+            ap.text = parts[i].text;
+        }
+        // The ICON is pushed every time, including the "no icon" case.
         // SB_SETICON with a null handle REMOVES the icon, so skipping the
         // call when the model says "no icon" would leave the previous
         // icon on screen — the model and the control would disagree.
-        HICON hi = (parts[i].icon == StockIcon::None)
-            ? nullptr
-            : detail::StockIconHandle(parts[i].icon);
-        ::SendMessageW(hwnd, SB_SETICON, (WPARAM)i, (LPARAM)hi);
+        //
+        // So the push is guarded on the icon CHANGING: the "no icon" case
+        // is a real state that has to be pushed once, and then it does not
+        // have to be pushed again.
+        if (first || ap.icon != parts[i].icon) {
+            HICON hi = (parts[i].icon == StockIcon::None)
+                ? nullptr
+                : detail::StockIconHandle(parts[i].icon);
+            ::SendMessageW(hwnd, SB_SETICON, (WPARAM)i, (LPARAM)hi);
+            ap.icon = parts[i].icon;
+        }
+        ap.valid = true;
     }
 }
 inline void Statusbar_::OnSync() {
@@ -17142,7 +23796,13 @@ inline void Rebar_::OnCreate(HWND parent, HINSTANCE hi) {
     // overlay at the top of the window, sized by fixedHeight or by the
     // 56-DIP default — so the native control must keep the height it is
     // given instead of overriding it.
-    hwnd = CreateWindowDip(0, REBARCLASSNAMEW, nullptr,
+    // WS_EX_CONTROLPARENT — the rebar MANAGES the tab traversal of the
+    // widgets inside its bands.
+    //
+    // GetNextDlgTabItem() only descends into a child that carries the
+    // bit, so without it the controls inside a band were invisible to the
+    // Tab traversal: the Tab key jumped over the whole rebar.
+    hwnd = CreateWindowDip(WS_EX_CONTROLPARENT, REBARCLASSNAMEW, nullptr,
         WS_CHILD | WS_VISIBLE | CCS_TOP | CCS_NODIVIDER, bounds_, parent, hi);
     detail::UseModernVisualStyle(hwnd);
     // The rebar owns its band children, so it has to answer the
@@ -17192,10 +23852,15 @@ inline void Rebar_::OnCreate(HWND parent, HINSTANCE hi) {
 // identity, so changing a band's width does not throw the band away.
 inline void Rebar_::SyncBands() {
     if (!hwnd) return;
-    const std::vector<BandSignature> sig = Signature();
     const int nativeCount = (int)::SendMessageW(hwnd, RB_GETBANDCOUNT, 0, 0);
     // Nothing to do when the model and the native control agree.
-    if (sig == bandsPushed_ && nativeCount == (int)bands.size()) return;
+    //
+    // The comparison walks the model and the stored signature side by
+    // side, so an unchanged rebar costs no allocation at all. The
+    // signature is only BUILT when something actually changed — the
+    // diff below needs it, the common case does not.
+    if (MatchesSignature(bandsPushed_) && nativeCount == (int)bands.size()) return;
+    const std::vector<BandSignature> sig = Signature();
 
     // The native band count is the starting point. It can be larger than
     // the model's band count (a band was removed) or smaller (a band was
@@ -17450,7 +24115,13 @@ inline Size Pager_::OnMeasure(Size available) {
 // OnArrange is defined further down (after OnCreate) so that the
 // content-aware measure/arrange logic isn't split across two places.
 inline void Pager_::OnCreate(HWND parent, HINSTANCE hi) {
-    hwnd = CreateWindowDip(0, WC_PAGESCROLLERW, nullptr,
+    // WS_EX_CONTROLPARENT — the pager MANAGES the tab traversal of the
+    // widgets inside its content.
+    //
+    // GetNextDlgTabItem() only descends into a child that carries the
+    // bit, so without it the controls in the pager's content were
+    // invisible to the Tab traversal: the Tab key jumped over the pager.
+    hwnd = CreateWindowDip(WS_EX_CONTROLPARENT, WC_PAGESCROLLERW, nullptr,
         WS_CHILD | WS_VISIBLE | (horizontal ? PGS_HORZ : PGS_VERT), bounds_, parent, hi);
     // The pager owns its content, so it has to answer the WM_CTLCOLOR*
     // messages they send it.
@@ -17518,6 +24189,14 @@ inline void Pager_::SendPagerPos() {
     pos.pos.y    = 0;
     pos.cx       = std::max(cw, cwContent);
     pos.cy       = std::max(ch, chContent);
+    // The message is only sent when the answer would DIFFER.
+    //
+    // PGM_SETPOS is a message round trip that makes the pager re-position
+    // and re-reveal its children, so re-sending an identical position on
+    // every sync pass is pure waste — and it was sent on every pass.
+    if (pos.cx == pagerPosCx_ && pos.cy == pagerPosCy_) return;
+    pagerPosCx_ = pos.cx;
+    pagerPosCy_ = pos.cy;
     ::SendMessageW(hwnd, PGM_SETPOS, 0, (LPARAM)&pos);
 }
 // Pager's content widgets need to be measured/arranged inside the
@@ -17563,6 +24242,13 @@ inline void Pager_::OnSync() {
                                             if (!content) return;
                                             detail::WalkDeep(content.get(), [](Widget& cw) {
                                                 cw.hwnd = nullptr;
+                                                // The child's native window died
+                                                // with the pager's, so its
+                                                // position cache describes a
+                                                // window that no longer exists.
+                                                // The new one has to be pushed
+                                                // in full.
+                                                cw.posAppliedValid_ = false;
                                             });
                                         })) {
                 return;    // OnCreate rebuilt the content subtree
@@ -17649,6 +24335,10 @@ inline void Animate_::OnSync() {
     // start when a clip is opened, but it does not start a clip that is
     // already open. So the play/stop call has to follow the style change.
     if (autoPlay != playingApplied_) {
+        // ACS_AUTOPLAY is pure BEHAVIOUR: it tells the control to start
+        // when a clip is opened. It does not change how the control is
+        // drawn, and it takes effect from the style word alone (the
+        // play/stop call below is what actually starts it).
         detail::ApplyStyleBits(hwnd, ACS_AUTOPLAY, autoPlay ? ACS_AUTOPLAY : 0);
         if (autoPlay) Animate_Play(hwnd, 0, -1, -1);
         else          Animate_Stop(hwnd);
@@ -17698,7 +24388,10 @@ inline void RichEdit_::OnCreate(HWND parent, HINSTANCE hi) {
         }
 #endif
     }
-    DWORD style = WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | ES_NOHIDESEL;
+    // WS_TABSTOP — the field is a tab stop. The standard control classes do
+    // NOT add the bit themselves, and a window that is not a dialog has no
+    // tab order of its own, so without it Tab skips the rich field.
+    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | ES_NOHIDESEL;
     if (readOnly) style |= ES_READONLY;
 hwnd = CreateWindowDip(WS_EX_CLIENTEDGE, cls, text.c_str(), style, bounds_, parent, hi);
 // Formatting runs are applied in OnSync, not here. At OnCreate time
@@ -17728,7 +24421,7 @@ inline void RichEdit_::OnSync() {
     // keyed on the text length, so a changed text invalidates the cache
     // and the runs are re-applied onto the new content.
     if (!applyingModel) {
-        if (detail::WindowCaption(hwnd) != text) SetWindowTextW(hwnd, text.c_str());
+        if (detail::CaptionNeedsUpdate(hwnd, text)) SetWindowTextW(hwnd, text.c_str());
     }
     // `readOnly` is part of the model too. ES_READONLY is a creation-time
     // style bit that cannot be flipped with SetWindowLong, but
@@ -17754,14 +24447,30 @@ inline void RichEdit_::OnSync() {
     //     `runs` was a write-only field;
     //   * the text changed — the user edited the control in place, which
     //     bumps `text` (and its length) without touching `runs`.
+    //
+    // An EMPTY run list is a FORMATTING CHANGE, not "no formatting to
+    // apply": the caller cleared the runs to say "this text is plain now",
+    // and the control has to be reset to the default format. The old
+    // condition carried a `!runs.empty()` clause, so an emptied run list
+    // skipped the whole block and the old bold / underline stayed on
+    // screen — and `runsPushed_` was never advanced, so the SDK never
+    // converged (every later pass still saw "the model changed").
+    //
+    // Measured before the fix:
+    //
+    //     runs = { bold 0..5 }   -> native bold = 1
+    //     runs.clear()           -> native bold = 1   (still bold!)
+    //
     bool mustApplyRuns = bounds_.w > 0 && bounds_.h > 0
-        && !runs.empty()
         && (runs != runsPushed_ || runsAppliedForTextLen_ != text.size() || !runsApplied_);
     if (mustApplyRuns) {
         // Clear the formatting of the whole text first, so the new runs are
         // applied onto a clean base. Without this a run that shrank or lost
         // its attributes would keep the old ones (a bold run that is now
         // plain would stay bold).
+        //
+        // This also handles the emptied-run-list case on its own: there are
+        // no runs to apply, so the clearing pass IS the whole update.
         if (runs != runsPushed_ && runsApplied_) {
             CHARRANGE whole{ 0, (LONG)text.size() };
             ::SendMessageW(hwnd, EM_EXSETSEL, 0, (LPARAM)&whole);
@@ -17839,7 +24548,7 @@ inline LRESULT RichEdit_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM
             // the start of the field after every keystroke.
             if (bindText) {
                 applyingModel = true;
-                bindText->set(text);
+                bindText->set_if_different(text);
                 applyingModel = false;
             }
             { ChangeEvent ev; ev.sender = this; onChange.emit(ev); }
@@ -17890,6 +24599,15 @@ void MenuBar_::RebuildMenu() {
     for (size_t i = 0; i < menus.size(); ++i) {
         HMENU hSub = CreatePopupMenu();
         for (size_t j = 0; j < menus[i].items.size(); ++j) {
+            const MenuItem& item = menus[i].items[j];
+            // A separator is a rule, not a command. It has no id and no
+            // text, so it is appended with MF_SEPARATOR and nothing
+            // else. It is also never disabled — a greyed-out separator
+            // is not a thing.
+            if (item.separator) {
+                AppendMenuW(hSub, MF_SEPARATOR, 0, nullptr);
+                continue;
+            }
             // kindId returns -1 for an item outside the addressable id
             // space. Appending it with that id would create an item whose
             // command never matches anything the dispatcher knows, so the
@@ -17904,7 +24622,24 @@ void MenuBar_::RebuildMenu() {
                 DbgLog(b);
                 continue;
             }
-            AppendMenuW(hSub, MF_STRING, (UINT)id, menus[i].items[j].text.c_str());
+            // The item's state: the check mark, the radio dot and the
+            // greyed-out look are all flags on the AppendMenu call.
+            UINT flags = MF_STRING;
+            if (item.checked) {
+                flags |= MF_CHECKED;
+            }
+            // The radio mark is a property of the ITEM, not of its
+            // checked state: an unchecked radio item still shows the
+            // round "radio bullet" placeholder, so the user can see that
+            // the item belongs to a radio group.
+            //
+            // Putting MFT_RADIOCHECK behind the `checked` test made an
+            // unchecked radio item look like an ordinary command — the
+            // row showed a plain label with no bullet at all, and the
+            // group was invisible until something in it was picked.
+            if (item.radio) flags |= MFT_RADIOCHECK;
+            if (item.disabled) flags |= MF_GRAYED | MF_DISABLED;
+            AppendMenuW(hSub, flags, (UINT)id, item.text.c_str());
         }
         AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hSub, menus[i].text.c_str());
     }
@@ -17925,10 +24660,14 @@ inline void MenuBar_::OnSync() {
     // item SIGNALS are not compared: the handler lives in the caller's
     // own closure, and the dispatch is by id, so the connection does not
     // depend on the native menu object.
-    const MenuSignature sig = Signature();
-    if (sig == menuSignature_) return;
+    //
+    // The comparison walks the model and the stored signature side by
+    // side (MatchesSignature) rather than building a fresh signature:
+    // the building version allocated a vector of vectors of `wstring` on
+    // EVERY layout pass and threw it away.
+    if (MatchesSignature(menuSignature_)) return;
     RebuildMenu();
-    menuSignature_ = sig;
+    menuSignature_ = Signature();
 }
 
 // A handful of widgets declare OnWin32Message in gui.hpp without a

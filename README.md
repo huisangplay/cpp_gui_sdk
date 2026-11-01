@@ -84,7 +84,7 @@ gui::Image img{ gui::Image::Options{
 | `Grid` | CSS-Grid-inspired table | No |
 | `GroupBox` | Framed group with a title | Yes |
 | `ScrollView` | Scrollable viewport with a real scrollbar | No |
-| `Label` | Static text (supports `<a href>` link markup) | Yes |
+| `Label` | Static text (supports `<a href>` link markup; `wrap = true` breaks it across lines) | Yes |
 | `Button` | Push button | Yes |
 | `Edit` | Single-line text input | Yes |
 | `RichEdit` | Multi-line rich text input | Yes |
@@ -124,9 +124,273 @@ edit.bindText = &name;                    // native -> model
 edit.watch(&name, [](const std::wstring& v){ /* model -> native */ });
 ```
 
+A widget can also be **bound in the expression that builds it** — the
+`Options` struct takes the model directly:
+
+```cpp
+gui::Observable<std::wstring> name{ L"world" };
+v->Add(Label{ Label::Options{ .text = L"ignored", .bindText = &name } });
+v->Add(Edit{  Edit::Options{  .bindText = &name } });
+```
+
+The model's value **wins** over the literal in the options: once a widget
+is bound, its content belongs to the model. The binding is established
+by the constructor, so the widget shows the model's current value from
+the moment it exists — there is no window in which it shows the stale
+literal.
+
+Every widget that can show a model carries the same pointer member, so
+the same code works for all of them:
+
+| Widget | Member | Model type | Value |
+|---|---|---|---|
+| `Label` | `bindText` | `Observable<std::wstring>` | the caption |
+| `Button` | `bindText` | `Observable<std::wstring>` | the caption |
+| `Edit` | `bindText` | `Observable<std::wstring>` | the text |
+| `RichEdit` | `bindText` | `Observable<std::wstring>` | the text |
+| `ComboBox` | `bindText` | `Observable<std::wstring>` | the selected item's text |
+| `Checkbox` | `bindValue` | `Observable<bool>` | the checked state |
+| `Radio` | `bindValue` | `Observable<bool>` | the checked state |
+| `Slider` | `bindValue` | `Observable<int>` | the position |
+| `Scrollbar` | `bindValue` | `Observable<int>` | the position |
+| `Progress` | `bindValue` | `Observable<int>` | the value |
+| `ListBox` | `bindValue` | `Observable<int>` | the selected index |
+| `ListView` | `bindValue` | `Observable<int>` | the selected row index |
+| `TabControl` | `bindValue` | `Observable<int>` | the selected tab index |
+| `TreeView` | `bindValue` | `Observable<std::wstring>` | the selected node's **path** |
+| `DateTime` | `bindValue` | `Observable<std::wstring>` | the date, `"2026-10-30"` |
+| `MonthCalendar` | `bindValue` | `Observable<std::wstring>` | the date, `"2026-10-30"` |
+| `Hotkey` | `bindValue` | `Observable<std::wstring>` | the combo, `"Ctrl+Shift+S"` |
+| `IpAddress` | `bindValue` | `Observable<std::wstring>` | the address, `"192.168.0.1"` |
+
+`Label` is a read-only mirror — it shows the model and never writes back,
+because it has no user input. Every other widget is two-way: the widget
+writes the user's edit back into the model.
+
+**A change made in code writes back too.** A bound model owns the value,
+so whoever changes it has to say so — including the app itself:
+
+```cpp
+slider->SetValue(42);      // the bound Observable<int> becomes 42
+checkbox->SetChecked(true);
+listBox->SetSelectedIndex(2);
+```
+
+This used to hold for `Progress` only. The other value-bearing widgets
+wrote to the control and left the model stale, so the two disagreed the
+moment the app moved a widget itself. Now every one of them follows the
+same rule, and the write-back uses `set_if_different` — a setter call
+that does not actually move the value notifies nobody.
+
+#### Values that are not plain text
+
+Four widgets carry a value whose natural type is a Windows type — a
+`SYSTEMTIME`, four bytes, a modifier word plus a virtual key. They bind
+to a `std::wstring` instead, and the SDK owns the text format so that
+every such widget speaks the **same** format:
+
+| Widget | Text form | Empty means |
+|---|---|---|
+| `DateTime` (date) | `"2026-10-30"` | no date |
+| `DateTime` (date & time) | `"2026-10-30 15:04"` | no date |
+| `DateTime` (time only) | `"15:04"` | no time |
+| `MonthCalendar` | `"2026-10-30"`, or `"2026-10-30 .. 2026-11-05"` for a range | no selection |
+| `Hotkey` | `"Ctrl+Shift+S"` | no hotkey |
+| `IpAddress` | `"192.168.0.1"` | — |
+
+The hotkey's modifiers always appear in the same order (Ctrl, Alt,
+Shift, Win), so the same combo always produces the same string.
+
+Parsing is strict — the whole string has to be consumed. The IP parser
+used `swscanf`, which reports success for the four conversions it managed
+and ignores the rest, so `"1.2.3.4x"` and `"1.2.3.4.5"` were both
+accepted with the tail silently dropped. It now rejects both.
+
+The hotkey parser is strict the same way, and it agrees with the
+formatter in both directions:
+
+- `"F1abc"` is rejected. The suffix used to be read with `_wtoi`, which
+  stops at the first non-digit, so `"F1abc"` parsed as F1 — a malformed
+  hotkey was silently accepted as a different, valid one.
+- `"F1"` … `"F24"` all parse. The old limit was F18, but the formatter
+  spells the whole `F1`–`F24` range, so a hotkey the formatter produced
+  could not be parsed back.
+- A key the formatter cannot spell is written as `"0x1D"`, and that form
+  parses back. Without it a hotkey could be formatted but never parsed,
+  and the model rewrote the text to something the parser rejected.
+
+#### `TreeView` binds a path, not an index
+
+A tree node's DFS index changes whenever a sibling is added or removed.
+A **path** — the node's labels joined with `/`, e.g. `"Documents/report.docx"` —
+does not. So `TreeView` binds the path, and a tree bound that way survives
+a change to its shape.
+
+#### A selection that waits for its items
+
+`ListBox`, `ListView` and `TabControl` bind an **index**, and an index can
+only mean something once the items exist. If the model says "row 2" before
+the rows are there, the selection is **deferred** and applied as soon as
+they arrive — it is not lost.
+
+A **stale** index is a different thing: the item list is public, so the app
+can replace it wholesale and leave the model pointing at a row that is no
+longer there. The sync pass clamps that to "no selection" on both sides —
+pushing it into the control would highlight an arbitrary row. (A **bound**
+model keeps its index: that is the deferral above, and the rows are
+expected to come back.)
+
+`SetSelectedIndex(-1)` clears the selection on every selection-bearing
+widget. On `TabControl` it used to be a no-op — the guard was
+`if (i >= 0 && i < tabs.size())`, so `-1` was skipped and the old tab
+stayed selected. The sync pass then clamped `-1` back up to `0`, undoing
+the clear a second time. Both halves are fixed: the model says `-1`, every
+tab body is hidden, and the native strip stays where it is — Win32's tab
+strip has no "nothing selected" state.
+
+A cleared tab control stays cleared. Two other paths used to force it
+back to the first tab: rebuilding the strip (any title change, or adding
+a tab) and removing a tab. Both now leave a `-1` alone, because `-1` is a
+real state and not an error.
+
+#### Changing a collection moves the selection, so the model follows
+
+`ListBox`, `ListView` and `ComboBox` can have their items added, inserted
+or removed at runtime. Those operations **move the selected index**, and
+the bound model moves with it:
+
+```cpp
+lb->SetSelectedIndex(2);        // the model becomes 2
+lb->InsertItem(0, L"new");      // the selection slides to 3
+// the model becomes 3 too
+```
+
+This used to leave the model at the old index, so the next sync pushed
+it back and undid the caller's change. `ComboBox` binds the selected
+item's **text**, so its model follows the item that is now selected.
+
+`ListView` also re-derives the bound path when a node is removed, so the
+model never names a node that is gone.
+
+`TabControl` follows the same rule: removing a tab renumbers the later
+ones, so the bound selection moves with them — and inserting a tab into a
+**cleared** tab control (`-1`, "no tab is selected") leaves it cleared
+rather than silently selecting the new tab.
+
+#### A range change that clamps the position moves the model
+
+`Slider`, `Progress` and `Scrollbar` clamp their position when the range
+changes. That clamp is a change to the value, so the bound model moves
+with it:
+
+```cpp
+Observable<int> model(50);
+slider->bind(&model);
+slider->SetRange(0, 10);   // 50 is out of the new range
+// model becomes 10 — the same position the control shows
+```
+
+Without this the model kept the out-of-range value and the next sync
+pushed it back, and the control rejected it — the two disagreed for good.
+
+A range change that does **not** move the position stays silent: no
+watcher is called.
+
+`Scrollbar` clamps to the **reachable** maximum (`maxValue - page`), not
+to `maxValue` — the content is `maxValue` units tall and `page` of them
+are on screen.
+
+`DateTimePicker::Clear()` follows the same rule: clearing empties the
+bound model, so the next sync does not write the old date straight back.
+
 `Widget::watch()` holds a `std::weak_ptr` to the observable's watcher
 table, so an observable that is destroyed first makes the binding's unbind
 a harmless no-op instead of a use-after-free.
+
+#### A radio group is one radio
+
+`Radio` widgets that sit next to each other form a group, and a group
+has exactly one selected radio. The rule holds whichever way the
+selection moves:
+
+```cpp
+a->SetChecked(true);
+b->SetChecked(true);    // b wins; a is cleared
+```
+
+Clearing a radio clears its **model** too, so a bound radio never leaves
+the model claiming a selection the screen does not show. This is the one
+place where the SDK clears a widget the app did not touch — that is what
+a group means.
+
+Two independent groups on one form stay independent: a radio with
+`groupStart` starts a new group, and the group runs until the next one.
+
+The group is found through the **widget tree**, so it works before the
+window exists — which matters, because the SDK builds and binds the
+radios before the window is shown. (Finding the group through the native
+child windows alone did not work at that point, and the whole group ended
+up selected.)
+
+The **native** grouping follows the same rule, so the screen and the model
+always agree about which radios are in one group. Win32 groups radio
+buttons by the `WS_GROUP` style bit, and the SDK puts that bit on the
+**model's** group start — the first radio of the run when no earlier radio
+carries `groupStart`. Putting it only on the radios that declare
+`groupStart` left the first group unbounded, and Win32 then put the first
+radio into the *last* group's bucket: the model said two groups while the
+screen said one, so clicking one radio cleared a radio the model still
+claimed was selected.
+
+`groupStart` can be changed at runtime, and the native grouping follows:
+call `app.RequestSync(root)` (the sync pass — `RequestLayout` only
+measures and arranges) and the `WS_GROUP` bits are reapplied. Win32
+honours a runtime change of the bit, so no re-creation is needed.
+
+Style bits that are changed at runtime are split into two kinds, because
+they are not equally expensive to apply:
+
+- **behaviour** bits change how a control *responds* — `ES_NUMBER`,
+  `ES_UPPERCASE`, `ES_WANTRETURN`, `BS_AUTO3STATE`, `WS_GROUP`,
+  `WS_TABSTOP`, `ACS_AUTOPLAY`. They take effect from the style word
+  alone, so the SDK applies them without recomputing the non-client
+  layout.
+- **appearance** bits change how a control *draws* — the caption's
+  alignment, `TVS_CHECKBOXES`, `BS_LEFTTEXT`, the orientation bits on a
+  scroll bar / progress bar / slider. These do need the non-client layout
+  recomputed, so the SDK pays for it there.
+
+The difference is measurable: recomputing the non-client layout costs
+10–14× a plain style write (measured: 398 µs vs 33 µs on a button, 405 µs
+vs 27 µs on a list view). See DESIGN.md §16.39.
+
+### A layout pass only touches what changed
+
+The cost of a layout pass is dominated by the controls that did **not**
+change — they are the overwhelming majority. The SDK therefore keeps a sync
+pass idempotent:
+
+- the repaint is issued only when something that is **drawn** changed (the
+  caption, the check state, an appearance style bit, or the size) — the
+  invalidate + `UpdateWindow` pair costs ~208 µs, and it used to be paid for
+  every widget on every pass;
+- the `SetWindowPos` is skipped when the pixel rectangle is unchanged — a
+  no-op one still costs ~6.7 µs;
+- reading a caption for comparison does not allocate — the length is
+  compared first, and a short caption is compared in a stack buffer;
+- `EnableWindow`, the tab-page visibility pass, the `ScrollView`'s two
+  windows and the edit control's cue banner are all cached the same way.
+
+Measured on a 16-control tree, one idempotent layout+sync pass:
+
+| Control | Before | After |
+|---|---|---|
+| `Radio` | 214.3 µs | 3.2 µs (**67×**) |
+| `Checkbox` | 156.4 µs | 3.0 µs (**52×**) |
+| `Button` | 220.5 µs | 2.0 µs (**110×**) |
+| `Label` | 90.8 µs | 1.7 µs (**53×**) |
+
+See DESIGN.md §16.40.
 
 `Observable<T>` has **value semantics** for copying and **transfer
 semantics** for moving:
@@ -237,6 +501,44 @@ Containers expose `spacing` and `paddingLeft/Top/Right/Bottom`. A value of
 `-1` means "inherit the application's density"; an explicit value (including
 `0`) always wins.
 
+### Wrapping text
+
+A `Label` does **not** wrap by default. A Win32 `STATIC` control draws its
+string in a single `DrawText` call and clips whatever does not fit, so a
+long caption in a narrow window is simply cut off.
+
+`wrap = true` makes the SDK break the text itself, at word boundaries, and
+push the pre-broken text to the control — a `STATIC` honours an explicit
+`"\r\n"` as a line break:
+
+```cpp
+v->Add(Label{ Label::Options{
+    .text = L"A long caption that will be broken across several lines "
+            L"when the window is narrow enough.",
+    .wrap = true,
+} });
+```
+
+The label's height follows from the width it is given, so the caption
+re-wraps as the window is resized. A `fixedWidth` pins the wrap width:
+
+```cpp
+auto lbl = std::make_unique<Label>(Label::Options{
+    .text = L"Long caption ...", .wrap = true });
+lbl->fixedWidth = 200;   // wraps at 200 DIPs, whatever the window does
+```
+
+The breaking is greedy, the same way CSS wraps by default: as many words
+as fit on each line, then a break. A word longer than the limit is broken
+mid-word, and a `"\r\n"` in the source text is always honoured as a hard
+break.
+
+Because the SDK only breaks the text and leaves the drawing to the native
+control, everything the control already did keeps working — the icon, the
+frame style, the alignment and the hyperlink behaviour. A `link` label is
+the one exception: a `SysLink` interprets its text as HTML, so a link stays
+a single row.
+
 ### Density
 
 ```cpp
@@ -272,6 +574,374 @@ would draw only its glyphs and never erase what was underneath, so
 resizing it (which happens whenever its text changes and the SDK
 re-measures it) left the old glyphs half-erased and holes in the middle
 of the string.
+
+### Widget events
+
+Every widget carries the same event signals, so a handler can be wired
+the same way whatever the control is:
+
+```cpp
+edit.onKeyDown.connect([](const gui::KeyEvent& e){ /* e.vkey */ });
+edit.onChar.connect([](const gui::KeyEvent& e){ /* e.ch */ });
+edit.onKeyUp.connect([](const gui::KeyEvent& e){ /* e.vkey */ });
+edit.onFocus.connect([](const gui::FocusEvent& e){ /* e.focused */ });
+edit.onBlur.connect([](const gui::FocusEvent& e){ /* !e.focused */ });
+edit.onMouseEnter.connect([](const gui::HoverEvent& e){ /* entered */ });
+edit.onMouseLeave.connect([](const gui::HoverEvent& e){ /* left */ });
+```
+
+`onKeyDown` fires for the key going down, `onChar` for the character the
+key produced (with the keyboard layout applied), `onKeyUp` for the key
+coming up. `onFocus` and `onBlur` are the two halves of the focus change
+— `onBlur` reports `focused == false`.
+
+`FocusEvent` also carries `viaTab`: it is true when the focus moved
+because the user pressed `Tab`. The flag is raised on `WM_KEYDOWN(VK_TAB)`
+and consumed by the `WM_SETFOCUS` that follows, so a delayed focus
+transition still reports it correctly.
+
+The mouse-enter / mouse-leave pair needs the control to ask for
+`WM_MOUSELEAVE` explicitly — the system only delivers it to a window
+that called `TrackMouseEvent` with `TME_LEAVE`. The SDK does that on the
+widget's behalf the first time the pointer enters.
+
+### Context menus
+
+`onContextMenu` only *reports* a right-click. The menu itself is a
+model, the same way the menu bar's is:
+
+```cpp
+edit.contextMenu = {
+    gui::MenuItem{ L"Cut",    [](const gui::ClickEvent&){ } },
+    gui::MenuItem{ L"Copy",   [](const gui::ClickEvent&){ } },
+    gui::MenuItem{ L"Paste" },                        // no handler
+    gui::MenuItem{ L"Delete", [](const gui::ClickEvent&){ }, /*checked*/ false },
+};
+```
+
+The SDK builds the native `HMENU` from the model, shows it with
+`TrackPopupMenu` and dispatches the pick back to the item's handler. A
+`MenuItem` can be `checked`, `radio`, `disabled` or a `separator`.
+
+A radio item always carries `MFT_RADIOCHECK`, even when it is *not*
+checked — otherwise an unchecked radio item loses the bullet placeholder
+and the group looks broken.
+
+A menu item's `checked` is part of the **model**, so picking an item moves
+it: the picked item becomes checked, and a picked radio item unchecks the
+other radio items of the same menu. This holds for the menu bar and for a
+context menu alike — both dispatch paths apply the same rule.
+
+`Widget::ShowContextMenu(screenPos)` shows the menu at an explicit
+screen position. The call is **blocking**: it runs a modal loop until
+the user picks an item, and the picked item's handler runs before the
+call returns. It returns the picked item's index, or -1.
+
+### Multi-select list boxes
+```cpp
+auto lb = std::make_unique<gui::ListBox>(gui::ListBox::Options{
+    .items = { L"One", L"Two", L"Three" },
+    .multiSelect = true,
+});
+```
+
+A multi-select list box has **two** positions, and they are different
+questions:
+
+| Member | Model type | Meaning |
+|---|---|---|
+| `bindValue` | `Observable<int>` | the **caret** — where the highlight is |
+| `bindSelection` | `Observable<std::vector<int>>` | the **selected set** — what is ticked |
+
+The two are independent: `bindValue` says where the caret is,
+`bindSelection` says what is selected.
+
+The imperative API mirrors the models:
+
+```cpp
+lb->SetSelectedIndices({ 0, 2, 5 });   // tick three rows
+std::vector<int> sel = lb->GetSelectedIndices();
+```
+
+Indices outside the item list are ignored — a model must never point at
+an item that does not exist.
+
+A multi-select list box ignores `LB_SETCURSEL` — the message returns
+`LB_ERR`. The caret has to be moved with `LB_SETCARETINDEX` instead,
+and the message needs `MAKELPARAM(0, 1)` so the control scrolls the
+caret into view. The SDK does this through `detail::SetListBoxCaret`,
+which picks the right message based on the `LBS_EXTENDEDSEL` style bit.
+
+The same split applies to the **selected set**: `LB_GETSELCOUNT` and
+`LB_GETSEL` are multi-select messages, and a single-select list box
+answers `LB_GETSELCOUNT` with `-1`. So `GetSelectedIndices()` reads the
+one selected item in single-select mode and the whole set in multi-select
+mode — it always answers with the list's real selection, whichever mode
+the control is in.
+
+The set model is a **model** like any other, so it follows the SDK's own
+mutators: inserting a row shifts every later selected index up by one,
+removing a row drops it from the set and shifts the rest down, and
+clearing the list empties the set. Without that the model would keep
+naming rows by their **old** indices — naming the wrong rows entirely.
+
+Every API that changes the selection moves the models with it, because a
+bound model **owns** the selection — the same rule as `Slider::SetValue`:
+
+```cpp
+lb->ClearSelection();   // the caret model goes to -1, the set model empties
+lb->SelectString(L"Ap"); // both models follow the pick
+lb->SelectRange(0, 2);  // both models follow the range
+```
+
+Without that the control and the models disagree, and the next sync pass
+pushes the stale model back — undoing the caller's change. (For example
+`ClearSelection()` used to leave the set model naming the rows that were
+just unticked, and the next sync re-selected them.)
+
+`SelectRange` is the one case with a catch: `LB_SELITEMRANGE` is a
+**multi-select** message, so on a single-select list box it does nothing.
+The models therefore do **not** move there — otherwise they would claim a
+selection the control does not have.
+
+The caret and the set are two different questions in a **multi-select**
+list box, but the same question in a **single-select** one (there is only
+one selected item, and it is the caret item). So `SetSelectedIndex()`:
+
+- in **single-select** mode, sets the set model to `{ caret }` (empty when
+  the caret is -1);
+- in **multi-select** mode, leaves the set model **alone** — moving the
+  caret must not drop the rows the user ticked with Ctrl.
+
+The mode is decided by the control's `LBS_EXTENDEDSEL` **style bit**, not
+by the SDK's `multiSelect` field — the field is set first and the style is
+rewritten on the next sync pass, so the two can briefly disagree.
+
+### A bound value that arrives before its item
+
+A bound value names an *item* — an index for `ListBox` / `ListView` /
+`TabControl`, a text for `ComboBox`. The items may not have arrived yet, so
+the value is **deferred**, not dropped:
+
+```cpp
+Observable<int> pick{ 2 };
+lb->bind(&pick);                   // the model says "row 2"
+lb->AddItem(L"A");                 // ...and the rows arrive later
+lb->AddItem(L"B");
+lb->AddItem(L"C");
+// -> row 2 IS selected, once the row exists
+```
+
+The same holds for a `ComboBox`'s bound **text**:
+
+```cpp
+Observable<std::wstring> pick{ L"Cherry" };
+cb->bind(&pick);                   // the model says "Cherry"
+cb->items = { L"Apple", L"Banana" };
+cb->AddItem(L"Cherry");            // now it IS here
+// -> "Cherry" IS selected
+```
+
+Two things make this work, and both matter:
+
+* the deferred value is applied by the **mutator** as well as by the sync
+  pass. The SDK's own mutators do not trigger a layout pass, so waiting for
+  `OnSync` alone would lose the value;
+* deferring is **not** clearing. A value that names nothing yet leaves the
+  control showing "no selection", but the **model keeps its value** — the
+  item may arrive in a moment. Clearing the model would read "not here yet"
+  as "never mind".
+
+A deferred value is a model→control landing, not a user action, so it does
+not fire `onSelect`.
+
+The same applies to the **selected set** of a multi-select list box — it is
+a second, independent model and it needs its own deferral. Two details
+matter there:
+
+* the write-back of the control's real selection must **not** fire when the
+  request names rows the list does not have *yet*. The control's real
+  selection is empty in that case — not because nothing was asked for, but
+  because the rows have not arrived — and writing that back would clear
+  the model's request;
+* a request is never **partly** applied. Applying the half that exists
+  would show a selection the model did not ask for.
+
+`LBS_EXTENDEDSEL` is a **creation-time** style bit: it decides whether the
+control can express a selected set at all (`LB_GETSELCOUNT` answers -1 and
+`LB_SETSEL` is ignored without it), and it cannot be changed by a style
+rewrite — only by creating the control again. So flipping `multiSelect` at
+runtime rebuilds the list box and restores the selection.
+
+### The "already pushed" snapshot
+
+The collection widgets remember what they last pushed to the native
+control, and the sync pass uses that to decide whether there is anything to
+push. The SDK's own mutators advance that snapshot after pushing their one
+item — but only when the native list really did match the model **before**
+the call.
+
+`items` is a public field, so a caller can replace it wholesale, and that
+replacement does not reach the control until the next layout pass. The
+native list can therefore be stale when a mutator runs, and advancing the
+snapshot blindly would make it **lie** — the snapshot would claim the
+control holds every row while it holds one, and no layout pass would ever
+repair it:
+
+```cpp
+cb->items = { L"Apple", L"Banana" };   // model: 2, control: 0
+cb->AddItem(L"Cherry");               // control: 1
+// the next layout pass pushes EVERYTHING and the list is right again
+```
+
+### Sorted combo boxes
+
+```cpp
+auto cb = std::make_unique<gui::ComboBox>(gui::ComboBox::Options{
+    .items = { L"Zebra", L"Apple" },
+    .sort  = true,
+});
+```
+
+`sort = true` gives the control `CBS_SORT`, so the **drop list** is kept
+sorted by the native control itself.
+
+The model's `items` keeps the caller's order — the control is allowed to
+hold its own sorted copy, the same split `Dir()` uses. `CBS_SORT` is a
+**creation-time** style bit: a style rewrite changes the style *word* but
+not the control's *behaviour* — measured, the drop list stayed unsorted —
+so flipping `sort` at runtime **rebuilds** the combo box.
+
+Because the control holds its own sorted copy, a **native row number** and
+a **model index** are two different numbers. The model's index always
+names an *item*, never a row: picking the third row of the drop list
+puts that item's index in `selectedIndex` and that item's text in the
+bound model. `ModelIndexOfNativeRow` and `NativeRowOfModelIndex` convert
+between the two. `FindString` and `SelectString` are thin wrappers over
+the native messages and answer with a **native row number**.
+
+The SDK's own mutators (`AddItem` / `InsertItem` / `RemoveItem` /
+`Clear`) address the model by index and reach the control through the
+message that keeps the sort intact — `CB_ADDSTRING`, which lets the
+control place the item where its text belongs. `CB_INSERTSTRING` does
+**not** sort: it drops the item at the row it was given, so a sorted
+control would end up unsorted.
+
+A sync pass never re-orders a sorted drop list. The SDK compares a
+sorted control's list as a **set** (the same items, in whatever order the
+control chose) rather than position by position — a positional comparison
+would always fail on a sorted list and rebuild it in the model's order,
+undoing the sort on every layout pass.
+
+`SelectString` selects an item, so the bound text model follows it — a
+bound model owns the selection. With `CBS_SORT` the answer is a **native
+row**, not the model's index, so the model is resolved by text
+(`ModelIndexOfNativeRow`): the row number names the sorted position, and
+the model names the item.
+
+### Tab close buttons
+
+```cpp
+auto tc = std::make_unique<gui::TabControl>(gui::TabControl::Options{
+    .tabs = { L"First", L"Second" },
+    .closeButton = true,
+});
+tc->onTabClose.connect([](const gui::SelectEvent& e){ /* e.index */ });
+```
+
+Windows' own close-button support is **reserved but not implemented**:
+the `TCS_EX_CLOSEBUTTON` bit is accepted and stored, but no `X` is ever
+drawn — a tab strip with the bit set renders pixel for pixel like one
+without it. The bit is also an **extended** style (`TCM_SETEXTENDEDSTYLE`),
+not an ordinary one, so it cannot go into the `WS_*` bits.
+
+The SDK therefore draws the `X` itself, over the tab control's own
+rendering, via `NM_CUSTOMDRAW`. The button is a small square at the
+tab's right edge, and its size comes from the DPI — not from the tab's
+height, because a button as tall as the tab would swallow the tab's
+right half and a click on the tab's text would close it.
+
+Clicking the `X` does **not** move the selection, and does **not** fire
+`onSelect`. A Win32 tab control selects the tab under the pointer as soon
+as the mouse button goes *down*, so the SDK swallows the press when it
+lands on a `X` — otherwise closing the second tab would select it first,
+and an app that removed the closed tab would be left with the selection
+pointing at a tab that is no longer there.
+
+### Keyboard accelerators
+
+Accelerators are a model too:
+
+```cpp
+gui::Application::Accelerator save;
+save.vkey  = 'S';
+save.flags = FCONTROL;      // the Win32 accelerator modifier bits
+save.cmd   = 4001;
+app.accelerators = { save };
+app.RebuildAccelerators();
+```
+
+The native table (`HACCEL`) is rebuilt from the list whenever it
+changes, so shortcuts can be changed at runtime. The message loop asks
+the table first whether a key is an accelerator: if it is, the command
+is dispatched and the key never reaches the focused control — which is
+the whole point, because without the table `Ctrl+S` would type an "s"
+into whatever text field the user was in.
+
+The command id has to fit in **16 bits**: a `WM_COMMAND` carries it in
+the low word of `wParam`, and the native `ACCEL` table stores it in a
+`WORD`. An id above `0xFFFF` is **skipped** (and logged) rather than
+truncated — a truncated id would not merely fail to match, it would
+land on some *other* command's id and fire that one instead.
+
+### Tab navigation
+
+`Tab` moves the focus to the next control, `Shift+Tab` to the previous
+one. The traversal covers the whole window, including the controls
+nested inside a `GroupBox`, a `ScrollView`, a `TabControl` page, a
+`Rebar` band and a `Pager`.
+
+Two rules make that work the way it does in a native application:
+
+- a **radio group is one stop** — `Tab` steps past the whole group, and
+  the arrow keys move between the radios inside it. Only the group's
+  first radio is a stop — the one with `groupStart = true`, or the first
+  radio of the run when no earlier radio starts a group;
+- **hidden and disabled controls are skipped** — so a control on a tab
+  page that is not selected never takes the focus.
+
+`onFocus` / `onBlur` report the move, and `FocusEvent::viaTab` says
+whether it came from the keyboard or from a mouse click.
+
+> A plain top-level window has **no** built-in Tab navigation — that
+> belongs to the dialog manager — so the SDK drives the traversal
+> itself. See DESIGN.md §16.26.
+
+### Timers
+
+```cpp
+auto id = app.StartTimer(500, []{ /* tick */ });       // app-level
+auto id2 = app.StartTimer(500, []{ /* tick */ }, hwnd); // window-level
+app.StopTimer(id);
+```
+
+A timer fires a callback every N milliseconds until it is stopped. A
+timer with no window is an **application** timer: it fires even when no
+window has the focus. Ids are unique and never reused, so a stopped
+timer's id cannot fire a later timer. A widget's timers are stopped
+with the widget.
+
+### Clipboard
+
+```cpp
+gui::Clipboard::SetText(L"hello");
+std::wstring s = gui::Clipboard::GetText();
+bool has = gui::Clipboard::HasText();
+```
+
+`SetText(L"")` **clears** the clipboard: no format is registered and
+`HasText()` reports false. That is what a "cut" with nothing selected
+does, and it is what the platform does too.
 
 ## Build
 
@@ -435,6 +1105,19 @@ run_probes.bat
 | `probe_observable_unbind` | a `Binding` must not write out of bounds when the observable it watches dies first |
 | `probe_watch_uaf` | a `watch()` callback may destroy the observable it is watching without a use-after-free |
 | `probe_signal` | a `Signal::emit` survives a handler that connects or disconnects during the dispatch |
+| `probe_signal_ub` | the callable a `Signal::emit` is running through is not destroyed or moved by a handler that mutates the handler list mid-dispatch |
+| `probe_edit_limit` | `Edit::maxChars` reaches the native control in both directions, and `0` lifts the cap instead of locking the field |
+| `probe_field_scanner2` | a generic scanner over the ordinary controls: every public model field changes the native control when it is assigned |
+| `probe_tab_order` | the Tab key moves the focus between the SDK's controls, descends into a container, and treats a radio group as one stop |
+| `probe_tab_order_containers` | the Tab traversal reaches the controls inside a `GroupBox`, a `ScrollView` and a `TabControl` |
+| `probe_accel_cmd_range` | an accelerator whose command id does not fit in 16 bits is skipped, not silently truncated onto another command's id |
+| `probe_radio_tab_stop` | exactly one radio in a group carries the tab stop — the group's start, for an explicit group, an implicit group and two groups in one parent |
+| `probe_tab_in_textfield` | Tab leaves a single-line text field, and a multi-line field keeps the Tab as an indent |
+| `probe_tab_multiline_order` | the Tab traversal steps over a multi-line text field instead of stopping on it |
+| `probe_datetime_format` | a time-only picker carries `DTS_TIMEFORMAT` and no spin buttons, a date-and-time picker shows both parts, `longFormat` / `kind_` are live, and a clock reaches a time-only control |
+| `probe_datetime_range` | a date-time picker's selectable range lives in the model and survives a control rebuild |
+| `probe_monthcalendar_writeback` | a calendar's programmatic selection reaches both the bound model and the control — the write-back does not report the selection from before the call |
+| `probe_monthcalendar_model_fields` | a calendar's first-day-of-week, its "today" and its bolded dates live in the model and survive a control rebuild; the day-of-week getter returns the day, not the packed flag word |
 | `probe_clickevent` | the `Modifier` constants are the Win32 `MK_*` bits, and a key-state word decodes correctly |
 | `probe_grid_bounds` | a `Grid` cell index outside the grid must not corrupt memory |
 | `probe_listview_sort` | `ListView::SortRows` keeps the selected *row* selected, even with duplicate rows |
@@ -442,6 +1125,37 @@ run_probes.bat
 | `probe_treeview_add` | `TreeView::AddNode` adds the child to the right parent |
 | `probe_menubar` | a `MenuBar` in the content tree receives its commands, and reports a real position and modifier set |
 | `probe_menubar_id_range` | every menu item gets a distinct command id, every id fits the 16 bits a `WM_COMMAND` carries, and none lands in the toolbar's range |
+| `probe_label_wrap` | a wrapping `Label` breaks its text at word boundaries, measures one row per line, and re-wraps when the width changes; every bindable widget records its model in the same member |
+| `probe_radio_group` | a radio group mutexes on a click **and** on a programmatic selection, and the cleared sibling's model follows |
+| `probe_radio_uncreated` | a radio group mutexes before the native window exists — the SDK builds and binds the radios before the window is shown |
+| `probe_hotkey_text` | `FormatHotkey` and `ParseHotkey` are symmetric: F1–F24 round-trip, `F1abc` is rejected, and the `0xNN` fallback parses |
+| `probe_writeback_matrix` | every value-bearing widget writes a programmatic change back to its bound model, and an unchanged value notifies nobody |
+| `probe_range_clamp_model` | a range change that clamps the position moves the bound model too, and a range change that does not stays silent |
+| `probe_tab_clear` | a `TabControl`'s `-1` ("no tab selected") survives a strip rebuild, a tab addition and a tab removal |
+| `probe_tab_selection_model` | removing a tab moves the bound selection with it, and inserting a tab does not steal a cleared selection |
+| `probe_listbox_mutate` | inserting, removing and clearing list items shift the bound selection and the bound text |
+| `probe_tree_remove_model` | deleting a selected tree node updates or clears the bound path |
+| `probe_listview_checkstate` | a `ListView` checkbox column reports and toggles its check state |
+| `probe_treeview_checkstate` | a `TreeView` node's check state is read back from the native state image |
+| `probe_listbox_multiselect` | a multi-select `ListBox` keeps its caret and its selected set apart, and moves the caret with `LB_SETCARETINDEX` |
+| `probe_widget_events` | the keyboard, focus and hover signals fire with the right payloads, and `viaTab` survives a delayed focus change |
+| `probe_menu_features` | a menu item's `checked` / `radio` / `disabled` / `separator` state reaches the native menu, and a context menu reports the pick |
+| `probe_clipboard_timer_accel` | a tab's close button is drawn and hit-tested, a combo box sorts, an empty clipboard clears, an accelerator table dispatches, and a timer stops with its widget |
+| `probe_tab_close_selection` | clicking a tab's close button closes the tab without moving the selection and without firing `onSelect` |
+| `probe_focus_viatab_leak` | the `viaTab` flag does not survive a focus change onto a widget with no focus listener |
+| `probe_menu_checked_sync` | picking a menu bar item moves the model's `checked`, and a picked radio item unchecks its siblings |
+| `probe_contextmenu_checked` | picking a context menu item moves the model's `checked` too — the same rule as the menu bar's |
+| `probe_listbox_singlesel_set` | `SetSelectedIndices` and `GetSelectedIndices` work in single-select mode, and the bound set model follows |
+| `probe_listbox_caret_sync` | in multi-select mode the caret and the ticked rows stay apart, and a sync pass respects both |
+| `probe_combo_sort_index` | with `CBS_SORT` the model's index names the picked *item*, not the native row |
+| `probe_combo_sort_mutators` | with `CBS_SORT` the mutators add and remove the right *item*, not the row that happens to share its index |
+| `probe_combo_sort_sync` | a sync pass leaves a sorted drop list sorted |
+| `probe_combo_sort_sync2` | a mutator's result survives the next sync pass — the sort is not undone |
+| `probe_listbox_setmodel_mutators` | the bound selection *set* follows the row insertions, removals and the clear |
+| `probe_listview_mutator_snapshot` | a row mutator's result survives the next sync pass |
+| `probe_sync_repaint_idempotent` | an unchanged tree paints nothing on a sync pass, and a changed caption, check state, alignment or size does paint |
+| `probe_sync_cache` | an unchanged tree neither repaints nor moves its controls, a changed layout does both, and the caption comparison is correct for a short and a long caption |
+| `probe_sync_bench` | measures an idempotent layout+sync pass (the numbers in DESIGN.md §16.40 come from it) |
 
 The probes are built with `-D_GLIBCXX_ASSERTIONS`, so an out-of-bounds
 `std::vector` access aborts instead of silently corrupting the heap.
@@ -612,8 +1326,10 @@ have been given a real size, so their size has to come from the layout:
 
 ## Known issues / TODO
 
-- [ ] No keyboard navigation between radio groups (Win32 handles this
-      automatically with WS_GROUP but layout may not be optimal).
+- [ ] The arrow keys do not move between radio groups — only within one
+      group, which is Win32's own behaviour for `BS_AUTORADIOBUTTON`. The
+      groups themselves are separate `Tab` stops (see "Tab navigation"
+      above), so a keyboard user can still reach every group.
 - [ ] `SetWindowTheme` on individual controls (not `SetThemeAppProperties`)
       works without a manifest but only on Vista+. XP users will see
       classic controls.

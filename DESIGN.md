@@ -174,9 +174,14 @@ LRESULT AppWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 - `ScrollView` 是**唯一的结构性例外**：它没有自己的 `hwnd`，`viewport` 和
   `bar` 是挂在它**父窗口**下的兄弟窗口，所以通用遍历和
   `SyncPosAndEnable()` 都够不到它们。它走 `ApplyVisible()`，由那个函数把
-  `visible` / `enabled` / `acceptFiles` 一起推给两个窗口。这里**故意不用
-  缓存**：它只在 `OnSync` 和容器的显示/隐藏时跑，无条件重发更简单，也不
-  会和 TabControl 的显示隐藏争夺状态。
+  `visible` / `enabled` / `acceptFiles` 一起推给两个窗口。
+  可见性**不缓存**：函数读回原生 style word 来判断窗口当前是不是显示的
+  （缓存会过期，而过期的可见性缓存会让窗口**永久**停在错误的状态上——
+  见 [§16.41](#16411-wm_setredraw-true-会把隐藏窗口重新显示出来)）。
+  `enabled` **同样不缓存**：`SBM_SETSCROLLINFO` 会清掉控件自己的
+  `WS_DISABLED`，所以禁用状态也会被**永久**丢弃——
+  见 [§16.43](#16413-sbm_setscrollinfo-会把控件重新启用)。
+  只有 `acceptFiles` 走缓存，因为没有别处会偷偷改它。
 
 ### 2.8 每窗口状态不能跨窗口传播
 
@@ -605,6 +610,21 @@ template<class T> struct Signal {
 结束而不是读到已释放的内存）。`disconnect()` 是全有或全无，所以不存在
 "存活 handler 整体前移"的情况。
 
+被调用的可调用对象会先**复制到局部变量**再调用。这一点不是可有可无的：
+直接写 `handlers[i](ev)` 会留下两条跑飞路径——
+
+- handler 在分发中调用 `disconnect()`：`handlers.clear()` **销毁了栈上正在
+  执行的那个 `std::function`**，调用随即在已销毁的对象上继续；
+- handler 在分发中调用 `connect()`：`emplace_back()` 可能 **reallocate**
+  vector，循环正在调用的那个 `std::function` 引用随之悬垂。
+
+两者都是未定义行为，且在普通运行下不可见。复制之后调用的是局部的副本，
+handler 无论怎么改 signal 都不会伤到正在执行的帧。开销也基本为零：handler
+通常只捕获一两个指针，落在 `std::function` 的小对象缓冲里，不额外分配。
+
+`Observable::notify` 面对同样的滥用，采取的是整表快照（每次分发一次分配）；
+这里的局部副本严格更便宜。
+
 信号命名按控件区分，注意 `ListView` 例外：
 
 | 信号 | 事件 | 触发控件 |
@@ -660,6 +680,24 @@ template<class T> T*  dyn();   // 类型不确定：dynamic_cast，不匹配返�
 
 `ComboBox`、`ListBox`、`ListView`、`TabControl` 都提供这个方法。
 
+**陈旧下标会被钳掉。** 条目列表（`items` / `tabs`）是 **public** 的，
+调用方可以整个换掉，让模型里的下标变成**陈旧**的——指着一条已经不
+存在的行。sync pass 会把陈旧下标钳成「无选中」，模型和原生控件两边
+都跟着变：
+
+```
+3 项、模型选中第 1 行 → items 换成 1 项
+    修复前：原生选中项 = 1（一条不存在的行！）
+    修复后：原生选中项 = -1，模型 = -1
+```
+
+`ListBox` / `ListView` / `ComboBox` 三处以前都有这个缺陷。
+
+**绑定模型不会被钳位改写。** 模型说"第 1 行"而条目还没到（或者刚被
+换掉了），那是绑定承诺的**推迟**语义——模型保住自己的下标，控件显示
+「无选中」，等条目回来再套用。所以钳位只动控件的字段，不动绑定的
+`Observable`。
+
 #### 写入选中项
 
 用 `SetSelectedIndex(i)`：
@@ -667,6 +705,16 @@ template<class T> T*  dyn();   // 类型不确定：dynamic_cast，不匹配返�
 - `i == -1` 表示**清除**选中；
 - 越界的 `i` 一律视为「无选中」（模型不会指向不存在的行）；
 - 越界的 `i` **不会**进入原生控件。
+
+`TabControl` 的 `SetSelectedIndex(-1)` 以前是**空操作**——旧代码是
+`if (i >= 0 && i < tabs.size())`，`-1` 直接被跳过，"清除选中"什么也没做。
+现在它会真的清除：`selectedIndex` 变成 `-1`，所有 tab 的正文都隐藏
+（没有一个是"当前页"），原生标签条停在原处不动——因为 Win32 的标签条
+**没有**"没有选中项"这个状态，`TCM_SETCURSEL(-1)` 会被控件拒绝。
+
+`TabControl` 的 sync pass 里对下标的钳位也从 `std::clamp(i, 0, n-1)`
+改成了只钳**非负**下标。旧的钳位会把 `-1` 重新钳回 `0`，于是"清除
+选中"会被下一次 sync 撤销。
 
 #### ListView 的通知突发
 
@@ -913,10 +961,11 @@ sync（TabControl 重建 strip 时会从 `OnSync` 里调 `relayout`），内层�
 
 `ScrollView_` 更特殊：它没有自有 hwnd，只有 `viewport` 和 `bar`。它重写
 `ApplyVisible(bool)`（容器驱动的那条路），并在自己的 `OnSync` 末尾调用
-`ApplyVisible(true)`，因为否则只有「在 TabControl 里」这一种情况会应用
-可见性——不在 TabControl 里的 ScrollView 完全忽略 `visible = false`。
+`ApplyVisible(containerVisible_)`——**不是** `ApplyVisible(true)`。原因是
+`containerVisible_` 记着容器最后一次的意见（这个页选中了吗）；传 `true`
+会把隐藏页的内容和滚动条重新显示出来。
 
-顺序上不冲突：`ScrollView::OnSync` 先按自己的 `visible` 显示，随后
+顺序上不冲突：`ScrollView::OnSync` 先按容器记录的值应用可见性，随后
 TabControl 在 `OnAfterSync` 里按「哪个页被选中」再覆盖一次，后者赢。
 
 ---
@@ -1287,6 +1336,46 @@ Win32 的 `SCROLLBAR` 类控件（不走 comctl32 主题化）**用 `WM_CTLCOLOR
 `backgroundBrush`）：浅灰轨道配白窗口是常见组合，而且滚动条的轨道正是
 唯一一个**故意不等于**窗口底色的表面。
 
+### 4.11 Label 的换行
+
+Win32 的 `STATIC` 控件**不会自动换行**：它把整串文字放进**一次**
+`DrawText`，放不下的部分直接裁掉。这不是"没开某个样式"——实测里同
+一段长文本在宽盒子和窄盒子里画出来的**文字行数完全一样**，都是一行。
+`SS_EDITCONTROL` 也一样不换行。
+
+所以 `wrap = true` 的做法是：**SDK 自己断行**，把断好的文本（行间用
+`\r\n`）推给控件。`STATIC` 把显式的 `\r\n` 当作换行——这一点也是实测
+确认的（给它 `"AAA\r\nBBB"`，它画出两行文字）。
+
+这样做的收益是：原生控件已经在做的那些事**全部照旧**——图标、边框样式、
+对齐、超链接的点击行为。换成 owner-draw 就要把这些**重新实现一遍**，
+而且 owner-draw 还得自己擦背景、自己处理字体、自己响应 DPI 变化。
+
+**宽度从哪来。** 断行宽度取 `fixedWidth`，没有就取布局**递给**这个控件的
+宽度（`available.w`）。递过来的宽度就是父容器的内容盒宽度——measure
+pass 会先减掉父容器的 padding 再往下传（见 `VStack::OnMeasure`），所以
+它正好等于这个控件最终会被摆进去的宽度。
+
+如果不用这个宽度，标签就会按**上一次**布局给它的宽度断行，窗口一改
+大小，文字还留在旧的断点上：高度和盒子对不上，要么最后一行被裁掉，要么
+下面多出一段空白。
+
+**measure 和 sync 必须用同一个宽度。** 高度是 measure pass 算出来的，
+而断好的文本是 `OnSync` 推给控件的（`OnSync` 在 arrange 之后跑）。如果
+两处用的宽度不同，标签声称的高度就和它自己的文字对不上了。所以 measure
+pass 把用过的宽度记在 `wrapWidth_` 里，`OnSync` 按**同一个**宽度断行。
+
+这跟 Grid 的轨道尺寸、栈的子控件尺寸是同一条规则：**一次解析，两个
+pass 共读**，这样两个 pass 就不可能描述出两个不同的布局。
+
+**断行算法。** 贪心，跟 CSS 的默认行为一致：一行能放下几个词就放几个，
+放不下就在词前断。单个词比整行还宽时按字符断——调用方要的是硬上限，
+丢掉这个词和让它溢出都是错的。源文本里的 `\r\n` 是**硬换行**，永远保留。
+
+**`link` 的例外。** `SysLink` 把文本当 HTML 解析，锚文本里的 `\r\n`
+会破坏标记而不是多出一行。所以带 `link` 的标签不参与换行，它始终是
+一行——和 `wrap` 出现之前的行为一样。
+
 ---
 
 ## 5. 数据与状态
@@ -1327,6 +1416,9 @@ label->watch(&name, [label](const std::wstring& s){
 
 // 双向：控件 → Observable → 控件
 edit->bindText = &name;
+
+// 在构造表达式里直接绑定
+v->Add(Label{ Label::Options{ .text = L"ignored", .bindText = &name } });
 ```
 
 `Widget::watch()` 捕获的是 Observable 内部 `WatcherMap` 的
@@ -1341,6 +1433,97 @@ edit->bindText = &name;
 `Binding` 的移动赋值用 `std::swap`，不用 `o.unbind()`——后者会注销掉
 **被移入的那个** binding，而 `o.unbind` 此时已经被移空（或在自移动场景下
 就是自己的可调用对象）。
+
+**每个能显示模型的控件都带同名的成员。** `Label` / `Button` / `Edit` /
+`ComboBox` 是 `bindText`，其余带值的控件是 `bindValue`。这不是巧合：调用方因此可以**对所有控件写同一份代码**，
+一个通用的辅助函数也能给任何一个控件绑上模型，而不必关心手里拿的是
+哪种控件。`Label` 之前**没有**这个成员，只有 `Edit` / `Button` 有——那是
+API 的不一致，现在补齐了。
+
+`Label` 是**只读镜像**：它显示模型，但永远不往回写，因为它没有用户
+输入。其余都是双向的——控件把用户的操作写回模型。
+
+完整的对照表：
+
+| 控件 | 成员 | 模型类型 | 绑定的值 |
+|---|---|---|---|
+| `Label` | `bindText` | `Observable<std::wstring>` | 标题文字 |
+| `Button` | `bindText` | `Observable<std::wstring>` | 标题文字 |
+| `Edit` | `bindText` | `Observable<std::wstring>` | 文本 |
+| `RichEdit` | `bindText` | `Observable<std::wstring>` | 文本 |
+| `ComboBox` | `bindText` | `Observable<std::wstring>` | 选中项的文字 |
+| `Checkbox` | `bindValue` | `Observable<bool>` | 勾选状态 |
+| `Radio` | `bindValue` | `Observable<bool>` | 勾选状态 |
+| `Slider` | `bindValue` | `Observable<int>` | 位置 |
+| `Scrollbar` | `bindValue` | `Observable<int>` | 位置 |
+| `Progress` | `bindValue` | `Observable<int>` | 数值 |
+| `ListBox` | `bindValue` | `Observable<int>` | 选中项下标 |
+| `ListView` | `bindValue` | `Observable<int>` | 选中行下标 |
+| `TabControl` | `bindValue` | `Observable<int>` | 选中标签下标 |
+| `TreeView` | `bindValue` | `Observable<std::wstring>` | 选中节点的**路径** |
+| `DateTime` | `bindValue` | `Observable<std::wstring>` | 日期，`"2026-10-30"` |
+| `MonthCalendar` | `bindValue` | `Observable<std::wstring>` | 日期，`"2026-10-30"` |
+| `Hotkey` | `bindValue` | `Observable<std::wstring>` | 组合键，`"Ctrl+Shift+S"` |
+| `IpAddress` | `bindValue` | `Observable<std::wstring>` | 地址，`"192.168.0.1"` |
+
+**不是纯文本的值，绑定成文本。** 四个控件的值的天然类型是 Windows 类型
+（`SYSTEMTIME`、四个字节、修饰符字 + 虚拟键码）。它们绑定的是
+`Observable<std::wstring>`，而**文本格式由 SDK 统一规定**，这样同一个
+通用辅助函数才处理得了它们——各控件各定一套格式的话，通用代码就无从
+下手了：
+
+| 控件 | 文本格式 | 空串表示 |
+|---|---|---|
+| `DateTime`（日期） | `"2026-10-30"` | 无日期 |
+| `DateTime`（日期时间） | `"2026-10-30 15:04"` | 无日期 |
+| `MonthCalendar` | `"2026-10-30"`；多选区间为 `"2026-10-30 .. 2026-11-05"` | 无选择 |
+| `Hotkey` | `"Ctrl+Shift+S"` | 无热键 |
+| `IpAddress` | `"192.168.0.1"` | — |
+
+热键的修饰符**顺序固定**（Ctrl、Alt、Shift、Win），所以同一个组合永远
+产生同一个字符串。
+
+**文本解析是严格的：整串必须被消费掉。** IP 地址的解析以前用
+`swscanf(L"%u.%u.%u.%u")`，而 `swscanf` 在**四个转换都成功**时就返回
+4，不管后面还剩什么。于是 `"1.2.3.4x"` 和 `"1.2.3.4.5"` 都会被接受，
+地址被悄悄截断。现在改成手工扫描：四段、每段一到三位数字、每段不超过
+255、**后面不许再有任何东西**。
+
+**`TreeView` 绑的是路径，不是下标。** 节点的下标（DFS 序）会随着兄弟
+节点的增删而变，**路径**不会——路径是节点标签用 `/` 串起来的结果，
+例如 `"Documents/report.docx"`。所以 `TreeView` 绑路径，这样一棵绑定的
+树在结构变化后依然指向同一个节点。
+
+**等对象的选中项。** `ListBox` / `ListView` / `TabControl` 绑的是**下标**，
+而下标只有在对象存在之后才有意义。如果模型说"第 2 行"而此时列表还是
+空的，这个选中项是**推迟**的——等对象到达时立刻套用，而不是丢掉。
+
+**模型的值压过字面量。** 控件一旦被绑定，内容就归模型管，`Options` 里
+的字面量 `text` 不再生效。绑定由构造函数建立，所以控件从存在的第一刻
+起显示的就是模型的**当前值**，不存在"先显示字面量再跳到模型"的窗口。
+
+**程序改动也回写模型。** 绑定的模型**拥有**这个值，所以谁改的值都要
+通知模型——用户在控件里操作，**和**代码里调用 setter：
+
+```cpp
+slider->SetValue(42);     // 模型里的 Observable<int> 也变成 42
+checkbox->SetChecked(true);
+listBox->SetSelectedIndex(2);
+```
+
+这条规则以前只有 `Progress` 遵守，`Slider` / `Checkbox` / `Radio` /
+`Scrollbar` / `DateTime` / `Hotkey` / `IpAddress` / `ListBox` /
+`ListView` / `TabControl` / `TreeView` / `MonthCalendar` 的 setter 都是
+**只写控件不回写模型**——于是代码里改一下控件，模型立刻变成陈旧值，
+两边对不上。现在所有带值的控件都遵守同一条规则。
+
+回写用的是 `set_if_different` 而不是 `set`：**值没有真的动**时不通知
+任何观察者。（`Slider` 尤其重要——松手时 Win32 会同时发
+`SB_THUMBPOSITION` 和 `SB_ENDSCROLL` 两条通知，用 `set` 的话一次拖拽
+会让模型收到两次通知。）
+
+`Label` 是**只读镜像**，不参与这条规则：它显示模型，但永远不往回写，
+因为它没有用户输入。
 
 ### 5.3 反馈回路的切断
 
@@ -1816,6 +1999,31 @@ SendMessageW(hwnd, MCM_SETCURSEL, 0, (LPARAM)&value);
   `marquee = false` 都得能推下去。守卫条件写成
   `if (!placeholder.empty())` 之类的形式，会让「关掉提示」永远无法表达。
 
+#### 12.1.1 改集合会**移动**选中项，所以模型也得跟着动
+
+`items` 变短或变长时，选中项的**下标**会跟着挪。SDK 给
+`ListBox_` / `ListView_` / `ComboBox_` 都提供了改集合的方法，而它们
+都要重算 `selectedIndex`：
+
+| 操作 | 下标怎么变 |
+|---|---|
+| `InsertItem(i, s)` | `i` 及其之后的条目整体后移，选中项若在 `i` 之后则 `+1` |
+| `RemoveItem(i)` | `i` 之后的条目整体前移，选中项若在 `i` 之后则 `-1`；选中项**本身**被删时，位置不动，指向滑上来的邻居 |
+| `Clear()` | 没有条目了，选中项变成 `-1` |
+
+这些方法原来只改了 `selectedIndex` **字段**，没动**绑定模型**——于是
+模型停在旧下标，下一次 sync 把旧下标推回控件，调用方刚做的改动被撤销：
+
+```text
+lb.SetSelectedIndex(2);        // model = 2
+lb.InsertItem(0, L"new");      // 选中项滑到 3
+  lb.selectedIndex == 3   但   model == 2    // 落后了
+```
+
+规则和 §12 是同一条：**绑定模型拥有这个值**，所以凡是动了这个值的
+地方都要回写。`ComboBox_` 绑定的是**文本**而不是下标，回写时要写
+「当前选中项的文本」，清空时写空串。
+
 ### 12.2 集合字段：推送的触发条件是「模型变了」，不是「两边不一致」
 上面那条「原地比对」有个陷阱，踩过一次。
 
@@ -1897,6 +2105,118 @@ A 已选中；程序改选 B
 实测（修复前）：`ra->checked = true; sync;` 然后
 `rb->checked = true; sync;` —— B 没有被选中。
 
+#### 12.3.1 组的边界不能只靠原生窗口找
+
+清同组需要知道「同组有哪些 radio」。找法有两种：
+
+- 走**原生子窗口**：`GetWindow(parentHwnd, GW_CHILD)` 逐个查。
+- 走**控件树**：父控件的 `children` 向量。
+
+只用原生窗口是不够的：`parentHwnd` 是 `OnCreate` 才写上的，**窗口还没
+创建时它还是 null**，于是清同组直接返回——组根本不互斥：
+
+```text
+Radio a(...), b(...);   // 还没创建
+a.SetChecked(true);  b.SetChecked(true);
+a.checked == true    b.checked == true    // 两个都选中
+```
+
+这不只影响「用户先建好再改值」。SDK 自己的构造路径就是**先建控件、
+再绑定、再把模型的值应用上去**——全都发生在窗口存在之前。所以一个按
+模型设置初始选中项的应用，最后整组的 radio 都是选中的。
+
+修法是**两条路都走**：控件树负责定组（它就是应用自己搭的那份列表，
+窗口不存在时也在），原生窗口只负责把清掉的状态推回控件。为此
+`Widget` 多了一个 `parentWidget_` 字段，在 `Add` / `AddOne` 时记下
+父控件。
+
+#### 12.3.2 清同组要连**模型**一起清
+
+清同组原来只改兄弟的 `checked` **字段**，没动它们的 `bindValue`：
+
+```text
+先点 B，再点 A
+  a.checked == true   b.checked == false   // 屏幕：一个选中
+  a.model   == true   b.model   == true    // 模型：两个都选中
+```
+
+绑定模型是**拥有**这个值的，所以清掉 radio 就要清掉它的模型——和
+`Slider::SetValue` 是同一条规则（§12）。这一条同样适用于**程序改动**
+的路径：`SetChecked(true)` 过去根本不调清同组，所以两个 radio 的字段
+会同时为 true。
+
+现在两条路径共用一个实现：点击走 `SetChecked(true)`，程序改动也走
+`SetChecked(true)`，互斥规则只有一份。
+
+#### 12.3.3 组的边界：模型规则和原生规则必须一致
+
+组有两个实现：**模型侧**（`Radio::ClearSiblingsInGroup` /
+`Radio::IsGroupStart` 读 `groupStart` 字段）和**原生侧**（Win32 按
+`WS_GROUP` **样式位**分组）。两边对「组从哪儿开始、到哪儿结束」的理解
+必须完全一样，否则屏幕和模型会各说各话。
+
+模型侧的规则是：
+
+> 带 `groupStart` 的 radio 开始一个新组，组一直延伸到**下一个**带
+> `groupStart` 的 radio；一段完全没有 `groupStart` 的 radio 是**一个**
+> 隐式组。
+
+原生侧原本只在 `groupStart` 为真的 radio 上设 `WS_GROUP`。实测（4 个
+radio，穷举 16 种 `WS_GROUP` 位组合，逐对点击测出原生分组，再和模型分组
+比对）：
+
+| `WS_GROUP` 位 | 原生分组 | 模型分组 | |
+|---|---|---|---|
+| `0000` | AAAA | AAAA | 一致 |
+| `0100` | AAAA | ABBB | **不一致** |
+| `0010` | AAAA | AABB | **不一致** |
+| `0110` | ABAA | ABCC | **不一致** |
+| `0001` | AAAA | AAAB | **不一致** |
+| `0101` | ABBA | ABBC | **不一致** |
+| `0011` | AABA | AABC | **不一致** |
+| `0111` | ABCA | ABCD | **不一致** |
+| `1100` | ABBB | ABBB | 一致 |
+| `1010` | AABB | AABB | 一致 |
+| `1110` | ABCC | ABCC | 一致 |
+| `1111` | ABCD | ABCD | 一致 |
+
+**所有不一致的组合都有一个共同点：第 0 个 radio 没有 `WS_GROUP`。**
+Win32 在这种情况下不会把第一组**封口**——第 0 个 radio 落进了最后一个
+带 `WS_GROUP` 的 radio 所在的组，而模型认为它自己独立成组。于是：
+
+```text
+Radio A, B(groupStart), C
+  点 A，再点 B
+    模型：A 和 B 不同组 → A 保持选中
+    屏幕：A 和 B 同组   → A 被清掉
+```
+
+修法是**把 `WS_GROUP` 设在模型的组起始 radio 上**，而不是只设在声明了
+`groupStart` 的那些 radio 上。模型侧的组起始在没有更早的 `groupStart` 时
+就是这一段 radio 的**第一个**，所以补上这个位之后，16 种组合里原生分组
+和模型分组**全部相等**（`0000 → AAAA`、`0100 → ABBB`、`0110 → ABCC`、
+`0111 → ABCD` …）。
+
+#### 12.3.4 `groupStart` 运行时改动，原生侧要跟得上
+
+`groupStart` 是**公开可变的**字段（和 `ComboBox_::sort`、
+`ListBox_::multiSelect` 一样），所以运行期可以改。而原生分组在
+`OnCreate` 时就定死了——改了字段，两边就又不一致了：
+
+```text
+Radio A, B, C            // 一个隐式组
+b->groupStart = true;    // 模型现在说 {A} 和 {B, C}
+```
+
+Win32 **认运行期改的 `WS_GROUP` 位**（实测：改完样式，分组立刻随之改变，
+不需要重建控件），所以原生侧是能跟上的。`Radio::OnSync` 现在按模型的组
+起始重新施加这个位（`WS_TABSTOP` 同理——组起始是整组的**唯一** tab stop，
+组变了 tab stop 也要跟着动）。
+
+注意走的是 **`RequestSync`** 而不是 `RequestLayout`：后者只做 measure +
+arrange，原生控件是由**另一个 sync pass** 更新的（§12）。两个 API 都收
+**根控件**，传一个已经被 move 掉的 `unique_ptr` 等于什么都没做。
+
 ### 12.4 「模型说选中」和「用户点了」是两回事
 
 `Checkbox` 的 `OnSync` 既有推送（模型 → 控件）又有读回（控件 → 模型），
@@ -1909,6 +2229,63 @@ A 已选中；程序改选 B
 
 两种情况都不产生反馈回路，因为 `BM_SETCHECK` 不发 `BN_CLICKED`，而读回
 只在状态**真的**变了时才回写绑定目标。
+
+### 12.4.1 钳位也是一次「模型变了」，要回写
+
+范围型控件（`Slider` / `Progress` / `Scrollbar`）在**改范围**的时候会把
+位置**钳进新范围**。这一步改了 `value`，所以它和 `SetValue` 是同一类
+事件：绑定模型是拥有这个值的，钳位后的新位置必须回写。
+
+漏掉这一步的后果是模型和控件各说各话：
+
+```text
+slider 绑定 model=50，范围 0..100
+slider->SetRange(0, 10)
+  修复前：控件位置 = 10，model = 50     // 模型还指着越界的旧值
+  修复后：控件位置 = 10，model = 10
+```
+
+而且下一次 sync 会把**陈旧**的 50 再推一次——控件会拒绝（越界），于是
+模型和屏幕的偏差变成永久的。
+
+涉及的地方：
+
+| 控件 | 入口 |
+|---|---|
+| `Slider` | `SetRange()`、`OnSync()`（范围变化分支） |
+| `Progress` | `SetRange()`、`OnSync()`（范围变化分支） |
+| `Scrollbar` | `SetRange()`、`SetScrollInfo()` |
+
+回写用 `set_if_different`，所以**没有真的改变位置**的范围改动是静默的
+——不会白白惊动观察者。
+
+注意 `Scrollbar` 的可达上限是 `maxValue - page`（不是 `maxValue`），
+所以范围 `0..10`、页大小 1 时钳位后的位置是 **9**。
+
+### 12.4.2 清空也是一次「模型变了」
+
+`DateTimePicker::Clear()` 把 `value` 清成 `SYSTEMTIME{}`，但过去只给
+原生控件发 `GDT_NONE`，**没动绑定模型**。绑定模型于是还拿着旧日期，
+下一次 sync 又把旧日期写了回来——清空的控件自己又填回去了。
+
+因为 `Clear()` 有两个出口（控件没有 `DTS_SHOWNONE` 时会把日期读回来，
+模型要跟着读回来的值走），回写抽成了一个 `WriteBackDate()` 助手，
+两个出口都调它。
+
+### 12.4.3 增删条目／标签会挪动下标，下标挪了模型也要挪
+
+集合控件的**下标**会因为增删而移动。移动之后绑定模型里的下标必须跟着
+移动，否则模型指的是**另一个条目**：
+
+| 控件 | 场景 | 修复前 |
+|---|---|---|
+| `ListBox_` / `ListView_` / `ComboBox_` | 增删行 | 已修（见 §12.1.1） |
+| `TabControl_` | `RemoveTab()` | `model=2`，删掉第 0 个标签后 `selectedIndex=1`，但 `model` 还是 2 |
+| `TabControl_` | `InsertTab()` | 模型是 `-1`（无选中）时，插入标签把 `selectedIndex` 挪到了新标签，模型仍是 `-1` |
+
+`TabControl_` 的第二条还牵连到 `ApplyPendingSelection()`：它过去**直接
+返回** `-1`，于是「模型说清除」永远清不掉控件。现在 `-1` 会真的把控件
+清成 `-1`。
 
 ### 12.5 「同一个控件，两套消息」——多选日历是这一类的典型
 
@@ -2239,3 +2616,1392 @@ inline std::wstring WindowCaption(HWND h) {
 就是空字符串，那必须像别的编辑一样进模型。读回的辅助函数因此返回
 `bool`（读成功没有）而不是用空串表示失败——否则「清空」这个编辑会被
 当成「没读到」而丢掉。
+
+## 16. A/B 两批新特性的设计取舍
+
+这一章记下 A 类（模型↔控件状态同步）和 B 类（Win32 能力）里那些
+**「看起来是小事、其实是坑」**的取舍。每一条都有对应的回归探针。
+
+### 16.1 多选 ListBox：caret 和选中集是两个问题
+
+多选列表框里有两个位置：
+
+| 模型 | 含义 |
+|---|---|
+| `bindValue` → `Observable<int>` | **caret**（高亮落在哪一行） |
+| `bindSelection` → `Observable<std::vector<int>>` | **选中集**（哪些行被勾上） |
+
+用一个 `int` 是表达不了多选的——所以要两个模型，而且它们**互不干涉**：
+改 caret 不应该动选中集，反之亦然。
+
+坑在原生消息上：`LB_SETCURSEL` 在 `LBS_EXTENDEDSEL` 控件上**直接返回
+`LB_ERR`**（该消息在多选模式下被忽略）。所以 caret 必须用
+`LB_SETCARETINDEX` 来移动，而且要带 `MAKELPARAM(0, 1)` 让控件把 caret
+滚进可视区。
+
+于是 `detail::SetListBoxCaret(HWND, int)` 按 `LBS_EXTENDEDSEL` 样式位
+（而不是按 SDK 自己的 `multiSelect` 字段——样式位才是权威，见 §12.6）
+分流：多选走 `LB_SETCARETINDEX`，单选走 `LB_SETCURSEL`。
+
+### 16.2 `viaTab`：标志位要活到焦点真的换了为止
+
+`FocusEvent::viaTab` 表示「这次焦点转移是按 Tab 造成的」。问题在于
+**焦点转移是延迟的**：`WM_KEYDOWN(VK_TAB)` 到达时，焦点还没变；真正
+的 `WM_SETFOCUS` 要等控件处理完 Tab 导航之后才来。
+
+所以这个标志位不能在 `WM_KEYDOWN` 的处理函数里清掉——那样它永远等不到
+被消费。正确做法是：**在 `WM_KEYDOWN(VK_TAB)` 时置位，在随后那次
+`WM_SETFOCUS`（`focused == true`）时消费**。blur 事件不受影响，它
+照样照常发。
+
+### 16.3 菜单的单选点：未选中也要留位置
+
+`radio = true` 的菜单项必须**无条件**带上 `MFT_RADIOCHECK`，
+不管它现在是不是 `checked`。
+
+因为单选组的视觉形态是「圆点 + 空白占位」：未选中的那一项也要画出
+那个圆点位置，否则一组单选项里选中项和未选项的缩进对不上，整个组看起来
+是坏的。
+
+### 16.4 TabControl 的关闭按钮：Windows 保留了它，但没有实现
+
+这是 B 类里最反直觉的一条。
+
+`TCS_EX_CLOSEBUTTON` **存在**，但 Windows **接受这个位、存下来、然后
+什么都不画**。实测：带上 Explorer 主题的 tab 条，设了这个位之后渲染出来
+和没设**逐像素相同**。
+
+而且这个位是**扩展样式**（`TCM_SETEXTENDEDSTYLE`），不是普通样式位——
+普通样式里的 `0x0001` 是 `TCS_SCROLLOPPOSITE`，把 `0x0004` 塞进
+`WS_*` 位里会得到一个完全不相干的效果。
+
+所以 SDK 自己画那个 `X`：
+
+- 画在 `NM_CUSTOMDRAW` 的 `CDDS_ITEMPREPAINT` 阶段，叠在控件自己的
+  渲染之上；
+- 命中测试在 `WM_LBUTTONUP` 里做，`TabCloseHitTest` 返回被点中的 tab
+  下标，或者 -1。
+
+按钮的**尺寸来自 DPI**，不来自 tab 的高度。标签条的高度由字体决定，
+一个和标签一样高的按钮会吃掉标签右半边——点一下标签的文字就把标签关了。
+
+### 16.5 空剪贴板不是「有空的文本」
+
+`Clipboard::SetText(L"")` 的语义是**清空剪贴板**，不是「放一段空文本
+上去」。注释里一直这么写，但实现却注册了一个空的 `CF_UNICODETEXT`
+块，于是 `HasText()` 依然报 true。
+
+清空就是清空：`EmptyClipboard()` 之后**不注册任何格式**，
+`IsClipboardFormatAvailable(CF_UNICODETEXT)` 自然返回 false，
+`HasText()` 也就如实反映了「剪贴板上没有文本」。
+
+### 16.6 加速键表必须在键到达控件**之前**问一次
+
+加速键的意义就在于**截住**那个键——没有加速键表，`Ctrl+S` 会在用户
+正在编辑的文本框里打出一个 "s"。
+
+消息循环因此必须**先**问加速键表。它把命令派发到窗口自己的
+`WM_COMMAND` 路径，所以加速键触发的命令和处理菜单项命令走的是**同一条
+路**，同一个 handler。
+
+原生表是模型（`std::vector<Accelerator>`）派生出来的，模型一变就重建，
+所以快捷键可以在运行期改。旧表要销毁，否则每次重建都泄漏一个
+`HACCEL`。
+
+### 16.7 定时器：应用级的和窗口级的
+
+`SetTimer` 发的 `WM_TIMER` 送到它启动时所在的那个窗口，所以回调走的
+是和其他事件**同一条**消息路径。
+
+没有窗口的定时器是**应用级**的：没有窗口有焦点时它照样触发。窗口级的
+定时器跟着窗口走。
+
+定时器 id **唯一且永不复用**——一个停掉的定时器的 id 不会唤醒后来的
+定时器。控件自己的定时器随控件一起停（控件销毁时
+`StopWidgetTimers` 把它们收掉），否则控件的 lambda 捕获的 `this` 会变成
+悬垂指针。
+
+### 16.8 关闭按钮：按下和抬起是两件事
+
+TabControl 的关闭按钮在 `WM_LBUTTONUP` 里做命中测试——**这太晚了**。
+
+Win32 的 tab 控件在 `WM_LBUTTONDOWN` 就把选中态移到指针底下的那个标签，
+并且**立刻**发出 `TCN_SELCHANGE`。抬起消息只是「鼠标在哪里松开」。所以等
+SDK 看到抬起时，选中态早就移走了，`onSelect` 也早就发过了。
+
+实测：第一个标签被选中时点第二个标签的 X，选中态跳到了第二个标签，
+`onSelect` 触发了一次——而这一下本来只是想**关闭**一个标签。
+
+于是按下和抬起都要拦：
+
+* 按下落在关闭按钮上 → **吞掉**，控件看不到这次按下，选中态不动，
+  也不会有 `TCN_SELCHANGE`；
+* 抬起落在关闭按钮上 → 吞掉，只发 `onTabClose`。
+
+吞掉按下还顺带避免了控件从一次「不在标签上的点击」开始拖拽选择。
+
+### 16.9 标志位的消费不能在「有没有监听者」的判断里面
+
+`viaTab` 标志位在 `WM_KEYDOWN(VK_TAB)` 置位，在随后那次 `WM_SETFOCUS`
+时消费。原来的消费语句写在 `if (!sig->empty())` 里面——**只有真的有监听者
+才会被消费**。
+
+但获得焦点的那个控件**不一定**是监听焦点的那个。于是：按一次 Tab，焦点
+落到一个没人看的控件上，标志位留着；下一次焦点变化（一次鼠标点击）就
+报告 `viaTab = true`。按键盘布局和按鼠标布局不同的应用，于是毫无征兆地
+走错了分支。
+
+消费语句必须放在守卫**外面**：标志位属于「这次焦点转移」，跟有没有人
+看着无关。
+
+### 16.10 菜单的 `checked` 是模型的一部分
+
+菜单项的 `checked` 是**模型字段**，不是控件的私有状态。所以被点中之后
+模型必须跟着走。
+
+菜单栏和上下文菜单有**两条**派发路径（`WM_COMMAND` 和 `TPM_RETURNCMD`），
+曾经只有前者更新模型——于是菜单栏的勾选会跟着点击走，上下文菜单的不会。
+
+现在这条规则住在 `detail::ApplyMenuPick` 里，两条路径都调它：
+
+* 被点的项 `checked = true`；
+* 单选项把同菜单里其他单选项 `checked = false`。
+
+原生菜单**不重建**：Windows 自己会保持单选组的一致性，而在命令派发中间
+重建菜单会把用户正看着的菜单拆掉。
+
+### 16.11 单选列表框：多选消息在单选模式下没有意义
+
+`LB_GETSELCOUNT` 和 `LB_GETSEL` 是**多选**消息。在单选列表框里
+`LB_GETSELCOUNT` 返回 **-1**（该消息在这里没有意义——控件有一个选中项，
+不是一个「数量」），于是按多选读出来的选中集是**空的**。
+
+后果：控件明明选中了第 1 项，`GetSelectedIndices()` 却说「什么都没选」，
+而绑定的 `bindSelection` 模型因此被写成空集——模型和控件直接矛盾。
+
+所以读取方式由**模式**决定：多选用选中集，单选用那一个选中项。
+`LB_SETSEL` 同理，单选模式下要改用移动 caret 的那条消息。
+
+还有一处：`SetSelectedIndices` 的写回原本比较的是「实际选中集」和
+「请求的选中集」。两者相等时**不写回**——但模型里可能是别的东西。模型
+一开始是空的，应用请求 `{1}`，控件选中了第 1 项，请求和实际相等，
+于是什么都没写，模型停在空。写回要跟**模型**比，不是跟请求比。
+
+### 16.12 `CBS_SORT`：控件有一份自己的有序副本
+
+`CBS_SORT` 意味着控件保留**自己那份排好序的列表**，于是**原生行号和模型
+下标是两个不同的数**。
+
+模型的下标必须永远表示**项**，不能表示原生行。实测：模型是
+`{Zebra, Apple, Mango}`，下拉列表排成 Apple / Mango / Zebra，用户点第三行
+（Zebra）：
+
+| | 修复前 | 修复后 |
+|---|---|---|
+| `selectedIndex` | 2（其实是 Mango） | 0（Zebra） |
+| 绑定的文本 | 空 | "Zebra" |
+
+模型下标和原生行之间的映射按**文本**走——文本是两份列表唯一共同的东西。
+`ModelIndexOfNativeRow` 和 `NativeRowOfModelIndex` 是两个方向的映射。
+
+同样的映射也要用在变异操作上：`RemoveItem(0)` 要删的是**模型的第一项**
+（Zebra），而它在排序后的列表里是**最后一行**。直接拿模型下标去
+`CB_DELETESTRING` 删掉的是**另一行**（实测删掉了 Apple）。
+
+`FindString` / `SelectString` 是原生消息的直通包装，返回的**是原生行号**，
+这一点在注释里写明了。
+
+### 16.13 有序列表不能用「按位置比对」来 diff
+
+`ComboBox_::OnSync` 用的是**按位置比对**的 diff：原生列表和模型逐项比，
+相同的前缀和后缀留下，只有中间那段删掉重插。
+
+这个 diff 在 `CBS_SORT` 下**永远失败**——控件的那份副本是按文本排的，
+和模型的插入顺序根本不同。于是每次同步都会把整个列表删掉重插一遍，
+而重插用的是 `CB_INSERTSTRING`，**顺序就是模型的顺序**——调用方要的排序
+就这样没了。
+
+实测（`probe_combo_sort_sync2`）：模型 `{Zebra, Apple, Mango}` +
+`sort = true`，一次 `AddItem` 加一次同步，下拉列表变成
+`Zebra, Apple, Mango, Bee`——模型的顺序，不是排好序的。
+
+两处要一起改：
+
+* **比对**：有序控件按**集合**比——两份列表装的是同一批项就算相同，
+  顺序无所谓。重复项也算差异（两个 "Apple" 不等于一个 "Apple"）。
+* **推送**：有序控件的重建交给控件自己做——`CB_RESETCONTENT` 之后用
+  `CB_ADDSTRING` 逐个塞回去，让控件自己决定放哪。
+
+`CB_INSERTSTRING` 在 `CBS_SORT` 下**不排序**——它把项放在你指定的那一行，
+控件不管顺序。实测：排好序的列表 `Apple, Bee, Mango` 里
+`InsertItem(0, "Cherry")`，结果变成 `Cherry, Apple, Bee, Mango`——
+新项跑到最前面，列表不再有序。所以有序控件的插入一律走
+`CB_ADDSTRING`。
+
+### 16.14 SDK 自己的变异操作必须更新「已推送」的快照
+
+每个类列表控件都有一份快照（`itemsPushed_`），记着**上次推给原生控件时
+模型长什么样**。同步时用它判断「模型变了吗」。
+
+SDK 自己的变异操作（`AddItem` / `InsertItem` / `RemoveItem` / `Clear`）
+**同时改了模型和原生控件**，所以快照必须跟着更新。否则下一次同步会看到
+「模型变了」，然后把列表重新 diff 一遍。
+
+对 `CBS_SORT` 的组合框，这是致命的：重新 diff = 重新排序（见 §16.13）。
+对别的控件，这是一次白跑的全量比对——列表被删掉重插，选中态闪一下。
+
+快照是**内部控制细节**，所以每组变异操作都顺手更新它：
+
+| 控件 | 快照字段 | 变异操作 |
+|---|---|---|
+| `ComboBox` | `itemsPushed_` | `AddItem` / `InsertItem` / `RemoveItem` / `Clear` |
+| `ListBox` | `itemsPushed_` | 同上 |
+| `ListView` | `itemsPushed_` | `AddRow` / `InsertRow` / `RemoveRow` / `ClearRows` |
+| `TreeView` | `rootsPushed_` | `AddNode` / `RemoveNode` / `SetNodeText` |
+| `TabControl` | `tabsPushed_` | `InsertTab` / `RemoveTab` / `SetTabTitle` |
+
+### 16.15 「选中集」也是模型，增删条目时它也要跟着挪
+
+多选 `ListBox` 有**两个**模型：caret 下标（`bindValue`）和**选中集**
+（`bindSelection`）。
+
+变异操作只更新了 caret 模型，选中集模型**原地不动**——于是它继续按**旧
+下标**命名那些已经挪了位的行。
+
+实测（`probe_listbox_setmodel_mutators`）：模型选中 `{1, 2}`，
+`RemoveItem(0)` 之后选中的行变成了 `{0, 1}`（因为后面的行都往上挪了一格），
+但模型还停在 `{1, 2}`——命名的是**别的行**。下一个同步还会把这个陈旧的
+集合推回控件，把选择改回错的行。
+
+`Clear()` 更直接：列表空了，模型却还说选着两行。
+
+规则：
+
+* **插入**（在 `i` 处插入一行）：所有下标 `>= i` 的选中项**加一**。
+* **删除**（删掉第 `i` 行）：第 `i` 行本身**不再被选中**，所有下标 `> i`
+  的选中项**减一**。
+* **清空**：选中集**变空**。
+
+这是 §12.4.3（「增删条目会挪动下标，下标挪了模型也要挪」）在**集合**上的
+对应版本——单选模型挪的是**一个**下标，多选模型挪的是**一组**下标。
+
+### 16.16 「改了选中态的 API」必须同时改模型
+
+一条贯穿全 SDK 的规则：**绑定的模型拥有控件的状态**，所以**代码里**改
+状态就必须改到模型里去——和 `Slider::SetValue` 是同一条规则
+（§12.4.1）。
+
+漏掉这一条的症状是同一个：**控件和模型各说各话，然后下一次同步把模型
+推回去，把调用者的改动抹掉**。
+
+实测（`probe_listbox_selection_writes`）：
+
+| API | 漏掉的后果 |
+|---|---|
+| `ListBox::ClearSelection()` | 控件取消了选中，caret 模型还指着刚被取消的那行，选中集模型还记着刚被取消勾上的那些行。下一次同步把陈旧的集合推回控件——**刚清掉的选择又被选回来了** |
+| `ListBox::SelectString()` | 控件选中了某项，两个模型都没动 |
+| `ListBox::SelectRange()` | 同上 |
+| `ComboBox::SelectString()` | 控件选中了某项，**文本模型**没动。下一次同步把旧文本推回去，选择「弹」回原项 |
+
+有一个例外必须说清楚：**`LB_SELITEMRANGE` 是多选消息**，在**单选**
+列表框上它什么都不做。所以单选模式下 `SelectRange()` **不能**改模型——
+否则模型会声称有一个控件根本没有的选中态。
+
+### 16.17 单选时 caret 就是选中集，多选时不是
+
+`ListBox` 的两个模型（caret 下标 / 选中集）在**多选**下是两个问题
+（§16.1），在**单选**下却是**同一个问题**：单选列表框只有一个选中项，
+它就是 caret 那一条。
+
+所以 `SetSelectedIndex()` 的规则是分模式的：
+
+* **单选**：选中集模型 = `{ caret }`（caret 为 -1 时是空集）。
+* **多选**：选中集模型**不动**。
+
+用 SDK 自己的 `multiSelect` 字段判断是不够的——**样式位才是权威**
+（§12.6）：字段是先设的，样式要到下一次同步才改写，两者会短暂地不一致。
+所以判断走 `detail::ListBoxIsMulti(hwnd)`，控件还不存在时才回退到字段。
+
+漏掉的症状（实测 `probe_listbox_setmodel_setindex`）：单选列表框
+`SetSelectedIndex(2)` 之后，选中集模型还是空的，而控件明明选中了第 2 行。
+下一次同步拿「模型说的」和「控件的真实选中」一比，发现不一致，就把那个
+空集合推回去——**调用者的选择被抹掉了**。
+
+反过来，多选时如果也去改选中集，就会把用户用 Ctrl 勾上的其他行全部
+取消——所以这条规则的两半都得写对。
+
+### 16.18 模型的值先到、条目后到：值必须被「推迟应用」而不是丢掉
+
+`ListBox` / `ListView` / `TabControl` 都绑定**下标**，而 `ComboBox` 绑定
+**文本**。绑定承诺的是「模型的值一旦能落地，就必须落地」——所以下标指向
+还不存在的行时，值被**推迟**（`ApplyPendingSelection`），不是丢掉。
+
+`ComboBox` 原本**没有**这个机制，于是模型的值会**永久丢失**：
+
+```cpp
+Observable<std::wstring> pick{ L"Cherry" };
+cb->bind(&pick);                     // 模型说 "Cherry"
+cb->items = { L"Apple", L"Banana" }; // ...而 "Cherry" 还不在这儿
+cb->AddItem(L"Cherry");             // 现在它在这儿了
+// -> 下拉框什么都没选中，而且**再也不会**选中
+```
+
+原因很直接：绑定回调**只在模型变化时**才跑，而条目到达时变的是**条目**，
+不是模型——所以没有任何东西重试过。
+
+修法是给 `ComboBox` 补上一个文本版的 `ApplyPendingText()`，并且在**两个**
+地方调用它：
+
+* **同步时**（`OnSync`）——条目列表推完之后，模型要的文本可能这次才有着落；
+* **变异时**（`AddItem` / `InsertItem`）——SDK 自己的变异操作**不触发**
+  布局流程，`OnSync` 根本不会跑，所以待处理的值只能由变异操作自己应用。
+
+第二条对 `ListBox` / `ListView` 同样成立：它们的 `ApplyPendingSelection`
+只在 `OnSync` 里被调用，而 `AddItem` / `AddRow` 不触发布局流程——所以模型
+的下标请求在条目到达时就丢了（实测 `probe_listbox_pending_selection`）。
+
+配套的两条规则：
+
+* **推迟不等于清空**。一个指向「还不存在的条目」的模型值，控件应当显示
+  「没有选中」，但**模型要保留自己的值**——条目可能马上就到。把模型清空
+  等于把「还没到」误当成「不要了」。
+* **推迟的值不会自己触发通知**。它是模型→控件方向的落地，不是用户操作，
+  所以不发 `onSelect`（§3.6）。
+
+### 16.19 「已推送」快照只能在真的同步过之后才推进
+
+集合类控件都存着一份「上次推给原生控件的样子」的快照
+（`itemsPushed_`），同步流程靠它判断「要不要重新推」。
+
+SDK 自己的变异操作推完自己那一条之后，会把快照推进成**整个模型向量**。
+这只在**变异之前原生列表和模型是一致的**时候才对。而 `items` 是**公开
+字段**，调用者可以整个替换它——而替换**不会**立刻到达原生控件，要等下一次
+布局流程。于是原生列表可能是陈旧的：
+
+```cpp
+cb->items = { L"Apple", L"Banana" };  // 模型 2 条，原生 0 条
+cb->AddItem(L"Cherry");              // 原生收到 "Cherry" -> 1 条
+// 快照现在声称 {Apple, Banana, Cherry} == 模型
+// 于是下一次同步看到「没变化」，什么都不推
+// -> 原生列表永远停在 [Cherry]
+```
+
+快照**说谎了**，而且没有任何布局流程能修复它（实测
+`probe_items_stale_snapshot`）。
+
+修法是加一个「原生列表当前和模型一致吗」的检查
+（`detail::NativeListMatchesModel`），**只有**变异之前确实一致时才推进
+快照。检查必须在模型增长**之前**做——否则比的是一个已经含有新条目的
+模型，而原生列表还没有，结果永远是否。
+
+这条对 `ComboBox` / `ListBox` / `ListView` 三家都成立，三家各有自己的
+`NativeListIsInSync()` / `NativeRowsAreInSync()`。
+
+配套的一条：找原生行要**按文本**找，不能按下标推。原生列表陈旧时，模型
+下标命名的那一行控件根本还没有；控件排序时下标和行号又是两回事。
+所以 `ComboBox` 有了 `NativeRowOfText()`——问控件「哪一行显示这个标题」，
+而不是自己算。
+
+### 16.20 「推迟」对选中集模型同样成立，而且不能被「写回」清空
+
+`ListBox` 有**两个**绑定模型：caret 下标和**选中集**。在多选列表框里
+它们是两个不同的问题（§16.1），所以选中集**也需要自己的推迟机制**。
+
+这里有两个坑，第二个更隐蔽。
+
+**坑一：没有推迟机制。** caret 有 `ApplyPendingSelection`，选中集没有。
+所以模型说「选中第 0 和第 2 行」而行还没到时，请求**彻底丢失**。
+
+**坑二：写回把「推迟」变成了「清空」。** `SetSelectedIndices()` 结束时会把
+控件的**真实**选中集写回模型（这条规则本身是对的——控件才是真相）。但
+当请求的行**还不存在**时，控件的真实选中集是**空的**——不是因为没人要
+选，而是因为**行还没到**。把这个空集写回去，模型的请求就被**清空**了：
+
+```cpp
+Observable<std::vector<int>> sel{ {0, 2} };
+lb->bindMulti(&sel);      // 模型说第 0 和第 2 行
+lb->AddItem(L"A");        // ...而行还在路上
+// -> 模型被清成 {}，而且再也不会被应用
+```
+
+所以写回要加一个例外：**请求里的行全都存在**，才允许写回。不全存在就是
+「还在等」，模型保留自己的值。
+
+配套的一条：请求**不能部分应用**。只应用存在的那一半，控件就会显示一个
+模型没要求的选中态，而下一次同步又把模型的完整请求推回去——两边从此
+不一致。所以 `OnSync` 里的选中集推送也只在请求完全可满足时才做。
+
+### 16.21 `LBS_EXTENDEDSEL` 是创建时样式位，改不动
+
+多选列表框的 `LBS_EXTENDEDSEL` 决定控件**能不能表达一个选中集**：
+
+* `LB_GETSELCOUNT` 在单选控件上返回 **-1**（消息在那里没有意义）；
+* `LB_SETSEL` 在单选控件上被**忽略**。
+
+所以如果这个位没设上，绑定选中集就**完全无从谈起**。
+
+而这个位**改不动**：`SetWindowLongW(GWL_STYLE)` 会把样式**字**改掉，控件
+的**行为**却不变——列表框在创建时读这个位，之后就按那时的行为走。实测：
+改写之后样式字读回来带着这个位，但 `LB_GETSELCOUNT` 仍然答 -1。
+
+所以模式切换只能**重建控件**（`detail::RecreateWidget`），和
+`MCS_MULTISELECT`（月历）、`PGS_HORZ`（分页）、
+`DTS_UPDOWN`（日期时间）用的是同一条路。重建之后要把**选中集**一起
+恢复——重建出来的控件一开始什么都没选。
+
+这条同时解释了为什么 `ListBox_::OnSync` 原来那行
+`ApplyStyleBits(hwnd, LBS_EXTENDEDSEL, ...)` 是**假修复**：它让样式字
+对了，控件的行为却没变。
+
+### 16.22 `CBS_SORT` 同样是创建时样式位
+
+组合框的 `CBS_SORT` 决定控件**自己**维护一份排好序的列表。实测：样式改写
+之后样式字读回来带着这个位，但往一个装着 "Zebra" 的列表里加 "Apple"，
+"Apple" 还是落在**最后**——下拉列表根本没排序。
+
+这比「只写字段」更糟，因为 SDK 的其余部分**相信**控件在排序：
+`NativeIsSorted()` 读的是样式**字**，所以同步流程把列表当**集合**比较，
+然后按**模型**的顺序推送——每次布局流程都把调用者要求的排序撤销掉。
+
+所以 `CBS_SORT` 也只能靠**重建控件**来改（`detail::RecreateWidget`），
+和 `MCS_MULTISELECT` / `PGS_HORZ` / `DTS_UPDOWN` 同一条路。
+
+### 16.23 哪些样式位能改，哪些不能——要**实测**，不能推断
+
+「样式改写会不会改变控件行为」是**逐控件**的问题，没有统一的答案。
+
+本 SDK 实测过的结论：
+
+| 位 | 控件 | 运行时改写 |
+|---|---|---|
+| `LBS_EXTENDEDSEL` | `ListBox` | **无效**——选中集机制整个失效（§16.21） |
+| `CBS_SORT` | `ComboBox` | **无效**——下拉列表不排序（§16.22） |
+| `CBS_DROPDOWN` / `CBS_DROPDOWNLIST` / `CBS_SIMPLE` | `ComboBox` | **有效**——控件真的换了类型 |
+| `TVS_CHECKBOXES` / `TVS_EDITLABELS` | `TreeView` | **有效**——节点真的长出了勾选框 |
+| `PBS_VERTICAL` | `Progress` | **有效** |
+| `SBS_VERT` | `Scrollbar` | **有效** |
+| `MCS_MULTISELECT` | `MonthCalendar` | **无效**——控件自己会改回样式 |
+| `PGS_HORZ` | `Pager` | **无效**——同上 |
+| `DTS_UPDOWN` / `DTS_SHOWNONE` / `DTS_RIGHTALIGN` | `DateTimePicker` | **无效**——同上 |
+
+规律是：**common controls（`Sys*` 家族）会自己重新声明样式**，`SetWindowLongW`
+被静默撤销；而**经典控件**大多照办——但 `LBS_EXTENDEDSEL` 和 `CBS_SORT`
+是例外，它们在创建时读这个位并**按那时的行为走**。
+
+所以每加一个样式位字段，都要**实测**一次，而不是照着上一条推。测法就是本
+文件里那几个探针的做法：改样式字，再看**行为**（读回控件自己的答案），
+而不是只看样式字。
+
+### 16.24 「0」是合法取值时，守卫条件就不能拿它当「未指定」
+
+`Edit::maxChars` 的语义是「字符上限」，`0` 表示**没有上限**。
+
+原来的推送写成了：
+
+```cpp
+if (maxChars > 0) { SendMessageW(hwnd, EM_LIMITTEXT, maxChars, 0); }
+```
+
+理由（写进注释里的）是：「Win32 把 0 读成『上限零个字符』，推下去会把输入
+框锁死，所以跳过 0。」
+
+这个前提是**错的**，必须实测：`EM_LIMITTEXT` 的 `wParam == 0` 并不是
+「上限 0」，而是「上限设为最大值」——单行编辑框是 `0x7FFFFFFE`，多行是
+`0xFFFFFFFF`。实测（`probe_edit_limit`）：
+
+```text
+默认上限 = 2147483646（已经是最大值）
+LIMITTEXT(0) 之后 = 2147483646，文本照常能输入
+```
+
+所以旧代码有两个后果：
+
+- 模型说「无限制」，控件却留着 `EM_GETLIMITTEXT` 报告的默认值；
+- 更要命的是**解除限制这条路根本不存在**：先设 `maxChars = 5` 再设回
+  `maxChars = 0`，第二次推送被守卫跳过，控件永远卡在 5 个字符。
+
+正确做法是把 0 也推下去，并缓存「已经推过的值」让同步保持幂等
+（`EM_GETLIMITTEXT` 读不出「未设置」——它报的是控件的默认值 30000，
+而且单行/多行的「无限制」哨兵值还不一样，所以读回来比是不行的）。
+
+**通用教训**：当一个字段的**某个取值本身有明确含义**（0 = 无限制、
+-1 = 无选择、空串 = 清除）时，用 `if (field)` / `if (field > 0)` 把它当
+「未指定」过滤掉，就等于**让那个取值无法表达**。这类字段的守卫条件
+必须写成「和上次推的值比」，而不是「值是否非零」。
+
+同一个坑在 SDK 里还有几处同构的写法，都已按同一条规则改过：
+`selectedIndex = -1`（无选中）、`placeholder = ""`（清除提示）、
+`marquee = false`（关掉动画）。
+
+### 16.25 「正在被调用的那个对象」不能被调用者销毁
+
+`Signal::emit` 原来是这样调的：
+
+```cpp
+if (handlers[i]) handlers[i](ev);
+```
+
+handler 可以在分发过程中改 signal 自己的 handler 列表，于是有两条路
+跑飞：
+
+- `disconnect()` → `handlers.clear()` **销毁了栈上正在执行的那个
+  `std::function`**，`operator()` 随即在已销毁的对象上继续；
+- `connect()` → `emplace_back()` 可能 **reallocate** vector，循环正在
+  调用的那个 `std::function` 引用随之悬垂。
+
+两者都是未定义行为，而且**在普通运行下完全看不出来**——症状是随机的、
+偶尔的崩溃，不是在某个特定操作上。
+
+修法是把可调用对象**复制到局部**再调用（`auto fn = handlers[i]; fn(ev);`）。
+开销基本为零：handler 通常只捕获一两个指针，落在 `std::function` 的
+小对象缓冲里，不额外分配。
+
+`Observable::notify` 面对同样的滥用，采取的是**整表快照**（每次分发一次
+分配）。局部副本严格更便宜。
+
+**通用教训**：回调分发要区分「谁在持有」和「谁在被调用」。凡是「调用者
+可能修改容器」的场景，被调用的那个对象都必须在调用期间**独立于容器**
+存在——否则容器的一次 reallocate 就足以让正在执行的帧踩空。
+
+### 16.26 普通窗口**没有**内建 Tab 遍历
+
+SDK 的消息循环里原来写着：
+
+> Tab navigation between widgets is handled by Win32's built-in focus
+> management: focus follows Tab traversal through child hwnds automatically,
+> and we set WS_TABSTOP on the controls that should receive it
+> (Edit, ComboBox, Button, etc.).
+
+这句话的**两半都不成立**，而且是实测出来的。
+
+**第一半不成立：标准控件类不自带 `WS_TABSTOP`。** 直接用原生 Win32 建控件、
+只给最小样式，读回样式字：
+
+| 控件 | `WS_TABSTOP` |
+|---|---|
+| `BUTTON` (`BS_PUSHBUTTON`) | **无** |
+| `EDIT` | **无** |
+| `COMBOBOX` (`CBS_DROPDOWN`) | **无** |
+| `LISTBOX` | **无** |
+| `SCROLLBAR` | **无** |
+
+所以 SDK 的每个控件都缺这个位——**一个都不是 Tab 停靠点**。
+
+**第二半不成立：普通顶层窗口没有 Tab 遍历。** 内建的焦点遍历属于**对话框
+管理器**，而 SDK 的窗口是 `WS_OVERLAPPEDWINDOW`（注释里还专门说明了为什么
+不调用 `IsDialogMessageW`）。实测：给获得焦点的按钮发 `WM_KEYDOWN/VK_TAB`，
+焦点**纹丝不动**。
+
+两半加起来的后果是：**Tab 键完全无效**。键盘用户无法在表单里移动到下一个
+输入框——这是一个纯粹的可用性缺陷，而且没有任何编译期或运行期的报错。
+
+**修法分两步**，都是把「内建行为不存在」这件事补上：
+
+1. **控件带 `WS_TABSTOP`**。可聚焦的控件都要有：`Button`、`Checkbox`、
+   `Edit`、`ComboBox`、`ListBox`、`ListView`、`TreeView`、`TabControl`、
+   `Scrollbar`、`Slider`、`Hotkey`、`DateTimePicker`、`MonthCalendar`、
+   `RichEdit`。`Label` 是静态控件，不给。
+2. **SDK 自己驱动遍历**。控件的子类在 `WM_KEYDOWN/VK_TAB` 时调用
+   `GetNextDlgTabItem()` 找到下一个停靠点并 `SetFocus()`，然后**吞掉**这个
+   消息（否则 `Edit` 会插入一个制表符，`ComboBox` 会移动选中项）。
+   `Shift+Tab` 用同一个函数反向遍历。
+
+**单选组是特例**：一个单选组是**一个** Tab 停靠点（方向键在组内移动，
+Tab 跨过整组）。实测：
+
+| 配置 | Tab 顺序 |
+|---|---|
+| 只有组首带 `WS_TABSTOP` | radio → tail（**正确**） |
+| 每个 radio 都带 | radio radio radio → tail（**破坏组语义**） |
+| 都不带 | tail（**整组键盘不可达**） |
+
+所以 `WS_TABSTOP` 只加在**组首**那个 radio 上。判定规则必须和
+`Radio::ClearSiblingsInGroup` 用的是**同一条**（向前找最近的
+`groupStart`），否则停靠点和互斥范围会打架——这就是
+`Radio::IsGroupStart()` 存在的原因。
+
+### 16.27 遍历要能**钻进容器**，靠的是 `WS_EX_CONTROLPARENT`
+
+`GetNextDlgTabItem()` 只在**直接子窗口**之间走——除非那个子窗口带
+`WS_EX_CONTROLPARENT`。实测（顶层窗口带 `WS_EX_CONTROLPARENT`）：
+
+| 容器 | `WS_EX_CONTROLPARENT` | 遍历结果 |
+|---|---|---|
+| `BUTTON`（GroupBox） | 有 | 进入容器 ✅ |
+| `STATIC`（ScrollView 视口） | 有 | 进入容器 ✅ |
+| `SysTabControl32` | 有 | 进入容器 ✅ |
+| 任意 | 无 | **跳过整组** ❌ |
+
+而 SDK 的容器**全是真实 HWND**：GroupBox 是 `BUTTON`，ScrollView 的视口是
+`STATIC`，TabControl 是 `SysTabControl32`，还有 Rebar、Pager、IpAddress 的
+宿主窗口。控件在这些容器里是**孙窗口**。
+
+所以 `WS_EX_CONTROLPARENT` 要加在**每一个容器**上，外加**顶层窗口**本身
+（顶层窗口是遍历的根，没有它就只看得见直接子窗口）。
+
+这个位还有一层含义值得记下来：它声明「**这个窗口管理自己子窗口的 Tab
+顺序**」。SDK 里每个容器都确实在管理——它们各自决定子控件怎么排布。
+
+**注意隐藏和禁用**：实测 `GetNextDlgTabItem()` **自动跳过**隐藏和禁用的
+控件。所以「当前未选中的标签页上的控件」和「被禁用的按钮」都不需要
+SDK 额外过滤——这正是 Tab 行为应有的样子。
+
+**回归探针**覆盖三件事（`tools/probe_tab_order.cpp` 和
+`tools/probe_tab_order_containers.cpp`）：
+
+- 可聚焦控件带 `WS_TABSTOP`，静态控件（`Label`）不带；
+- Tab / Shift+Tab 真的移动焦点，且**钻进容器**（GroupBox、ScrollView、
+  TabControl 的页面）再走出来；
+- 一个单选组只占**一个**停靠点。
+
+### 16.28 命令 id 必须放得进 16 位——放不进就**拒绝**，不要截断
+
+`Application::Accelerator::cmd` 是 `UINT`（32 位），而**原生**加速键表是
+`ACCEL` 结构数组，`ACCEL::cmd` 是 `WORD`（16 位）。原来的代码是：
+
+```cpp
+a.cmd = (WORD)accelerators[i].cmd;
+```
+
+高位就这么**静悄悄地没了**。实测：模型说 `0x10001`，原生表里躺的是
+`0x0001`。
+
+**截断比「不匹配」更糟**——它会落到 id 空间的**别处**去。`0x10001`
+变成 `1`，于是 `Ctrl+D` 派发的是**别人**的命令（id 1 属于谁就触发谁）。
+而 `WM_COMMAND` 的 wParam 本来就只带 LOWORD，所以即便不截断，16 位以上
+的 id 也**根本无法表达**。
+
+这正是菜单栏 id 方案要小心避开同一个坑的原因（`MenuBar::IdLimit`
+= `0xFF00`，第 61 个菜单的第一项就会撞上 65536）。
+
+修法是**拒绝**，不是截断：
+
+```cpp
+if (accelerators[i].cmd > 0xFFFF) {
+    DbgLog(L"  Accelerator: command id %u does not fit in 16 bits — "
+           L"the accelerator was skipped", (unsigned)accelerators[i].cmd);
+    continue;
+}
+```
+
+这样那个快捷键**什么都不做**——一个看得见、也无害的失败，胜过一次
+静悄悄的错误派发。
+
+**通用教训**：模型字段的宽度和承载它的原生结构的宽度如果不一致，
+**截断是最坏的处理方式**。要么在**入口处拒绝**（明确报错），要么把
+模型字段也收窄到原生能表达的宽度——但绝不能让它悄悄变成另一个值。
+一个数被改小之后，通常不会「匹配失败」，而是「匹配到别人」。
+
+### 16.29 头文件里的常量**可能是错的**——样式位要**实测**
+
+MinGW 的 `<commctrl.h>` 里：
+
+```c
+#define DTS_TIMEFORMAT 0x9
+```
+
+真实的 Win32 值是 **`0x0008`**。`0x9` 是「时间格式 **且** 带上下微调
+按钮」（`DTS_UPDOWN` 是 `0x1`）。
+
+实测（`SysDateTimePick32`）：
+
+| 创建样式 | 控件子窗口 | 显示 |
+|---|---|---|
+| `0x08`（真正的 `DTS_TIMEFORMAT`） | 无 | `13:45:30` |
+| `0x09`（MinGW 的 `DTS_TIMEFORMAT`） | **有一个 `msctls_updown32`** | `13:45:30` |
+
+所以「只显示时间」的选择器会**长出没有人要的上下微调按钮**。
+
+修法是把这些样式位**在 SDK 里自己写一遍**，不依赖头文件：
+
+```cpp
+inline constexpr DWORD kDTS_TIMEFORMAT = 0x0008;
+```
+
+**通用教训**：Windows 头文件里的常量不是圣旨。**样式位**尤其要实测
+——它们的值互相重叠、互相组合，抄错一位就会得到一个**看起来能用**
+但行为完全不对的控件。凡是「这个位是什么意思」影响行为的，都要用
+一个**最小实验**去核对：建一个控件，读回它的样式字，看它长什么样。
+
+### 16.30 「日期 + 时间」在 Win32 里**没有**对应的样式位
+
+Win32 的日期时间选择器只有四种形态：短日期、长日期、世纪日期、时间。
+`DTS_SHORTDATEFORMAT` 是 **`0x0`**，所以：
+
+```cpp
+style |= DTS_SHORTDATEFORMAT | DTS_TIMEFORMAT;   // 等价于只有 DTS_TIMEFORMAT
+```
+
+而「时间格式」的含义是**把日期藏起来**。
+
+实测：原来的 `Kind::DateTime` 选择器显示的是 `13:45:00`——**日期不见了**。
+
+Win32 没有「同时显示两者」的样式位，唯一的办法是**自定义格式串**：
+
+```cpp
+inline constexpr const wchar_t* kDateTimeFormat = L"yyyy-MM-dd HH:mm";
+```
+
+实测：`DTS_TIMEFORMAT` + `DTM_SETFORMATW(L"yyyy-MM-dd HH:mm")` 显示
+`2024-06-15 13:45`——两者都在。
+
+**通用教训**：当控件的能力是**离散的**（几个预设形态），而你需要的是
+**连续**的组合时，**预设之外的东西必须自己拼**。找到一个「预设 + 自定义
+格式」能覆盖的路径，比指望某个预设刚好够用要可靠。
+
+### 16.31 创建时样式位**全部**都要重建，不能只重建「行为位」
+
+`DateTimePicker::OnSync` 原来只对 `DTS_UPDOWN` / `DTS_SHOWNONE` /
+`DTS_RIGHTALIGN` 强制重建，理由是「格式位可以用 `DTM_SETFORMAT` 改」。
+
+但 `DTM_SETFORMAT` 只接受**自定义格式串**——它没法在「短日期」和
+「长日期」之间切换，也没法把日期选择器变成时间选择器。
+
+于是 `longFormat` 和 `kind_` 这两个**公开字段**看着是活的，改了**什么
+都不发生**。实测：`longFormat = false` 之后样式字仍然是 `0x04`
+（`DTS_LONGDATEFORMAT`）。
+
+修法是把**全部**由 SDK 管理的样式位一起比较：
+
+```cpp
+inline constexpr DWORD kDTS_MANAGED = kDTS_UPDOWN | kDTS_SHOWNONE |
+                                      kDTS_LONGDATEFORMAT | kDTS_TIMEFORMAT |
+                                      kDTS_RIGHTALIGN;
+```
+
+**通用教训**：「这条消息能改这个属性吗」和「这个属性是创建时的吗」是
+**两个**问题。一个属性可以是创建时的，**同时**又有一条消息能改它——
+那得**逐个属性**回答，不能按「行为位 / 外观位」粗分类。
+
+### 16.32 「没有值」的标记不能和「合法取值」撞车
+
+SDK 用「`wYear == 0`」表示「没有日期」。这对日期选择器是对的——一个
+没有日期的 `SYSTEMTIME` 确实不是日期。
+
+但**时间**没有日期。一个「09:30」的 `SYSTEMTIME` 天然 `wYear == 0`，
+于是：
+
+* `SetValue({hour=9, minute=30})` 被当成「没有值」，推 `GDT_NONE`，
+  **时间永远到不了控件**；
+* 绑定模型拿到的是空字符串——用户的时间**凭空消失**。
+
+Win32 这边也是同一件事：`DTM_SETSYSTEMTIME` 收到一个**没有日期**的
+`SYSTEMTIME` 会**直接失败**（返回 0），控件保持旧值。
+
+修法有两条，缺一不可：
+
+1. **标记与取值分开**。时间值的「有值」标记是 `wYear != 0`
+   （用一个保留年份），「没有值」是**整个 `SYSTEMTIME` 全零**——
+   不能用「时钟读数为零」当标记，否则**午夜不可达**。
+2. **写控件时补上日期**。Win32 不接受没有日期的值，所以写之前把日期
+   部分临时填成**今天**，写完再从模型里去掉。
+
+```cpp
+if (kind_ == Kind::Time) {
+    if (detail::IsZeroSystemTime(v)) { /* 没有值 */ }
+    SYSTEMTIME withDate = v;
+    const SYSTEMTIME today = detail::TodaySystemTime();
+    withDate.wYear = today.wYear;  // Win32 不接受没有日期的值
+    withDate.wMonth = today.wMonth;
+    withDate.wDay = today.wDay;
+    DateTime_SetSystemtime(hwnd, GDT_VALID, &withDate);
+}
+```
+
+**通用教训**：一个「空值标记」必须在**整个值域**里是**可达的**。用
+`0` / 空字符串 / 全零结构体当标记之前，先确认这个标记**不撞上任何
+合法取值**——午夜 `00:00:00`、空列表的第 0 项、数字 `0` 都是这类
+陷阱。
+
+### 16.33 写回模型前，**先**更新控件
+
+`MonthCalendar_::SetSelectionText()` 原来是：
+
+```cpp
+value = from;
+valueEnd = to;
+if (bindValue) bindValue->set_if_different(GetSelectionText());  // 读的是旧值
+if (!hwnd) return;
+::SendMessageW(hwnd, MCM_SETCURSEL, 0, (LPARAM)&value);         // 控件才更新
+```
+
+两个问题叠在一起：
+
+1. **写回的是旧值**。`GetSelectionText()` 从**控件**里读选择——控件
+   这时还是**改之前**的选择。
+2. **重入把值冲掉了**。写回的旧值和模型里的新值**不一样**，于是模型
+   触发监听器，监听器回调 `SetSelectionText()`，把 `value` 覆盖成旧
+   日期；控件随后也被写成旧日期。
+
+实测：`SetSelectionText("2024-06-15")` 之后，**模型和控件都停在今天**。
+
+修法两条：
+
+* **先更新控件，再写回模型**；
+* 写回的文本**从模型构造**，不从控件读回来：
+
+```cpp
+if (hwnd) ::SendMessageW(hwnd, MCM_SETCURSEL, 0, (LPARAM)&value);
+if (bindValue) bindValue->set_if_different(SelectionTextFromModel());
+```
+
+**通用教训**：**写回**模型时用的值，必须是**刚刚设置的那个值**——
+不是「从某个来源读回来的当前值」。而「读回来」这个动作放在写入
+**之前**，就是典型的时序错误：读回来的必然是**旧**的。
+
+更一般的说法：**先改变世界，再报告变化**。反过来做，报告的就是变化
+**之前**的状态。
+
+### 16.34 范围、选中范围这类**约束**要放在模型里
+
+`DateTimePicker::SetRange()` 原来把 `DTM_SETRANGE` 发给控件就完了，
+**范围不在模型里**。后果有两个：
+
+* `OnSync()` 没有办法重新推送它，也没法发现它丢了；
+* **重建控件**（改任何创建时样式位都会重建）会把范围**整个丢掉**——
+  新控件默认没有任何范围。
+
+实测：设了 `2024-01-01 .. 2024-12-31`，然后翻转 `showUpDown`，
+`DTM_GETRANGE` 回答「没有范围」。
+
+`MonthCalendar_` 本来就是对的（模型里有 `rangeMin` / `rangeMax`，
+`OnSync` 负责推送），日期时间选择器按同样的形状改齐。
+
+**通用教训**：**控件会被重建**。凡是「只存在于原生控件里」的状态，
+在重建时都会**静默丢失**。凡是**控件状态**（范围、选中集、多选模式、
+排序方式）就该放在**模型**里，由 `OnSync` 负责推送——这样重建之后
+`OnCreate` 重新推一遍，状态就回来了。
+
+### 16.35 一个返回值里可能**塞了不止一个**信息
+
+`MCM_GETFIRSTDAYOFWEEK` 的返回值是：
+
+```
+  31 30                    15 14 13 12 11 10  9  8  7  6  5  4  3  2  1  0
++-------+-----------------+---------------------------------------------+
+|  1    |       0         |                  day of week                 |
++=======+=================+=============================================+
+   "已设置"标记                星期几
+```
+
+低 16 位是**星期几**，高 16 位是「这个值**是不是被显式设置过**」的标记。
+
+原来的代码把**整个返回值**直接交出去：
+
+```cpp
+int GetFirstDayOfWeek() const {
+    return hwnd ? (int)::SendMessageW(hwnd, MCM_GETFIRSTDAYOFWEEK, 0, 0) : 0;
+}
+```
+
+实测：`SetFirstDayOfWeek(1)` 之后 getter 回答 **65537**，不是 1。
+
+修法是**只取低 16 位**：
+
+```cpp
+return (int)(::SendMessageW(hwnd, MCM_GETFIRSTDAYOFWEEK, 0, 0) & 0xFFFF);
+```
+
+**通用教训**：拿到一个消息返回值之后，先查清楚它的**每个位**是什么
+意思。凡是**位域**（几个标志挤在一个整数里），**整体**转发给上层
+几乎一定是错的——上层只会把它当一个数用。
+
+`MCM_GETFIRSTDAYOFWEEK` 的实测：
+
+| 设置 | 返回 |
+|---|---|
+| 未设置 | `0` |
+| `SET(0)` | `65536` |
+| `SET(1)` | `65537` |
+| `SET(6)` | `65542` |
+
+### 16.36 「今天」和「一周的第一天」也是**模型状态**
+
+`MonthCalendar_::SetToday()` 和 `SetFirstDayOfWeek()` 原来把消息发给
+控件就完了——**值不在模型里**。于是：
+
+* 重建控件（翻转 `multiSelect` 就会重建）把两个值**整个丢掉**；
+* 重建后的日历回到**系统默认的星期几**和**真正的今天**。
+
+实测：设了「今天 = 2001-02-03」，翻转 `multiSelect` 之后
+`MCM_GETTODAY` 回答 `2026-10-31`。
+
+修法和范围一样：进模型，`OnCreate` 和 `OnSync` 负责推送。
+
+`SetBoldDates()` 也是同一类问题——`MCM_SETDAYSTATE` 的内容只在控件
+里，重建就没了。
+
+**通用教训**：见 §16.34。「控件状态」清单不只有**选中集**和**范围**——
+**一周的第一天**、**今天**、**加粗的日期**、**滚动位置**、**排序方式**
+都是。列一份「这个控件有哪些状态」的清单，逐个确认它在**模型**里。
+
+### 16.37 Radio 的分组：模型规则必须和原生规则**逐位相等**
+
+Radio 组有两个实现——**模型侧**（`groupStart` 字段）和**原生侧**
+（Win32 的 `WS_GROUP` 样式位）。两边对「组从哪开始、到哪结束」的理解
+必须完全一样，否则屏幕和模型各说各话。
+
+原生规则实测（4 个 radio，穷举 16 种 `WS_GROUP` 组合，逐对点击测出原生
+分组，再和模型分组比对）：
+
+| `WS_GROUP` 位 | 原生分组 | 模型分组 | |
+|---|---|---|---|
+| `0000` | AAAA | AAAA | 一致 |
+| `0100` | AAAA | ABBB | **不一致** |
+| `0010` | AAAA | AABB | **不一致** |
+| `0110` | ABAA | ABCC | **不一致** |
+| `0001` | AAAA | AAAB | **不一致** |
+| `0101` | ABBA | ABBC | **不一致** |
+| `0011` | AABA | AABC | **不一致** |
+| `0111` | ABCA | ABCD | **不一致** |
+| `1100` | ABBB | ABBB | 一致 |
+| `1010` | AABB | AABB | 一致 |
+| `1110` | ABCC | ABCC | 一致 |
+| `1111` | ABCD | ABCD | 一致 |
+
+规律很干净：**所有不一致的组合，第 0 个 radio 都没有 `WS_GROUP`。**
+Win32 在这种情况下不封口第一组，第 0 个 radio 落进最后一个带 `WS_GROUP`
+的 radio 所在的那一组——而模型认为它独立成组。
+
+```text
+Radio A, B(groupStart), C
+  点 A，再点 B
+    模型：A、B 不同组 → A 保持选中
+    屏幕：A、B 同组   → A 被清掉
+```
+
+修法：`WS_GROUP` 设在**模型的组起始** radio 上（详见 §12.3.3），16 种
+组合下原生分组与模型分组全部相等。
+
+**测量时的坑。** 判定「原生分组」不能靠「点了 B 之后 A 还在不在」——
+那测的是**点击**的行为，而 Win32 的自动互斥**只在用户点击时发生**。
+正确做法是「点 i，再点 j，看 j 是否把 i 清掉了」，且两个点击之间**不能**
+重置状态（重置成全不选中会把要观察的现象抹掉）。第一版探针就是在这里
+写错了，测出来的矩阵自相矛盾。
+
+### 16.38 样式位在**运行期**也能改
+
+Win32 **认运行期改的 `WS_GROUP` 位**：改完样式，分组立刻随之改变，
+不需要重建控件（实测）。所以 `groupStart` 这个**公开可变**字段在运行期
+被改动后，原生侧是能跟上的——`Radio::OnSync` 现在按模型的组起始重新
+施加这个位（`WS_TABSTOP` 同理：组起始是整组的唯一 tab stop）。
+
+走的是 **`RequestSync`** 而不是 `RequestLayout`：后者只做 measure +
+arrange，原生控件由**另一个 sync pass** 更新（§12）。两个 API 都收**根
+控件**——传一个已经被 `move` 掉的 `unique_ptr` 等于什么都没做，而且
+**不报错**。
+
+**通用教训**：§13.2 讲的是样式位「写一次就再也不动」是 bug；这一条是
+它的**另一半**——可变的字段要在每次 sync 时**重新推导**出对应的样式位，
+而不是只在 `OnCreate` 里算一次。判据是「这个字段的值会不会变」，
+不是「这个位在不在 `OnCreate` 里设过」。
+
+### 16.39 样式位分两类：**行为位**与**外观位**
+
+`detail::ApplyStyleBits` 原来**一律**带 `SWP_FRAMECHANGED`。这个标志并
+不便宜——实测（同一台机器，20000 次样式翻转，无主题控件）：
+
+| 控件 | 带 `SWP_FRAMECHANGED` | 不带 |
+|---|---|---|
+| `BUTTON`   | 398 µs/次 | 33 µs/次 |
+| `STATIC`   | 395 µs/次 | 29 µs/次 |
+| `EDIT`     | 395 µs/次 | 28 µs/次 |
+| `LISTVIEW` | 405 µs/次 | 27 µs/次 |
+| `TREEVIEW` | 913 µs/次 | 401 µs/次 |
+
+也就是**贵 10~14 倍**。而它带来的只有一次 `WM_NCCALCSIZE`——**并不会触发
+重绘**（实测：三种改样式的方式——裸 `SetWindowLong`、`SetWindowPos`、
+`SetWindowPos + SWP_FRAMECHANGED`——都不产生 `WM_PAINT`；`SWP_FRAMECHANGED`
+只多一次 `WM_NCCALCSIZE`）。
+
+关键在于**样式位分两类**：
+
+* **行为位**（BEHAVIOUR）——改变控件的**响应**，不改变它**画成什么样**：
+  `ES_NUMBER`（拒收非数字）、`ES_UPPERCASE` / `ES_LOWERCASE`（强制大小写）、
+  `ES_WANTRETURN`（回车是换行还是触发默认按钮）、`BS_AUTO3STATE`（第三态）、
+  `WS_GROUP`（哪些 radio 互斥）、`WS_TABSTOP`（是否在 tab 序里）、
+  `ACS_AUTOPLAY`（打开片段时是否自动播放）。
+  **实测：这些位只靠样式字就生效**，不需要重算非客户区。
+
+* **外观位**（APPEARANCE）——改变控件**怎么画**：`SS_RIGHT` / `SS_CENTER`
+  （标题对齐）、`TVS_CHECKBOXES` / `LVS_EX_CHECKBOXES`（画出复选框）、
+  `BS_LEFTTEXT`（标题挪到框左边）、`SBS_VERT` / `PBS_VERTICAL` /
+  `TBS_VERT`（朝向）、`LVS_EDITLABELS`（可重命名）、`TBSTYLE_LIST`。
+  这些需要非客户区重算，控件才会按新样式画。
+
+于是 `ApplyStyleBits` 拆成两个：
+
+```cpp
+detail::ApplyStyleBits(hwnd, ES_NUMBER, want ? ES_NUMBER : 0);               // 行为位
+detail::ApplyStyleBitsFrame(hwnd, BS_LEFTTEXT, leftText ? BS_LEFTTEXT : 0);  // 外观位
+```
+
+* `ApplyStyleBits` —— 行为位：**不**带 `SWP_FRAMECHANGED`。
+* `ApplyStyleBitsFrame` —— 外观位：带 `SWP_FRAMECHANGED`。
+
+**为什么值得做**：贵 10~14 倍的标志，就不该花在行为位上；而这条路径
+（sync pass）在每次布局时都会走。
+
+SDK 层的实测（同一个 `Edit`，运行期翻转该位后 `RequestSync`）：
+
+| 位 | 类别 | 每次变更 |
+|---|---|---|
+| `ES_NUMBER` | 行为位 | **19.68 µs** |
+| `ES_PASSWORD` | 外观位 | **340.20 µs** |
+
+差 **17 倍**。改动之前两者都是 340 µs——行为位白付了 17 倍的钱。
+
+**注意**：拆分是**按位**判定的，不是按控件判定的。同一个控件上两类位都有
+（`Edit` 的 `ES_NUMBER` 是行为位、`ES_PASSWORD` 是外观位），所以同一个
+`OnSync` 里可以同时调用两个版本。
+
+**另一个坑**：`ApplyStyleBits` 的「样式没变就提前返回」守卫**依然保留**。
+没有它，每次 sync 都会真的改一次样式并重算一次非客户区——那才是每帧都
+触发。
+
+
+
+
+### 16.40 sync pass 必须**幂等**：没变的东西不许碰
+
+一个 layout pass 的成本，不在「真的要改」的控件上，而在**根本没变的**控件
+上——因为后者占绝大多数。
+
+实测（SDK 内部，同一台机器）：
+
+| 动作 | 每次 |
+|---|---|
+| `InvalidateRect(TRUE)` + `UpdateWindow`（一对） | **125~208 µs** |
+| 空操作的 `SetWindowPos`（位置尺寸都没变） | **6.7 µs** |
+| 读一次标题并比较 | **0.01~1.5 µs** |
+
+也就是说，**一次幂等的 sync pass，60~95% 的时间花在了「重画一遍没变的
+控件」上**。
+
+#### 16.40.1 重画要**条件化**
+
+`Button` / `Label` / `Checkbox` / `Radio` 的 `OnSync` 原本**无条件**地以
+
+```cpp
+::InvalidateRect(hwnd, nullptr, TRUE);   // erase = TRUE
+::UpdateWindow(hwnd);                    // 同步重画
+```
+
+收尾。这一对之所以昂贵，是因为 `UpdateWindow` 是**同步**的：它当场把控件
+画一遍。
+
+改法是把「画出来的东西变了没有」记成一个 `bool painted`，收尾时改成
+
+```cpp
+detail::RepaintIfChanged(hwnd, painted);
+```
+
+`painted` 为真的条件是**画出来的东西**变了：标题变了、勾选态变了、外观
+样式位翻了、或者**尺寸**变了。
+
+**为什么尺寸变了也要重画**：resize 会让更新区变成**残缺的**——旧客户区
+和新客户区是两个不同的矩形，它们的并集可能盖不住整个客户区，落在外面的
+像素**永远不会被画到**。这就是那个「中间有个洞」的 bug 的成因。`UpdateWindow`
+**单独用不能**修好它，只有 `InvalidateRect(hwnd, nullptr, TRUE)` 能——整个
+客户区和任何东西求并，得到的还是整个客户区。
+
+实测（像素级）：一个标题变了、随后又被 resize 的 `STATIC`，**没有**整块
+invalidate 时，9000 个客户区像素里有 9000 个落在更新区**之外**；有整块
+invalidate 时是 0 个。
+
+#### 16.40.2 位置要**缓存**
+
+`SetWindowPos` 到窗口**已经在**的位置不是免费的（~6.7 µs），而它过去是对
+**每个**控件在**每次** sync pass 上都发一次的。
+
+于是 `Widget` 记住上次真正推下去的**像素**矩形：
+
+```cpp
+detail::RectPx posApplied_{ -1, -1, -1, -1 };
+bool posAppliedValid_ = false;   // 首次 sync 一定会推
+bool sizeChanged_ = false;       // 这一次 sync 改的是尺寸吗
+```
+
+缓存放在**像素**空间——`SetWindowPos` 工作的那个空间——所以比较不会和实际
+推下去的东西对不上。DIP→px 的换算只在 `ToPx` 里做一次，用的是 SDK 唯一
+那条舍入规则。
+
+**缓存什么时候必须失效**：窗口被**重建**的时候。重建出来的窗口是一个
+**新**的 HWND，它对自己的位置一无所知（落在 (0,0)，尺寸未知）。所以
+`detail::RecreateWidget` 会把 `posAppliedValid_` 清成 `false`，`Pager` 清理
+被它连带销毁的子控件时也一样。
+
+`sizeChanged_` 描述的是**这一次** pass，不是「历史上改过」——所以在矩形
+没变的那条分支上必须**清掉**。忘了清，每个控件就会永远觉得自己该重画，
+而那正是这一整轮优化要消掉的开销。
+
+#### 16.40.3 其它几处也要缓存
+
+| 位置 | 原来 | 现在 |
+|---|---|---|
+| `EnableWindow` | 每次 sync 都发 | `enabledApplied_` 缓存 |
+| `Widget::ApplyVisible` | 每次 tab pass 都发 `SetWindowPos` | **读回原生 style word** 比对 |
+| `ScrollView_::ApplyVisible` | 每次 sync 都对 viewport + bar 各发一遍 | **读回原生 style word** 比对（`acceptFiles` 仍用缓存） |
+| `Edit` 的 `EM_SETCUEBANNER` | 空字段每次 sync 都发 | `cueBannerApplied_` / `cueBannerSuppressed_` 缓存 |
+
+#### 16.40.3.1 可见性**不能**缓存「输入」，必须读回原生状态
+
+`Widget::ApplyVisible` 曾经缓存**两个输入**（`show` 和 `visible`），只在
+两者都没变时跳过 `SetWindowPos`。这个设计是**错的**——见
+[§16.41](#16411-wm_setredraw-true-会把隐藏窗口重新显示出来)。
+
+理由：缓存记的是「**SDK 认为**窗口是什么状态」，而原生窗口的可见性可以
+被 SDK 之外的代码改掉。任何一处改动都会让缓存说谎，而缓存说谎的代价是
+**窗口永远回不到正确状态**——因为缓存说「没变」，于是那次本该纠正它的
+`SetWindowPos` 永远不会被发出。
+
+正确的做法是**读回原生状态**：一次 `GetWindowLongW(hwnd, GWL_STYLE)`，
+看 `WS_VISIBLE` 位。它
+
+* 不会过期——问的就是窗口本身；
+* 没有任何副作用——不发消息、不改状态；
+* 比缓存更便宜——一次 `GetWindowLongW` 比一串分支判断还快。
+
+于是：
+
+```cpp
+const bool wantVisible = (show && visible);
+const LONG style = ::GetWindowLongW(hwnd, GWL_STYLE);
+if (((style & WS_VISIBLE) != 0) == wantVisible) return;   // 已经是对的，什么都不做
+::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+               (wantVisible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+```
+
+`visible` 那一半仍然要参与判断：控件**自己**被应用隐藏了
+（`visible = false`），即使容器说「显示」，它也必须保持隐藏。
+
+`ScrollView_::ApplyVisible` 同理——它的 `viewport` 和 `bar` 都没有
+`hwnd`，所以同样只能读回 style word。`AppliedState` 缓存保留，但**只
+缓存 `acceptFiles`**（这个没有别人会偷偷改），可见性**和** `enabled`
+都不再进缓存——`enabled` 的理由见
+[§16.43](#16413-sbm_setscrollinfo-会把控件重新启用)。
+
+#### 16.40.4 读标题**不要分配内存**
+
+`CaptionNeedsUpdate` 在 sync 热路径上对**每个**控件调用一次，而它原本
+是 `WindowCaption(hwnd) != want`——`WindowCaption` 返回 `std::wstring`，
+**每次比较都堆分配一次**。
+
+改成分三步，最便宜的先做：
+
+1. 先比**长度**。长度不同就是不同，根本不用读。
+2. 短标题读进**栈上**的缓冲区再 `memcmp`。这覆盖了绝大多数真实标题。
+3. 超过栈缓冲区的走原来的堆路径——正确性**不依赖**缓冲区大小。
+
+同样地，`Button::OnSync` 里的 `const std::wstring want = bindText ? bindText->get() : text;`
+也去掉了拷贝：三元表达式的两个分支一个是 `const std::wstring&`、一个是
+`std::wstring`，结果类型被**提升**成了值，于是每次 sync 都拷一份整个
+字符串。
+
+#### 16.40.5 换行的结果也要**缓存**
+
+`Label` 的 `wrap` 模式要在 sync pass 里把文本**断开**——一次分词加每个词
+一次文本测量。对一棵**没变**的树，这笔开销每次 frame 都付一遍，而结果**根本
+不可能变**。
+
+缓存的键是**文本 + 宽度 + DPI 比例**：宽度会随窗口 resize 变，文本会随
+模型变。
+
+#### 16.40.6 实测
+
+16 个控件的一次幂等 layout+sync：
+
+| 控件 | 改动前 | 改动后 | 倍数 |
+|---|---|---|---|
+| `Radio`   | 214.3 µs | 3.2 µs | **67×** |
+| `Checkbox`| 156.4 µs | 3.0 µs | **52×** |
+| `Button`  | 220.5 µs | 2.0 µs | **110×** |
+| `Label`   |  90.8 µs | 1.7 µs | **53×** |
+
+整套测量的探针是 `probe_sync_bench`（可复现）：
+
+```
+=== raw native costs ===
+
+  a no-op SetWindowPos                  6.144 us
+  InvalidateRect(TRUE)+UpdateWindow    81.485 us
+
+=== an idempotent layout+sync pass (21 widgets) ===
+
+  the whole pass                      57.754 us
+  per widget                           2.750 us
+  the layout pass alone                 3.289 us
+  the sync pass alone                  51.516 us
+```
+
+**注意**：上面那张「改动前」的表里的数字，是**单个控件**的 sync 成本；
+`probe_sync_bench` 里的 2.75 µs 是**一整棵树**的平均值（21 个控件），
+两者不可直接比较——一个是「这个控件的 sync 有多贵」，另一个是「整棵树
+一次 pass 摊到每个控件有多贵」。
+
+回归探针：`probe_sync_repaint_idempotent`（外侧重画计数）、
+`probe_sync_cache`（位置缓存 + 标题比较的正确性）、
+`probe_sync_bench`（基准测量）。
+
+#### 16.41 `WM_SETREDRAW TRUE` 会把隐藏窗口重新显示出来
+
+这一节记录一个**实测出来的 Win32 行为**，以及它引发的连锁 bug。
+
+**实测结果**（原始 Win32，不经过 SDK）：
+
+```
+hidden                             wsvis=0 isVisible=0
+after WM_SETREDRAW TRUE            wsvis=1 isVisible=1   <-- 复活了！
+hidden again                       wsvis=0 isVisible=0
+after RedrawWindow                 wsvis=0 isVisible=0
+hidden again 2                     wsvis=0 isVisible=0
+after DeferWindowPos               wsvis=0 isVisible=0
+hidden again 3                     wsvis=0 isVisible=0
+after ShowWindow SW_SHOW           wsvis=1 isVisible=1
+```
+
+也就是说，把隐藏窗口的 `WS_VISIBLE` 位弄回来的办法只有两个：显式的
+`SW_SHOW`，和 **`WM_SETREDRAW TRUE`**。后者完全不像——它听起来只是
+「重新打开绘制」。
+
+**它怎么变成 bug 的**：`ScrollView_::OnSync` 用
+
+```cpp
+::SendMessageW(viewport, WM_SETREDRAW, FALSE, 0);   // 关上绘制阀门
+...                                                  // 移动子控件
+::SendMessageW(viewport, WM_SETREDRAW, TRUE, 0);    // 打开阀门
+```
+
+来把整棵子树的重绘攒成一次。而一个**没有选中**的页签里的
+`ScrollView`，它的 `viewport` 正是被隐藏的。打开绘制阀门 = **把它显示
+出来**。于是隐藏页的内容浮到了选中页上面。
+
+**缓存让情况更糟**。当时 `Widget::ApplyVisible` 缓存的是**输入**
+（`show` / `visible`）。`WM_SETREDRAW` 没有改这两个输入，所以缓存说
+「没变」，**跳过了那次本该纠正它的 `SetWindowPos`**。窗口就此一直可见
+——而且是**永久**的，因为缓存永远认为状态是对的。
+
+**修复**分两半：
+
+1. **根因**：`ScrollView_::OnSync` 只在 viewport **真的可见**时才去开
+   它的绘制阀门。隐藏的 viewport 本来就没有东西要重画，跳过整段红舞
+   既正确又更便宜。
+2. **兜底**：`Widget::ApplyVisible` 和 `ScrollView_::ApplyVisible` 改成
+   **读回原生 style word**（见 [§16.40.3.1](#164031-可见性不能缓存输入必须读回原生状态)）。
+   这样即使有别处把窗口显示了出来，下一次 pass 也会把它纠正回去——而
+   不是像缓存那样**永久相信一个已经错了的状态**。
+
+回归探针：`probe_setredraw_visibility`（覆盖「隐藏页不被复活」「切过去
+能显示」「切回来能隐藏」三个方向，以及原始 Win32 行为本身的对照）。
+`probe_scrollview_hidden_tab` 覆盖同一条路径的自同步版本（`scrollTo`）。
+
+#### 16.42 「签名」比较不要再分配内存
+
+`MenuBar_` / `Toolbar_` / `Rebar_` / `TabControl_` 都要判断「模型变了吗」。
+它们的做法是**建一份签名**再和上次存的比：
+
+```cpp
+const std::vector<ButtonSignature> sig = Signature();   // 每个按钮一次堆分配
+if (sig != buttonsPushed_) { ... }
+```
+
+问题在于这个函数**每次 sync 都跑**，而签名里全是 `wstring`——所以一棵
+没变的工具栏，每帧要分配「按钮个数」个字符串，再加上向量本身的分配，
+然后**全部扔掉**。
+
+**改成并排比较**：模型和上次存的签名一起遍历，逐项比对。模型没变时
+成本是每项一次字符串比较，**零分配**。
+
+```cpp
+bool MatchesSignature(const std::vector<ButtonSignature>& sig) const {
+    if (sig.size() != buttons.size()) return false;
+    for (size_t i = 0; i < buttons.size(); ++i) {
+        if (sig[i].text != buttons[i].text) return false;
+        ...
+    }
+    return true;
+}
+```
+
+签名**本身**只在**真的变了**的时候才重建——因为重建它的那条路径本来
+就需要它。
+
+同样的处理落在：
+
+| 位置 | 原来 |
+|---|---|
+| `MenuBar_::OnSync` | 每次 sync 建一份 `vector<vector<wstring>>` |
+| `Toolbar_::OnSync` | 每次 sync 建一份 `vector<ButtonSignature>` |
+| `Rebar_::SyncBands` | 每次 sync 建一份 `vector<BandSignature>` |
+| `TabControl_::OnSync` | 每次 sync 建一份 `vector<wstring>`（标题） |
+
+`DateTimePicker::effectiveFormat()` 也是同一类：它返回 `std::wstring`
+**值**，每次 sync 都为格式串分配一次。改成返回**成员引用**，默认格式在
+`kind_` 变化时才重新解析——`kind_` 是**公开字段**，所以解析结果必须跟着
+它走，但「有没有变」是一次整数比较。
+
+`ComboBox_::ApplyPendingText()` 里的 `const std::wstring want =
+bindText->get();` 同理：`get()` 返回的是**常量引用**，拷贝它是一次纯粹
+的堆分配。
+
+#### 16.43 `SBM_SETSCROLLINFO` 会把控件**重新启用**
+
+这一节记录第二个实测出来的 Win32 行为——它和
+[§16.41](#16411-wm_setredraw-true-会把隐藏窗口重新显示出来) 是**同一个
+形状**的 bug：SDK 自己发出的某个消息，把 SDK 刚刚推上去的状态**抹掉**了。
+
+**现象**：`ScrollView` 的滚动条在被 `enabled = false` 禁用之后，一次
+sync pass 就自己变回可用；`probe_widget_state` 的
+`ScrollView scrollbar honours enabled=false` 挂了。
+
+**定位**：逐步二分。style word 的差值就是答案：
+
+| 操作 | style word | `IsWindowEnabled` |
+|---|---|---|
+| 刚创建 | `0x50000001` | 1 |
+| `EnableWindow(bar, FALSE)` | `0x58000001` | 0 |
+| `SBM_SETSCROLLINFO` | **`0x50000001`** | **1** |
+
+`0x08000000` 就是 `WS_DISABLED`。也就是说 **`SBM_SETSCROLLINFO` 会清掉
+`WS_DISABLED`**——滚动条控件在收到范围更新时，把自己重新设成可用状态。
+
+**为什么缓存救不了**：`ScrollView_::ApplyVisible` 之前用 `AppliedState`
+缓存 `enabled`，只在「模型变了」时才发 `EnableWindow`。控件自己抹掉
+`WS_DISABLED` 之后，模型没变、缓存没变，于是 `EnableWindow(FALSE)` **再也
+不会重发**——禁用状态被**永久**丢弃。
+
+这和 §16.41 是同一个教训：**缓存记的是「SDK 认为窗口是什么状态」，
+而原生窗口的状态可以被 SDK 之外的代码改掉**。§16.41 里动手改的是
+`WM_SETREDRAW`，这里动手改的是控件自己。
+
+**修法**：和 §16.41 一样，**读回原生 style word** 来判断 `enabled`，
+不再信任缓存：
+
+```cpp
+const LONG style = ::GetWindowLongW(h, GWL_STYLE);
+const bool isEnabled  = (style & WS_DISABLED) == 0;
+const bool needEnabled = (isEnabled != enabled);
+```
+
+代价是每窗口一次 `GetWindowLongW`（比 `EnableWindow` + 样式传播便宜
+得多），换来的是**状态永远不会丢**。
+
+同样的修法落在**所有**会发消息的控件上：
+
+| 位置 | 说明 |
+|---|---|
+| `Widget::SyncPosAndEnable` | 共享路径，改成读回 `WS_DISABLED` |
+| `ScrollView_::ApplyVisible` | viewport + bar 各自读回 |
+| `Scrollbar_::OnSync` | `SetScrollInfo` 在 `SyncPosAndEnable` **之后**发，所以要在**之后**补一次禁用 |
+
+`Scrollbar_` 那一条值得单独说：它的 `OnSync` 先调共享路径（推
+`enabled`），**再**发 `SBM_SETSCROLLINFO`（把禁用抹掉）。所以共享路径
+推对了也没用——必须在范围推送**之后**再推一次。
+
+**顺带删掉** `Widget::enabledApplied_` 这个缓存：它的存在理由（避免
+每次都发 `EnableWindow`）现在由「读回 style word」这个更便宜的手段
+覆盖了，缓存反而是**错误的**信息来源。
+
+覆盖这条路径的探针：`probe_widget_state`。
+
