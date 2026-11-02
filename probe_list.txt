@@ -173,3 +173,17 @@ probe_sync_repaint_idempotent
 probe_sync_cache
 probe_sync_bench
 probe_strip_comments
+probe_static_teardown
+probe_measure_cache_lifetime
+probe_hover_teardown
+probe_two_apps
+probe_model_outlives_widget
+probe_pager_rebuild_visibility
+probe_win32msg_contract
+probe_label_wrap_edges
+probe_window_leak
+probe_gdi_leak
+probe_row_align_final
+probe_combo_row
+probe_grid_baseline
+probe_font_band_final

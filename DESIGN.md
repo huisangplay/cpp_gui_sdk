@@ -878,8 +878,66 @@ arrange，于是保留 2×2 的默认矩形——不可见、点不到，而和�
 `detail::` 里的**单一常量**，measure / arrange / `layoutRoot` 三处读同一个值，
 不会各自漂移。
 
-### 4.3 容器 body 的 sync 归属
+### 4.2.1 同行控件的基线对齐
 
+一行控件要对齐，靠的是**文字基线**（baseline），不是盒子边缘。
+
+原生控件类对「自己的文字画在盒子的哪个位置」**没有共识**：
+
+| 原生类 | 文字基线（相对自己盒顶，物理像素） |
+|---|---|
+| `STATIC`（`Label`） | `ascent` |
+| `EDIT`（`Edit`） | `inset + ascent + 1` |
+| `BUTTON`（`Button`/`Checkbox`/`Radio`） | `(boxH - band) / 2 + ascent` |
+| `COMBOBOX`（`ComboBox_`） | 见下 |
+
+- `inset` 是 sunken frame 把 client 区推下来的距离（每个 DPI 下都是**物理
+  像素**，不是 DIP）。
+- `band` 是被居中的那一条文字带的高度。它是**行高 + 1**，不是行高。
+  实测 5 种字号 × 5 种盒高共 25 个点（`tools/probe_font_band_final.cpp`）：
+
+  | 字号 | `tmHeight` | 实测 band |
+  |---|---|---|
+  | 8pt | 32 | 33 |
+  | 9pt | 37 | 38 |
+  | 10pt | 41 | 42 |
+  | 12pt | 48 | 49 |
+  | 16pt | 65 | 66 |
+
+  用 `tmHeight` 会让基线**每次都差 1 像素**——正是基线对齐要消除的那类
+  半像素错位。
+
+**ComboBox 的两种原生模式画文字的位置不同**，所以它的基线分两种：
+
+| 模式 | 文字在哪 | 基线 |
+|---|---|---|
+| `CBS_DROPDOWN`（SDK 默认） | **子 EDIT 窗口**里 | `childTop + ascent` |
+| `CBS_DROPDOWNLIST` | 控件自己画在 field 区 | `childTop + fieldTop + (fieldH - itemH) / 2 + ascent` |
+
+`childTop` / `fieldTop` / `fieldH` 来自 `GetComboBoxInfo`，
+`itemH` 来自 `CB_GETITEMHEIGHT`——都从控件**读**出来，不写死。
+
+**接口**：`Widget::TextBaselineOffset(int boxHeightPx)` 返回从盒子顶部到
+自己文字基线的距离（物理像素），画不出单行文字的控件返回 `-1`。
+
+`boxHeightPx` 是**即将分配给它的**盒高，**必须传进来**：父容器是在
+arrange 子控件**之前**问基线的，那时 `bounds_` 还是**上一帧**的盒子
+（第一帧更是 `{0,0,0,0}`）。凡是「基线随盒高变化」的控件（所有居中类）
+都会因此按错误的盒高对齐。
+
+**`HStack` / 换行的 `HStack` / `Grid` 的每一行**都做基线对齐：取该行所有
+可见子控件基线的**最大值**作为整行的基线，基线偏上的控件往下挪。挪动的
+距离会**夹住**，保证控件不会溢出容器（一个已经顶到行底的控件不能再往下）。
+
+`HStack` 自己的 `align`（`Center` / `Right`）仍然生效——基线对齐是**叠加**
+在它之上的，行保留自己的对齐方式，文字另外共享一条基线。
+
+`Grid` 的每一行**各自**有一条基线（行高是该行最高的子控件决定的）。
+
+实测（`tools/probe_row_align_final.cpp`）：一行里放 `Label` / `Edit` /
+`Button` / `Checkbox` / `Radio`，五者的基线差 **0 像素**。
+
+### 4.3 容器 body 的 sync 归属
 `syncAll()` 每帧跑两个 pass：
 
 | pass | 用的遍历 | 作用 |

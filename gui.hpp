@@ -1087,6 +1087,24 @@ public:
     const T& get() const { return value_; }
     T& ref() { return value_; }
 
+    // Is this Observable still alive?
+    //
+    // A widget that holds a RAW pointer to a bound model uses this to
+    // check that the model has not been destroyed before it writes back
+    // into it. The write-back path (`bindValue->set_if_different(...)`)
+    // has no other way of knowing: the `Binding` mechanism is safe --
+    // it holds a weak_ptr and simply stops working -- but the raw
+    // pointer does not, and a model that dies while the widget lives
+    // would leave the widget writing into freed memory.
+    //
+    // The flag lives in the SHARED watcher table, not in the Observable
+    // itself, so it stays readable after the Observable is gone. That
+    // matters: the whole point is to ask about an Observable that is
+    // already dead.
+    bool alive() const {
+        return shared_ && !shared_->orphaned;
+    }
+
     // Always set and always notify watchers.
     void set(const T& v) { value_ = v; notify(); }
     void set(T&& v) { value_ = std::move(v); notify(); }
@@ -1795,6 +1813,53 @@ struct Widget {
     std::vector<std::unique_ptr<Widget>> children;
     // active bindings (added via bind() / watch())
     std::vector<Binding> binds_;
+    // The widget's OWN address, in a form that survives a MOVE.
+    //
+    // A watcher closure captures `this` — the widget's address at the
+    // moment the binding was made. `Widget` is movable (the whole SDK
+    // builds widgets as temporaries and moves them into the tree:
+    //
+    //     root->Add(std::make_unique<Label>(std::move(tmp)));
+    //
+    // ), and the move constructor is `= default`, so the captured pointer
+    // is copied UNCHANGED — it still names the moved-from object. When
+    // that object dies, the closure writes into freed memory.
+    //
+    // Measured: a `Label` bound through `Options::bindText` and then
+    // moved into the tree did NOT follow the model — the closure wrote
+    // into the destroyed temporary instead. The same held for `Button`,
+    // `Edit` and every other bound widget.
+    //
+    // The fix is to capture a POINTER TO THE POINTER: the closure reads
+    // `*self_` at call time, so it always sees the widget's CURRENT
+    // address. The move constructor updates the pointed-to pointer, and
+    // the closure needs no changes at all.
+    //
+    // It is a shared_ptr because the closure and the widget both have to
+    // keep it alive, and because the closure may outlive the widget (the
+    // Observable can outlive the widget — see `Binding`). A weak_ptr
+    // would be wrong: the closure would find the target gone and skip
+    // the update, which is right, but the widget has to be able to
+    // REPLACE the target when it moves.
+    //
+    // It is allocated LAZILY: most widgets are never bound, and a heap
+    // allocation per widget for a feature they do not use is a cost
+    // every tree pays for nothing. `selfPtr()` creates it on first use.
+    std::shared_ptr<Widget*> self_;
+    // A handle to this widget that survives a MOVE.
+    //
+    // A watcher closure has to capture THIS, not `this` — the raw pointer
+    // is stale the moment the widget is moved. The handle is a shared
+    // cell that the move constructor repoints, so the closure always
+    // resolves to the widget's CURRENT address.
+    //
+    // The cell is created on first use: a widget that is never bound
+    // never needs one, and the allocation would otherwise be paid by
+    // every widget in every tree.
+    std::shared_ptr<Widget*> selfPtr() {
+        if (!self_) self_ = std::make_shared<Widget*>(this);
+        return self_;
+    }
     // HWND handle — set by App::Run when creating; not stored by user.
     HWND hwnd = nullptr;
     // HWND of the widget that owns this widget's HWND. Set by every
@@ -1912,8 +1977,32 @@ struct Widget {
     Widget() = default;
     Widget(const Widget&) = delete;
     Widget& operator=(const Widget&) = delete;
-    Widget(Widget&&) noexcept = default;
-    Widget& operator=(Widget&&) noexcept = default;
+    // The move constructor RELOCATES the self pointer.
+    //
+    // The watchers that were registered on the moved-from widget captured
+    // its self pointer (`shared_ptr<Widget*>`), and they read it at CALL
+    // time — so as long as the pointer is updated here, they follow the
+    // widget to its new address.
+    //
+    // Without this the closure kept the OLD address and every model
+    // change was applied to the destroyed moved-from object.
+    Widget(Widget&& o) noexcept {
+        MoveFrom(std::move(o));
+    }
+    Widget& operator=(Widget&& o) noexcept {
+        if (this != &o) {
+            MoveFrom(std::move(o));
+        }
+        return *this;
+    }
+    // Move every member from `o` and repoint the self pointer at THIS
+    // object.
+    //
+    // The member list has to be complete: a member that is not moved is
+    // left at its default, which silently loses the moved-from widget's
+    // state. The compiler cannot catch a missing member here, so the list
+    // is checked against the class by the tests.
+    void MoveFrom(Widget&& o) noexcept;
     // Needs the complete Application type to call unregisterHWND(),
     // so it is defined in the implementation section below.
     virtual ~Widget();
@@ -2084,6 +2173,46 @@ struct Widget {
         return watch(obs, std::forward<Apply>(apply));
     }
 
+    // Writes a value into a bound model, but ONLY if the model is still
+    // alive.
+    //
+    // A bound widget keeps a RAW pointer to its model so it can write
+    // back into it (a click on a checkbox has to reach the model). The
+    // `Binding` mechanism that watches the model is safe -- it holds a
+    // weak_ptr and simply stops working -- but the raw pointer is not,
+    // and a model that is destroyed while the widget lives would leave
+    // the widget writing into freed memory.
+    //
+    // `Observable::alive()` asks the question without touching the
+    // Observable itself: the flag lives in the SHARED watcher table, so
+    // it stays readable after the Observable is gone.
+    //
+    // The write-back is skipped when the model is gone. That is the only
+    // sensible thing to do -- there is nowhere to write to.
+    template<class T>
+    static void WriteBack(Observable<T>* model, const T& value) {
+        if (!model) return;
+        if (!model->alive()) return;
+        model->set_if_different(value);
+    }
+
+    // Reads the value of a bound model, but ONLY if the model is still
+    // alive.
+    //
+    // The mirror of `WriteBack`, for the READ side: a widget that
+    // compares its own state against the model's has to read the model,
+    // and reading a model that has been destroyed reads freed memory.
+    //
+    // `out` is left untouched when the model is gone, so the caller can
+    // keep whatever it had.
+    template<class T>
+    static bool ReadBack(Observable<T>* model, T& out) {
+        if (!model) return false;
+        if (!model->alive()) return false;
+        out = model->get();
+        return true;
+    }
+
     // Shared OnSync body: position the HWND at `bounds_`, flip the
     // enabled state, and apply `visible`. Subclasses call this from their
     // own OnSync after handling any extra Win32 messages their control
@@ -2150,7 +2279,64 @@ struct Widget {
     // pass). Containers use it to apply final visibility/layout that
     // might otherwise be clobbered by descendant OnSync calls.
     virtual void  OnAfterSync();
-    virtual LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l);  // returns -1 if not handled
+    // The vertical offset, in PHYSICAL pixels, between the top of this
+    // widget's BOX and the BASELINE of the text it draws.
+    //
+    // A row of controls only looks aligned when their texts share one
+    // baseline, and the native classes do NOT agree on where their own
+    // baseline is:
+    //
+    //   * a STATIC (the Label) puts its caption at the TOP of its client
+    //     area, at the font's ascent;
+    //   * an EDIT does the same, but its client area is inset by the
+    //     sunken frame (2 physical pixels at every DPI), and the class
+    //     draws its text 1 pixel lower inside the client area;
+    //   * a BUTTON and a COMBOBOX draw their text VERTICALLY CENTRED.
+    //
+    // So a Label and an Edit in the same row are 3 physical pixels apart,
+    // and a Label and a Button are 8 - which is what the user sees as
+    // "the row is not aligned".
+    //
+    // The offset depends on the WIDGET (a Label has no frame, an Edit
+    // does) and on the FONT, so it is asked for here rather than
+    // hard-coded per class in the layout engine.
+    //
+    // `boxHeightPx` is the height the widget is ABOUT TO BE GIVEN, in
+    // PHYSICAL pixels, or -1 when the caller does not know it yet.
+    //
+    // The height has to be passed IN rather than read from `bounds_`:
+    // the parent asks for the baseline BEFORE it arranges the child, so
+    // `bounds_` still holds the PREVIOUS pass's box (and on the very
+    // first pass it is still {0,0,0,0}). A widget whose baseline
+    // depends on its height - every control that centres its text - would
+    // then be aligned against a height that is not the one it is about
+    // to get.
+    //
+    // Returns -1 for a widget that draws no single line of text (a
+    // container, a list, a multi-line field), so the layout engine can
+    // leave it out of the alignment.
+    virtual int TextBaselineOffset(int boxHeightPx) const;
+    // OnWin32Message lets a widget handle a window message before the
+    // default processing.
+    //
+    // The contract, as the call sites use it:
+    //
+    //     if (sender && sender->OnWin32Message(h, m, w, l) == 0) return 0;
+    //     return DefWindowProcW(h, m, w, l);
+    //
+    // so 0 means "handled" and anything else means "not handled" — the
+    // message falls through to DefWindowProcW. The base implementation
+    // returns 1 ("not handled"), and an override that handles nothing
+    // should forward to it:
+    //
+    //     return Widget::OnWin32Message(h, m, w, l);
+    //
+    // Returning 0 for a message the widget did NOT handle swallows it:
+    // the control never gets its default processing, so it stops
+    // painting, stops reacting to the keyboard, or loses whatever
+    // behaviour the default procedure provides. That failure is invisible
+    // in a compile and obvious on screen.
+    virtual LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l);  // 0 = handled, 1 = not
 
     // Apply the `visible` state to the native window(s) this widget owns.
     //
@@ -2213,6 +2399,28 @@ inline HFONT MakeFont(const FontOptions& f, int dpi) {
 }
 
 namespace detail {
+    // Does `actual` match the bound selection-SET model?
+    //
+    // The comparison has to READ the model, and the model may have been
+    // destroyed while the widget lived — reading it then would read freed
+    // memory.
+    //
+    // A model that is gone compares as "DIFFERENT", so the caller writes
+    // back. The write is then skipped by `Widget::WriteBack` (which
+    // checks the same liveness), so nothing happens — which is the right
+    // outcome: there is no model to update.
+    //
+    // It lives here rather than on `ListBox_` because several of the
+    // call sites are OUT-OF-CLASS inline definitions of `ListBox_`
+    // members, and those cannot see a member that is declared later in
+    // the class body.
+    inline bool SameSelection(const std::vector<int>& actual,
+                               Observable<std::vector<int>>* model) {
+        if (!model) return true;
+        if (!model->alive()) return false;
+        return actual == model->get();
+    }
+
     // The gap / inset / alignment settings shared by every stack container.
     //
     // VStack and HStack both expose the same set, and both used to copy the
@@ -2889,6 +3097,9 @@ struct Button : Widget {
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
+    // A push button draws its caption VERTICALLY CENTRED in its box, so
+    // its baseline is at the centre of the text band plus the ascent.
+    int TextBaselineOffset(int boxHeightPx) const override;
 
     // Set text + sync to HWND; safe to call before hwnd exists
     void SetText(const std::wstring& s) {
@@ -2897,7 +3108,7 @@ struct Button : Widget {
         // The model follows a programmatic change too — a bound model
         // OWNS the caption, so a change made in code has to reach it. The
         // same rule as `Slider::SetValue`.
-        if (changed && bindText) bindText->set_if_different(text);
+        if (changed && bindText) WriteBack(bindText, text);
         if (hwnd) {
             ::SetWindowTextW(hwnd, s.c_str());
             requestRelayout();
@@ -2906,7 +3117,7 @@ struct Button : Widget {
     Button& bind(Observable<std::wstring>* obs) {
         bindText = obs;
         return static_cast<Button&>(Widget::bind<std::wstring>(obs,
-            [this](const std::wstring& s) { SetText(s); }));
+            [self = selfPtr()](const std::wstring& s) { static_cast<Button*>(*self)->SetText(s); }));
     }
 };
 
@@ -2983,7 +3194,7 @@ struct TextEditBase : Widget {
         // at best and a loop at worst.
         if (changed && bindText && !applyingModel) {
             applyingModel = true;
-            bindText->set_if_different(text);
+            WriteBack(bindText, text);
             applyingModel = false;
         }
         if (!hwnd) return;
@@ -3182,6 +3393,15 @@ struct Edit : TextEditBase {
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
+    // An EDIT draws its text at the TOP of its client area, at the font's
+    // ascent - but its client area is inset by the sunken frame (2
+    // PHYSICAL pixels at every DPI), and the class draws the text 1 pixel
+    // lower inside the client area than a STATIC does.
+    //
+    // The frame's inset is MEASURED rather than assumed: it depends on
+    // the window's style and on the system theme, and it does not scale
+    // with the DPI.
+    int TextBaselineOffset(int boxHeightPx) const override;
 
     void SelectFromCursor(int start) { Select(start, -1); }
 
@@ -3226,7 +3446,7 @@ struct Edit : TextEditBase {
     Edit& bind(Observable<std::wstring>* obs) {
         bindText = obs;
         return static_cast<Edit&>(Widget::bind<std::wstring>(obs,
-            [this](const std::wstring& s) { SetText(s); }));
+            [self = selfPtr()](const std::wstring& s) { static_cast<Edit*>(*self)->SetText(s); }));
     }
 };
 
@@ -3359,6 +3579,10 @@ struct Label : Widget {
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
+    // A STATIC draws its caption at the TOP of its client area, at the
+    // font's ascent - so the baseline sits at the ascent, measured from
+    // the top of the widget's own box.
+    int TextBaselineOffset(int boxHeightPx) const override;
 
     void SetText(const std::wstring& s) {
         if (text == s) return;
@@ -3383,7 +3607,7 @@ struct Label : Widget {
     Label& bind(Observable<std::wstring>* obs) {
         bindText = obs;
         return static_cast<Label&>(Widget::bind<std::wstring>(obs,
-            [this](const std::wstring& s) { SetText(s); }));
+            [self = selfPtr()](const std::wstring& s) { static_cast<Label*>(*self)->SetText(s); }));
     }
 };
 
@@ -3529,6 +3753,8 @@ struct Checkbox : Widget {
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
+    // A check box draws its caption VERTICALLY CENTRED in its box.
+    int TextBaselineOffset(int boxHeightPx) const override;
 
     void SetChecked(bool v) {
         checked = v;
@@ -3537,7 +3763,7 @@ struct Checkbox : Widget {
         // The model follows a programmatic change too — a bound model
         // OWNS the state, so a change made in code has to reach it.
         // The same rule as `Slider::SetValue`.
-        if (bindValue) bindValue->set_if_different(v);
+        WriteBack(bindValue, v);
     }
     // Tristate setter. Pass 0 (unchecked), 1 (checked), or 2
     // (indeterminate — only effective when triState=true).
@@ -3557,7 +3783,7 @@ struct Checkbox : Widget {
         //
         // An INDETERMINATE state maps to false in the bool binding, by
         // the same convention the notification handler uses.
-        if (bindValue) bindValue->set_if_different(checked);
+        WriteBack(bindValue, checked);
         if (!hwnd) return;
         WORD v = (checkState == 1 ? BST_CHECKED
                 : checkState == 2 ? BST_INDETERMINATE
@@ -3568,7 +3794,7 @@ struct Checkbox : Widget {
     Checkbox& bind(Observable<bool>* obs) {
         bindValue = obs;
         return static_cast<Checkbox&>(Widget::bind<bool>(obs,
-            [this](const bool& v) { SetChecked(v); }));
+            [self = selfPtr()](const bool& v) { static_cast<Checkbox*>(*self)->SetChecked(v); }));
     }
 };
 
@@ -3611,6 +3837,8 @@ struct Radio : Widget {
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
+    // A radio button draws its caption VERTICALLY CENTRED in its box.
+    int TextBaselineOffset(int boxHeightPx) const override;
 
     // Clear the `checked` flag of every OTHER Radio in this radio's group.
     //
@@ -3662,13 +3890,13 @@ struct Radio : Widget {
         // The model follows a programmatic change too — a bound model
         // OWNS the state, so a change made in code has to reach it.
         // The same rule as `Slider::SetValue`.
-        if (bindValue) bindValue->set_if_different(v);
+        WriteBack(bindValue, v);
     }
     void SetText(const std::wstring& s) { SetCaptionText(text, s); }
     Radio& bind(Observable<bool>* obs) {
         bindValue = obs;
         return static_cast<Radio&>(Widget::bind<bool>(obs,
-            [this](const bool& v) { SetChecked(v); }));
+            [self = selfPtr()](const bool& v) { static_cast<Radio*>(*self)->SetChecked(v); }));
     }
 };
 
@@ -3749,6 +3977,9 @@ struct ComboBox_ : Widget {
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
+    // A combo box draws its selection VERTICALLY CENTRED in the drop
+    // list's field area.
+    int TextBaselineOffset(int boxHeightPx) const override;
 
     // Select an item by index.
     //
@@ -3782,7 +4013,7 @@ struct ComboBox_ : Widget {
             const std::wstring t =
                 (selectedIndex >= 0 && selectedIndex < (int)items.size())
                     ? items[(size_t)selectedIndex] : std::wstring();
-            bindText->set_if_different(t);
+            WriteBack(bindText, t);
         }
     }
     // The currently selected index, or -1 when nothing is selected.
@@ -4016,7 +4247,7 @@ struct ComboBox_ : Widget {
             const std::wstring t =
                 (selectedIndex >= 0 && selectedIndex < (int)items.size())
                     ? items[(size_t)selectedIndex] : std::wstring();
-            bindText->set_if_different(t);
+            WriteBack(bindText, t);
         }
         // A bound TEXT may have been waiting for this very item — see
         // AddItem above.
@@ -4076,7 +4307,7 @@ struct ComboBox_ : Widget {
             const std::wstring t =
                 (selectedIndex >= 0 && selectedIndex < (int)items.size())
                     ? items[(size_t)selectedIndex] : std::wstring();
-            bindText->set_if_different(t);
+            WriteBack(bindText, t);
         }
     }
     void Clear() {
@@ -4095,7 +4326,7 @@ struct ComboBox_ : Widget {
         if (wasInSync) itemsPushed_ = items;
         // The model follows: there is nothing left, so nothing can be
         // selected. See InsertItem above.
-        if (bindText) bindText->set_if_different(std::wstring());
+        WriteBack(bindText, std::wstring());
     }
     // Find / select-by-text / dropdown state
     //
@@ -4126,7 +4357,7 @@ struct ComboBox_ : Widget {
             const std::wstring t =
                 (selectedIndex >= 0 && selectedIndex < (int)items.size())
                     ? items[(size_t)selectedIndex] : std::wstring();
-            bindText->set_if_different(t);
+            WriteBack(bindText, t);
         }
         return hit;
     }
@@ -4153,30 +4384,35 @@ struct ComboBox_ : Widget {
     ComboBox_& bind(Observable<std::wstring>* obs) {
         bindText = obs;
         return static_cast<ComboBox_&>(Widget::bind<std::wstring>(obs,
-            [this](const std::wstring& s) {
+            [self = selfPtr()](const std::wstring& s) {
+                // The widget is resolved at CALL time, not at bind time:
+                // the widget may have been MOVED since the binding was
+                // made, and the raw `this` would then name the
+                // moved-from object. See `Widget::selfPtr`.
+                ComboBox_* w = static_cast<ComboBox_*>(*self);
                 // Use CB_SETCURSEL directly so CBN_SELCHANGE
                 // is NOT fired (SetSelectedIndex would fire it and create
                 // a loop: apply→CB_SETCURSEL→CBN_SELCHANGE→bind.apply→loop).
-                for (size_t i = 0; i < items.size(); ++i) {
-                    if (items[i] == s) {
-                        selectedIndex = (int)i;
+                for (size_t i = 0; i < w->items.size(); ++i) {
+                    if (w->items[i] == s) {
+                        w->selectedIndex = (int)i;
                         // The native ROW, not the model index — with
                         // CBS_SORT the control's order is its own, and the
                         // native list may be stale (the model's `items`
                         // was assigned wholesale and the layout pass has
                         // not pushed it yet). The row is found by its
                         // TEXT, so both cases are answered.
-                        if (hwnd) {
-                            const int row = NativeRowOfText(s);
+                        if (w->hwnd) {
+                            const int row = w->NativeRowOfText(s);
                             if (row >= 0)
-                                ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)row, 0);
+                                ::SendMessageW(w->hwnd, CB_SETCURSEL, (WPARAM)row, 0);
                         }
                         return;
                     }
                 }
                 // No match found — clear selection without firing CBN_SELCHANGE.
-                selectedIndex = -1;
-                if (hwnd) ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)-1, 0);
+                w->selectedIndex = -1;
+                if (w->hwnd) ::SendMessageW(w->hwnd, CB_SETCURSEL, (WPARAM)-1, 0);
             }));
     }
 
@@ -4209,11 +4445,16 @@ struct ComboBox_ : Widget {
     // the widget's.
     void ApplyPendingText() {
         if (!bindText) return;
-        // A REFERENCE, not a copy: `bindText->get()` returns a const ref
-        // into the Observable. The copy was a heap allocation on every
-        // sync pass of every bound combo box, for a string that almost
-        // always says "nothing to do".
-        const std::wstring& want = bindText->get();
+        // The model has to still be alive: the value is read from it, and
+        // a model that was destroyed while this widget lived would be
+        // read from here.
+        if (!bindText->alive()) return;
+        // A COPY, not a reference: `bindText->get()` returns a const ref
+        // into the Observable, and a reference into an Observable that
+        // dies mid-call would dangle. The copy was avoided as a heap
+        // allocation on every sync pass of every bound combo box, but
+        // the safety is worth the allocation -- and the string is short.
+        std::wstring want = bindText->get();
         if (want.empty()) return;
         // Already showing it? Nothing to do.
         if (selectedIndex >= 0 && selectedIndex < (int)items.size() &&
@@ -4314,12 +4555,17 @@ struct ListBox_ : Widget {
     ListBox_& bind(Observable<int>* obs) {
         bindValue = obs;
         return static_cast<ListBox_&>(Widget::bind<int>(obs,
-            [this](const int& v) {
+            [self = selfPtr()](const int& v) {
+                // The widget is resolved at CALL time, not at bind time:
+                // the widget may have been MOVED since the binding was
+                // made, and the raw `this` would then name the
+                // moved-from object. See `Widget::selfPtr`.
+                ListBox_* w = static_cast<ListBox_*>(*self);
                 // An index that names no item yet is DEFERRED, not
                 // dropped: the items may still arrive. See
                 // ApplyPendingSelection.
-                if (v >= 0 && v >= (int)items.size()) return;
-                SetSelectedIndex(v);
+                if (v >= 0 && v >= (int)w->items.size()) return;
+                w->SetSelectedIndex(v);
             }));
     }
 
@@ -4338,6 +4584,7 @@ struct ListBox_ : Widget {
     // selected" means.
     void ApplyPendingSelection() {
         if (!bindValue) return;
+        if (!bindValue->alive()) return;
         const int want = bindValue->get();
         if (want < 0) return;
         if (want >= (int)items.size()) return;   // still nothing to select
@@ -4364,7 +4611,7 @@ struct ListBox_ : Widget {
         // The model follows a programmatic change too — a bound model
         // OWNS the selection, so a change made in code has to reach it.
         // The same rule as `Slider::SetValue`.
-        if (bindValue) bindValue->set_if_different(selectedIndex);
+        WriteBack(bindValue, selectedIndex);
         // The SET model follows too — but ONLY in single-select mode.
         //
         // In a single-select list box the caret IS the selection: there
@@ -4391,7 +4638,7 @@ struct ListBox_ : Widget {
         if (!multi && bindSelection) {
             std::vector<int> actual;
             if (selectedIndex >= 0) actual.push_back(selectedIndex);
-            if (actual != bindSelection->get()) bindSelection->set(actual);
+            if (!detail::SameSelection(actual, bindSelection)) WriteBack(bindSelection, actual);
         }
     }
     // The currently selected index, or -1 when nothing is selected.
@@ -4431,7 +4678,13 @@ struct ListBox_ : Widget {
     ListBox_& bindMulti(Observable<std::vector<int>>* obs) {
         bindSelection = obs;
         return static_cast<ListBox_&>(Widget::bind<std::vector<int>>(obs,
-            [this](const std::vector<int>& v) { SetSelectedIndices(v); }));
+            [self = selfPtr()](const std::vector<int>& v) {
+                // The widget is resolved at CALL time, not at bind time:
+                // the widget may have been MOVED since the binding was
+                // made, and the raw `this` would then name the
+                // moved-from object. See `Widget::selfPtr`.
+                static_cast<ListBox_*>(*self)->SetSelectedIndices(v);
+            }));
     }
 
     // The indices of every selected item, in ascending order.
@@ -4484,7 +4737,7 @@ struct ListBox_ : Widget {
             // Without a control only the single index can be held; the
             // first of the requested indices becomes the caret.
             selectedIndex = indices.empty() ? -1 : indices.front();
-            if (bindValue) bindValue->set_if_different(selectedIndex);
+            WriteBack(bindValue, selectedIndex);
             return;
         }
         // The CARET follows the first selected item, so the single-index
@@ -4514,7 +4767,7 @@ struct ListBox_ : Widget {
         // detail::SetListBoxCaret.
         detail::SetListBoxCaret(hwnd, caret);
         selectedIndex = caret;
-        if (bindValue) bindValue->set_if_different(selectedIndex);
+        WriteBack(bindValue, selectedIndex);
         // The set model follows a programmatic change too — a bound
         // model OWNS the selection.
         //
@@ -4555,7 +4808,7 @@ struct ListBox_ : Widget {
             }
             if (allPresent) {
                 const std::vector<int> actual = GetSelectedIndices();
-                if (actual != bindSelection->get()) bindSelection->set(actual);
+                if (!detail::SameSelection(actual, bindSelection)) WriteBack(bindSelection, actual);
             }
         }
     }
@@ -4573,7 +4826,8 @@ struct ListBox_ : Widget {
     // re-applied it.
     void ApplyPendingSelectionSet() {
         if (!bindSelection) return;
-        const std::vector<int> want = bindSelection->get();
+        std::vector<int> want;
+        if (!ReadBack(bindSelection, want)) return;
         if (want.empty()) return;
         // Already showing it? Nothing to do.
         if (GetSelectedIndices() == want) return;
@@ -4592,7 +4846,7 @@ struct ListBox_ : Widget {
     void WriteBackSelection() {
         if (!bindSelection) return;
         const std::vector<int> actual = GetSelectedIndices();
-        if (actual != bindSelection->get()) bindSelection->set(actual);
+        if (!detail::SameSelection(actual, bindSelection)) WriteBack(bindSelection, actual);
     }
     // Is the native list currently in sync with the model's items?
     //
@@ -4669,7 +4923,7 @@ struct ListBox_ : Widget {
         // widget — undoing the caller's change.
         //
         // The same rule as `Slider::SetValue`.
-        if (bindValue) bindValue->set_if_different(selectedIndex);
+        WriteBack(bindValue, selectedIndex);
         // The SET model follows the shift too.
         //
         // The set model holds INDICES, and inserting a row moves every
@@ -4702,7 +4956,7 @@ struct ListBox_ : Widget {
         // The native list now matches the model — see AddItem above.
         if (wasInSync) itemsPushed_ = items;
         // The model follows the shift — see InsertItem above.
-        if (bindValue) bindValue->set_if_different(selectedIndex);
+        WriteBack(bindValue, selectedIndex);
         // The SET model follows the removal too.
         //
         // Removing a row shifts every later index down by one, and a
@@ -4728,12 +4982,12 @@ struct ListBox_ : Widget {
         if (wasInSync) itemsPushed_ = items;
         // The model follows: there is nothing left, so nothing can be
         // selected. See InsertItem above.
-        if (bindValue) bindValue->set_if_different(selectedIndex);
+        WriteBack(bindValue, selectedIndex);
         // The SET model follows too: nothing is left, so nothing can be
         // selected.
         if (bindSelection) {
             const std::vector<int> none;
-            if (bindSelection->get() != none) bindSelection->set(none);
+            if (!detail::SameSelection(none, bindSelection)) WriteBack(bindSelection, none);
         }
     }
 
@@ -4745,14 +4999,15 @@ struct ListBox_ : Widget {
     // stay selected — they are the SAME rows, they just moved.
     void ShiftBoundSelectionAfterInsert(int insertedAt) {
         if (!bindSelection) return;
-        const std::vector<int> before = bindSelection->get();
+        std::vector<int> before;
+        if (!ReadBack(bindSelection, before)) return;
         std::vector<int> after;
         after.reserve(before.size());
         for (int idx : before) {
             if (idx < 0) continue;
             after.push_back(idx >= insertedAt ? idx + 1 : idx);
         }
-        if (after != before) bindSelection->set(after);
+        if (after != before) WriteBack(bindSelection, after);
     }
 
     // Move the bound SET model's indices after a row was REMOVED at
@@ -4762,14 +5017,15 @@ struct ListBox_ : Widget {
     // down by one.
     void ShiftBoundSelectionAfterRemove(int removedAt) {
         if (!bindSelection) return;
-        const std::vector<int> before = bindSelection->get();
+        std::vector<int> before;
+        if (!ReadBack(bindSelection, before)) return;
         std::vector<int> after;
         after.reserve(before.size());
         for (int idx : before) {
             if (idx < 0 || idx == removedAt) continue;   // gone with the row
             after.push_back(idx > removedAt ? idx - 1 : idx);
         }
-        if (after != before) bindSelection->set(after);
+        if (after != before) WriteBack(bindSelection, after);
     }
     // Find / select / range selection / item count
     int  FindString(const std::wstring& s, int start = -1) { return hwnd ? (int)::SendMessageW(hwnd, LB_FINDSTRING, (WPARAM)start, (LPARAM)s.c_str()) : -1; }
@@ -4789,10 +5045,10 @@ struct ListBox_ : Widget {
         const int hit = (int)::SendMessageW(hwnd, LB_SELECTSTRING, (WPARAM)start, (LPARAM)s.c_str());
         if (hit == LB_ERR || hit < 0) return -1;
         selectedIndex = (int)::SendMessageW(hwnd, LB_GETCURSEL, 0, 0);
-        if (bindValue) bindValue->set_if_different(selectedIndex);
+        WriteBack(bindValue, selectedIndex);
         if (bindSelection) {
             std::vector<int> actual = GetSelectedIndices();
-            if (actual != bindSelection->get()) bindSelection->set(actual);
+            if (!detail::SameSelection(actual, bindSelection)) WriteBack(bindSelection, actual);
         }
         return hit;
     }
@@ -4811,10 +5067,10 @@ struct ListBox_ : Widget {
         // The comparison is against the CONTROL's real selection, not
         // against the request: the model may well hold something else
         // entirely, and the control is the truth.
-        if (bindValue) bindValue->set_if_different((int)::SendMessageW(hwnd, LB_GETCURSEL, 0, 0));
+        WriteBack(bindValue, (int)::SendMessageW(hwnd, LB_GETCURSEL, 0, 0));
         if (bindSelection) {
             std::vector<int> actual = GetSelectedIndices();
-            if (actual != bindSelection->get()) bindSelection->set(actual);
+            if (!detail::SameSelection(actual, bindSelection)) WriteBack(bindSelection, actual);
         }
     }
     // Clear the whole selection.
@@ -4853,10 +5109,10 @@ struct ListBox_ : Widget {
         // just unticked. The next sync pass compared the set model against
         // the control's real selection and pushed the stale set back —
         // re-selecting the rows the caller had just cleared.
-        if (bindValue) bindValue->set_if_different(selectedIndex);
+        WriteBack(bindValue, selectedIndex);
         if (bindSelection) {
             const std::vector<int> none;
-            if (bindSelection->get() != none) bindSelection->set(none);
+            if (!detail::SameSelection(none, bindSelection)) WriteBack(bindSelection, none);
         }
     }
     bool IsSelected(int i) const { return hwnd ? (::SendMessageW(hwnd, LB_GETSEL, (WPARAM)i, 0) > 0) : false; }
@@ -5074,12 +5330,17 @@ struct ListView_ : Widget {
     ListView_& bind(Observable<int>* obs) {
         bindValue = obs;
         return static_cast<ListView_&>(Widget::bind<int>(obs,
-            [this](const int& v) {
+            [self = selfPtr()](const int& v) {
+                // The widget is resolved at CALL time, not at bind time:
+                // the widget may have been MOVED since the binding was
+                // made, and the raw `this` would then name the
+                // moved-from object. See `Widget::selfPtr`.
+                ListView_* w = static_cast<ListView_*>(*self);
                 // An index that names no row yet is DEFERRED, not
                 // dropped: the rows may still arrive. See
                 // ApplyPendingSelection.
-                if (v >= 0 && v >= (int)items.size()) return;
-                SetSelectedIndex(v);
+                if (v >= 0 && v >= (int)w->items.size()) return;
+                w->SetSelectedIndex(v);
             }));
     }
 
@@ -5092,6 +5353,7 @@ struct ListView_ : Widget {
     // later.
     void ApplyPendingSelection() {
         if (!bindValue) return;
+        if (!bindValue->alive()) return;
         const int want = bindValue->get();
         if (want < 0) return;
         if (want >= (int)items.size()) return;   // still nothing to select
@@ -5267,7 +5529,7 @@ struct ListView_ : Widget {
         // undoing the caller's change.
         //
         // The same rule as `RemoveRow` below.
-        if (bindValue) bindValue->set_if_different(selectedIndex);
+        WriteBack(bindValue, selectedIndex);
         // A bound selection may have been waiting for this very row —
         // see AddRow above.
         ApplyPendingSelection();
@@ -5406,7 +5668,7 @@ struct ListView_ : Widget {
         // change.
         //
         // The same rule as `Slider::SetValue`.
-        if (bindValue) bindValue->set_if_different(selectedIndex);
+        WriteBack(bindValue, selectedIndex);
     }
     void ClearRows() {
         // Was the native row list in sync with the model BEFORE the clear?
@@ -5430,7 +5692,7 @@ struct ListView_ : Widget {
         if (wasInSync) itemsPushed_ = items;
         // The model follows: there is nothing left, so nothing can be
         // selected. See RemoveRow above.
-        if (bindValue) bindValue->set_if_different(selectedIndex);
+        WriteBack(bindValue, selectedIndex);
     }
 
     // Selection API — programmatic select/check/state
@@ -5468,7 +5730,7 @@ struct ListView_ : Widget {
         // The write-back happens BEFORE the early return below: a widget
         // that has no native control yet still has a model, and the
         // model must not keep a stale value.
-        if (bindValue) bindValue->set_if_different(selectedIndex);
+        WriteBack(bindValue, selectedIndex);
         if (!hwnd) return;
 
         // Suppress the notification the control is about to send. Setting
@@ -5717,7 +5979,7 @@ struct ListView_ : Widget {
         // the next sync pass pushed the stale index back.
         //
         // The same rule as `RemoveRow`.
-        if (bindValue) bindValue->set_if_different(selectedIndex);
+        WriteBack(bindValue, selectedIndex);
     }
     // Hot tracking / activation
     void SetOneClickActivate(bool on) { if (hwnd) ListView_SetExtendedListViewStyleEx(hwnd, LVS_EX_ONECLICKACTIVATE, on ? LVS_EX_ONECLICKACTIVATE : 0); }
@@ -6052,7 +6314,7 @@ struct TreeView_ : Widget {
     TreeView_& bind(Observable<std::wstring>* obs) {
         bindValue = obs;
         return static_cast<TreeView_&>(Widget::bind<std::wstring>(obs,
-            [this](const std::wstring& path) { SelectPath(path); }));
+            [self = selfPtr()](const std::wstring& path) { static_cast<TreeView_*>(*self)->SelectPath(path); }));
     }
 
     // The path of the currently selected node, or an empty string when
@@ -6449,12 +6711,17 @@ struct TabControl_ : Widget {
     TabControl_& bind(Observable<int>* obs) {
         bindValue = obs;
         return static_cast<TabControl_&>(Widget::bind<int>(obs,
-            [this](const int& v) {
+            [self = selfPtr()](const int& v) {
+                // The widget is resolved at CALL time, not at bind time:
+                // the widget may have been MOVED since the binding was
+                // made, and the raw `this` would then name the
+                // moved-from object. See `Widget::selfPtr`.
+                TabControl_* w = static_cast<TabControl_*>(*self);
                 // An index that names no tab yet is DEFERRED, not
                 // dropped: the tabs may still arrive. See
                 // ApplyPendingSelection.
-                if (v >= 0 && v >= (int)tabs.size()) return;
-                SetSelectedIndex(v);
+                if (v >= 0 && v >= (int)w->tabs.size()) return;
+                w->SetSelectedIndex(v);
             }));
     }
 
@@ -6467,6 +6734,7 @@ struct TabControl_ : Widget {
     // later.
     void ApplyPendingSelection() {
         if (!bindValue) return;
+        if (!bindValue->alive()) return;
         const int want = bindValue->get();
         // The model says "no tab is selected" — the widget has to agree.
         //
@@ -6537,7 +6805,7 @@ struct TabControl_ : Widget {
         // The model follows a programmatic change too — a bound model
         // OWNS the selection, so a change made in code has to reach it.
         // The same rule as `Slider::SetValue`.
-        if (bindValue) bindValue->set_if_different(selectedIndex);
+        WriteBack(bindValue, selectedIndex);
     }
     // Push the model's selection into the native control and re-apply
     // the body visibility.
@@ -6758,7 +7026,7 @@ struct Slider : Widget {
         //
         // `set_if_different` rather than `set`, so a change that does
         // not move the value does not fire the watchers.
-        if (bindValue) bindValue->set_if_different(value);
+        WriteBack(bindValue, value);
     }
     void SetRange(int mn, int mx) {
         detail::ApplyRange(minValue, maxValue, value, mn, mx);
@@ -6773,12 +7041,12 @@ struct Slider : Widget {
         // out-of-range value while the control showed the clamped one —
         // the two disagreed about what the slider is set to, and every
         // later SETPOS of the stale value was rejected.
-        if (bindValue) bindValue->set_if_different(value);
+        WriteBack(bindValue, value);
     }
     Slider& bind(Observable<int>* obs) {
         bindValue = obs;
         return static_cast<Slider&>(Widget::bind<int>(obs,
-            [this](const int& v) { SetValue(v); }));
+            [self = selfPtr()](const int& v) { static_cast<Slider*>(*self)->SetValue(v); }));
     }
     // Thumb length and step sizes
     //
@@ -6889,7 +7157,7 @@ struct Progress : Widget {
         //
         // `set_if_different` rather than `set`, so a change that does
         // not move the value does not fire the watchers.
-        if (bindValue) bindValue->set_if_different(value);
+        WriteBack(bindValue, value);
     }
     // Programmatic range change for progress.
     void SetRange(int mn, int mx) {
@@ -6903,12 +7171,12 @@ struct Progress : Widget {
             ::SendMessageW(hwnd, PBM_SETPOS, value, 0);
         }
         // The new range may have clamped the value — tell the model.
-        if (bindValue) bindValue->set_if_different(value);
+        WriteBack(bindValue, value);
     }
     Progress& bind(Observable<int>* obs) {
         bindValue = obs;
         return static_cast<Progress&>(Widget::bind<int>(obs,
-            [this](const int& v) { SetValue(v); }));
+            [self = selfPtr()](const int& v) { static_cast<Progress*>(*self)->SetValue(v); }));
     }
     // Step / delta / state (PBS_NORMAL, PBS_ERROR, PBS_PAUSED)
     void SetStep(int step) { if (hwnd) ::SendMessageW(hwnd, PBM_SETSTEP, (WPARAM)step, 0); }
@@ -6931,7 +7199,7 @@ struct Progress : Widget {
         if (value < minValue) value = minValue;
         if (hwnd) ::SendMessageW(hwnd, PBM_SETPOS, (WPARAM)value, 0);
         // The model follows the step — the bound model owns the value.
-        if (bindValue) bindValue->set_if_different(value);
+        WriteBack(bindValue, value);
         return value;
     }
     int  Delta(int d) {
@@ -6940,7 +7208,7 @@ struct Progress : Widget {
         if (value > maxValue) value = maxValue;
         if (hwnd) ::SendMessageW(hwnd, PBM_SETPOS, (WPARAM)value, 0);
         // The model follows the step — the bound model owns the value.
-        if (bindValue) bindValue->set_if_different(value);
+        WriteBack(bindValue, value);
         return value;
     }
     enum class State { Normal = 0, Error = 1, Paused = 2 };
@@ -7029,7 +7297,7 @@ struct Scrollbar_ : Widget {
         if (hwnd) ::SetScrollPos(hwnd, SB_CTL, v, TRUE);
         // The model follows a programmatic change too — a bound model
         // OWNS the value. The same rule as `Slider::SetValue`.
-        if (bindValue) bindValue->set_if_different(value);
+        WriteBack(bindValue, value);
     }
     // Programmatic range change for scrollbar.
     //
@@ -7056,7 +7324,7 @@ struct Scrollbar_ : Widget {
         //
         // The write-back happens BEFORE the early return, so it also runs
         // on a widget whose native control does not exist yet.
-        if (bindValue) bindValue->set_if_different(value);
+        WriteBack(bindValue, value);
         if (!hwnd) return;
         SCROLLINFO si{}; si.cbSize = sizeof(si);
         si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
@@ -7074,7 +7342,7 @@ struct Scrollbar_ : Widget {
         minValue = mn; maxValue = mx; page = pg;
         value = detail::ClampToRange(pos, minValue, maxValue, page);
         // The clamp may have moved the value — tell the model.
-        if (bindValue) bindValue->set_if_different(value);
+        WriteBack(bindValue, value);
         if (!hwnd) return;
         SCROLLINFO si{}; si.cbSize = sizeof(si);
         si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
@@ -7084,7 +7352,7 @@ struct Scrollbar_ : Widget {
     Scrollbar_& bind(Observable<int>* obs) {
         bindValue = obs;
         return static_cast<Scrollbar_&>(Widget::bind<int>(obs,
-            [this](const int& v) { SetValue(v); }));
+            [self = selfPtr()](const int& v) { static_cast<Scrollbar_*>(*self)->SetValue(v); }));
     }
 };
 using Scrollbar = Scrollbar_;
@@ -7596,7 +7864,7 @@ struct Hotkey : Widget {
     Hotkey& bind(Observable<std::wstring>* obs) {
         bindValue = obs;
         return static_cast<Hotkey&>(Widget::bind<std::wstring>(obs,
-            [this](const std::wstring& s) { SetHotkeyText(s); }));
+            [self = selfPtr()](const std::wstring& s) { static_cast<Hotkey*>(*self)->SetHotkeyText(s); }));
     }
 
     // The current combo as text — "Ctrl+Shift+S", or an empty string
@@ -7615,7 +7883,7 @@ struct Hotkey : Widget {
             if (hwnd) ::SendMessageW(hwnd, HKM_SETHOTKEY, 0, 0);
             // The model follows a programmatic change too — a bound
             // model OWNS the combo. The same rule as `Slider::SetValue`.
-            if (bindValue) bindValue->set_if_different(std::wstring());
+            WriteBack(bindValue, std::wstring());
             return;
         }
         if (!detail::ParseHotkey(s, m, v)) return;
@@ -7624,7 +7892,7 @@ struct Hotkey : Widget {
         if (hwnd) ::SendMessageW(hwnd, HKM_SETHOTKEY, MAKEWORD(v, m), 0);
         // The model follows a programmatic change too — a bound model
         // OWNS the combo. The same rule as `Slider::SetValue`.
-        if (bindValue) bindValue->set_if_different(GetHotkeyText());
+        WriteBack(bindValue, GetHotkeyText());
     }
 };
 
@@ -7801,8 +8069,13 @@ struct DateTimePicker : Widget {
     DateTimePicker& bind(Observable<std::wstring>* obs) {
         bindValue = obs;
         return static_cast<DateTimePicker&>(Widget::bind<std::wstring>(obs,
-            [this](const std::wstring& s) {
-                SetValue(detail::ParseSystemTime(s, textKind()));
+            [self = selfPtr()](const std::wstring& s) {
+                // The widget is resolved at CALL time, not at bind time:
+                // the widget may have been MOVED since the binding was
+                // made, and the raw `this` would then name the
+                // moved-from object. See `Widget::selfPtr`.
+                DateTimePicker* w = static_cast<DateTimePicker*>(*self);
+                w->SetValue(detail::ParseSystemTime(s, w->textKind()));
             }));
     }
     // Programmatic setter.
@@ -7989,7 +8262,7 @@ struct DateTimePicker : Widget {
     // picked.
     void WriteBackDate() {
         if (!bindValue) return;
-        bindValue->set_if_different(detail::FormatSystemTime(value, textKind()));
+        WriteBack(bindValue, detail::FormatSystemTime(value, textKind()));
     }
 };
 using DateTime = DateTimePicker;
@@ -8060,7 +8333,7 @@ struct IpAddress_ : Widget {
     IpAddress_& bind(Observable<std::wstring>* obs) {
         bindValue = obs;
         return static_cast<IpAddress_&>(Widget::bind<std::wstring>(obs,
-            [this](const std::wstring& s) { SetValueText(s); }));
+            [self = selfPtr()](const std::wstring& s) { static_cast<IpAddress_*>(*self)->SetValueText(s); }));
     }
 
     // The current address as text — "192.168.0.1".
@@ -8159,7 +8432,7 @@ struct MonthCalendar_ : Widget {
     MonthCalendar_& bind(Observable<std::wstring>* obs) {
         bindValue = obs;
         return static_cast<MonthCalendar_&>(Widget::bind<std::wstring>(obs,
-            [this](const std::wstring& s) { SetSelectionText(s); }));
+            [self = selfPtr()](const std::wstring& s) { static_cast<MonthCalendar_*>(*self)->SetSelectionText(s); }));
     }
 
     // The current selection as text — "2026-10-30", or
@@ -8213,7 +8486,7 @@ struct MonthCalendar_ : Widget {
         // The model follows a programmatic change too — a bound model
         // OWNS the selection, so a change made in code has to reach it.
         // The same rule as `Slider::SetValue`.
-        if (bindValue) bindValue->set_if_different(SelectionTextFromModel());
+        WriteBack(bindValue, SelectionTextFromModel());
     }
     // The currently selected date(s). In single-select mode `from` and
     // `to` are the same day; in multi-select mode they are the ends of
@@ -8640,6 +8913,18 @@ struct StatusbarPart {
     std::wstring text;
     double width = -1;            // -1 = auto rest
       StockIcon icon = StockIcon::None; // optional per-part icon (SB_SETICON)
+    // Bind this part's text to a model.
+    //
+    // The model OWNS the text once the part is bound: it is applied to the
+    // control immediately, it is re-applied on every sync pass, and a
+    // programmatic `SetPartText` writes BACK into it. The same contract
+    // every other bound widget has (see `Button::Options::bindText`).
+    //
+    // The field is a pointer rather than a reference so `StatusbarPart`
+    // stays an AGGREGATE: `StatusbarPart{ L"text", 80 }` has to keep
+    // working, and a reference member would delete the aggregate
+    // initialisation syntax that the whole SDK is built on.
+    Observable<std::wstring>* bindText = nullptr;
 };
 struct Statusbar_ : Widget {
     struct Options {
@@ -8652,6 +8937,7 @@ struct Statusbar_ : Widget {
     explicit Statusbar_(const Options& o) {
         applyCommon(o.common);
         parts = o.parts;
+        BindParts();
     }
 
     std::vector<StatusbarPart> parts;
@@ -8711,6 +8997,15 @@ struct Statusbar_ : Widget {
     void SetPartText(int i, const std::wstring& s) {
         if (i < 0 || i >= (int)parts.size()) return;
         parts[i].text = s;
+        // A BOUND part's model owns the text, so a programmatic change has
+        // to reach it — the same rule as `Button::SetText` and
+        // `Slider::SetValue`.
+        //
+        // The write is skipped when the model is gone (there is nowhere to
+        // write to), and skipped when the value is unchanged (the model
+        // notifies its watchers on every `set`, so an unconditional write
+        // would wake every bound widget for nothing).
+        WriteBack(parts[i].bindText, s);
         if (hwnd) {
             ::SendMessageW(hwnd, SB_SETTEXT, (WPARAM)i, (LPARAM)s.c_str());
             // The push above already reached the control, so the cache has
@@ -8721,6 +9016,109 @@ struct Statusbar_ : Widget {
                 partsApplied_[(size_t)i].valid = true;
             }
         }
+    }
+    // Bind ONE part's text to a model.
+    //
+    // The model is applied immediately, so the bar shows the model's value
+    // from the start — a binding that does not reflect the value it is
+    // bound to is not a binding.
+    Statusbar_& bindPart(int i, Observable<std::wstring>* obs) {
+        if (i < 0 || i >= (int)parts.size()) return *this;
+        parts[(size_t)i].bindText = obs;
+        if (!obs) return *this;
+        // The watcher applies the model's value to the control. It does NOT
+        // call `SetPartText`, because that would write the value BACK into
+        // the model — a write-back loop that would run forever.
+        watch(obs, [self = selfPtr(), i, obs](const std::wstring& v) {
+                // The widget is resolved at CALL time, not at bind time:
+                // the widget may have been MOVED since the binding was
+                // made, and the raw `this` would then name the
+                // moved-from object. See `Widget::selfPtr`.
+                Statusbar_* bar = static_cast<Statusbar_*>(*self);
+                // The parts vector is PUBLIC, so a caller can replace it at
+                // runtime. The watcher outlives that replacement, and the part
+                // at this index may now be bound to a DIFFERENT model (or to
+                // none). Applying the old model's value there would put the
+                // wrong text in the wrong part.
+                //
+                // The check makes the watcher a no-op once it is stale.
+                if (i >= (int)bar->parts.size()) return;
+                if (bar->parts[(size_t)i].bindText != obs) return;
+                bar->ApplyPartText(i, v);
+            });
+        // Apply the model's CURRENT value, so the bar is in sync from the
+        // start.
+        ApplyPartText(i, obs->get());
+        return *this;
+    }
+    // Push a text into one part WITHOUT writing it back into the model.
+    //
+    // This is the "the model told us" direction: the value came FROM the
+    // model, so putting it back would be a no-op at best and a loop at
+    // worst.
+    void ApplyPartText(int i, const std::wstring& s) {
+        if (i < 0 || i >= (int)parts.size()) return;
+        parts[(size_t)i].text = s;
+        if (!hwnd) return;
+        ::SendMessageW(hwnd, SB_SETTEXT, (WPARAM)i, (LPARAM)s.c_str());
+        // The push reached the control, so the cache records it — the next
+        // sync pass would otherwise send the same text again.
+        if ((int)partsApplied_.size() > i) {
+            partsApplied_[(size_t)i].text = s;
+            partsApplied_[(size_t)i].valid = true;
+        }
+    }
+    // Replace the parts, keeping the BOUND parts bound.
+    //
+    // `parts` is a public vector, so a caller can assign it directly — but
+    // that leaves the watchers pointing at the OLD parts. `SetParts` is the
+    // way to replace them without losing the bindings: the parts that carry
+    // a `bindText` keep their watcher (re-pointed at the new part), and
+    // the new parts get one.
+    void SetParts(std::vector<StatusbarPart> p) {
+        parts = std::move(p);
+        // The applied-text cache describes the OLD parts, so it is stale.
+        partsApplied_.clear();
+        partsCountApplied_ = -1;
+        partsPrevEdges_.clear();
+        partsWidthApplied_ = -1;
+        for (size_t i = 0; i < parts.size(); ++i) {
+            Observable<std::wstring>* obs = parts[i].bindText;
+            if (!obs) continue;
+            const int index = (int)i;
+            watch(obs, [self = selfPtr(), index, obs](const std::wstring& v) {
+                    // The widget is resolved at CALL time -- see
+                    // `Widget::selfPtr`.
+                    Statusbar_* bar = static_cast<Statusbar_*>(*self);
+                    if (index >= (int)bar->parts.size()) return;
+                    if (bar->parts[(size_t)index].bindText != obs) return;
+                    bar->ApplyPartText(index, v);
+                });
+                ApplyPartText(index, obs->get());
+        }
+        // The bar's contents changed, so the native control has to be told.
+        // The next sync pass does it, but the text is pushed now so the
+        // change is visible without waiting for a layout pass.
+        if (hwnd) SyncParts();
+    }
+    // Register the watchers for every bound part.
+    //
+    // Called from the constructor, and from `SetParts` when the parts are
+    // replaced at runtime.
+    void BindParts() {
+        for (size_t i = 0; i < parts.size(); ++i) {
+            Observable<std::wstring>* obs = parts[i].bindText;
+            if (!obs) continue;
+            const int index = (int)i;
+            watch(obs, [self = selfPtr(), index, obs](const std::wstring& v) {
+                    // The widget is resolved at CALL time -- see
+                    // `Widget::selfPtr`.
+                    Statusbar_* bar = static_cast<Statusbar_*>(*self);
+                    if (index >= (int)bar->parts.size()) return;
+                    if (bar->parts[(size_t)index].bindText != obs) return;
+                    bar->ApplyPartText(index, v);
+                });
+            }
     }
     // NOTE: SB_GETTEXT takes NO buffer size — the control copies the whole
     // string. Sizing the destination from SB_GETTEXTLENGTH first (its LOWORD
@@ -9112,7 +9510,7 @@ struct RichEdit_ : TextEditBase {
     RichEdit_& bind(Observable<std::wstring>* obs) {
         bindText = obs;
         return static_cast<RichEdit_&>(Widget::bind<std::wstring>(obs,
-            [this](const std::wstring& s) { SetText(s); }));
+            [self = selfPtr()](const std::wstring& s) { static_cast<RichEdit_*>(*self)->SetText(s); }));
     }
 };
 using RichEdit = RichEdit_;
@@ -10828,7 +11226,92 @@ inline Widget::~Widget() {
     // body. Destroying the children explicitly here is therefore wrong.
     // What matters is only that the HWND stops being routable, which the
     // unregister above has already achieved.
-    hwnd = nullptr;}
+    hwnd = nullptr;
+}
+
+// Move every member from `o` and repoint the self pointer at THIS object.
+//
+// The member list has to be COMPLETE: a member that is not moved is left
+// at its default, which silently loses the moved-from widget's state. The
+// compiler cannot catch a missing member here, so `probe_widget_move.cpp`
+// checks the list against the class.
+inline void Widget::MoveFrom(Widget&& o) noexcept {
+    // ── geometry / layout ───────────────────────────────────────────────
+    bounds_ = o.bounds_;
+    minW_ = o.minW_; minH_ = o.minH_;
+    prefW_ = o.prefW_; prefH_ = o.prefH_;
+    growX_ = o.growX_; growY_ = o.growY_;
+    defaultGrowX_ = o.defaultGrowX_; defaultGrowY_ = o.defaultGrowY_;
+    callerGrowX_ = o.callerGrowX_; callerGrowY_ = o.callerGrowY_;
+    fixedWidth  = o.fixedWidth;
+    fixedHeight = o.fixedHeight;
+
+    // ── common ─────────────────────────────────────────────────────────
+    visible = o.visible;
+    visibleApplied_ = o.visibleApplied_;
+    posApplied_ = o.posApplied_;
+    posAppliedValid_ = o.posAppliedValid_;
+    sizeChanged_ = o.sizeChanged_;
+    enabled = o.enabled;
+    tooltip = std::move(o.tooltip);
+    cursor = o.cursor;
+    acceptFiles = o.acceptFiles;
+    acceptFilesApplied_ = o.acceptFilesApplied_;
+    physicalSize = o.physicalSize;
+
+    // ── signals ────────────────────────────────────────────────────────
+    onDropFiles    = std::move(o.onDropFiles);
+    onContextMenu = std::move(o.onContextMenu);
+    onKeyDown     = std::move(o.onKeyDown);
+    onChar        = std::move(o.onChar);
+    onKeyUp       = std::move(o.onKeyUp);
+    onFocus       = std::move(o.onFocus);
+    onBlur        = std::move(o.onBlur);
+    onMouseEnter  = std::move(o.onMouseEnter);
+    onMouseLeave  = std::move(o.onMouseLeave);
+    contextMenu   = std::move(o.contextMenu);
+
+    // ── container / bindings ───────────────────────────────────────────
+    children = std::move(o.children);
+    binds_   = std::move(o.binds_);
+
+    // The self pointer is the whole point of this function.
+    //
+    // The watchers registered on the moved-from widget captured a COPY of
+    // its `self_` shared_ptr, and they read `*self_` at CALL time. So the
+    // CELL they hold has to be repointed at THIS object.
+    //
+    // `self_ = std::move(o.self_)` takes over that very cell — the control
+    // block survives, so the watchers' own copies keep working — and
+    // `*self_ = this` makes them resolve to the new address.
+    //
+    // The moved-from object gets a FRESH cell of its own, so nothing can
+    // reach it after it dies.
+    //
+    // The cell may not exist at all: a widget that was never bound never
+    // allocated one. In that case there is nothing to repoint, and the
+    // moved-from object's (absent) cell stays absent.
+    if (o.self_) {
+        self_ = std::move(o.self_);
+        *self_ = this;
+        o.self_ = std::make_shared<Widget*>(&o);
+    } else {
+        self_ = nullptr;
+    }
+
+    // ── native window handles ──────────────────────────────────────────
+    hwnd = o.hwnd; o.hwnd = nullptr;
+    parentHwnd = o.parentHwnd;
+    parentWidget_ = o.parentWidget_;
+    hostHwnd_ = o.hostHwnd_;
+    hostSet_ = o.hostSet_;
+    topHwnd_ = o.topHwnd_;
+    measuredBox_ = o.measuredBox_;
+    measuredBoxPass_ = o.measuredBoxPass_;
+    measuredBoxValid_ = o.measuredBoxValid_;
+    registeredHwnd_ = o.registeredHwnd_;
+    owner_ = o.owner_;
+}
 
 // ───────────────────── Application ─────────────────────
 
@@ -10838,6 +11321,71 @@ inline Widget::~Widget() {
 // (e.g. a worker that opens a popup) each get their own routing without
 // touching the other's state.
 namespace detail { inline thread_local Application* g_currentApp = nullptr; }
+
+// The stack of Applications alive on this thread.
+//
+// `g_currentApp` alone is not enough: it is a single pointer, so two
+// Applications on one thread overwrite each other's entry, and the
+// destructor of the outer one has no way of finding the inner one again.
+//
+// This stack is what makes the nesting work:
+//
+//   * The constructor PUSHES itself and sets `g_currentApp` to itself.
+//   * The destructor REMOVES itself. If it was the current one, the
+//     current one becomes the top of the remaining stack -- the
+//     Application that was constructed before it and is still alive.
+//
+// Without the stack, destroying the outer Application would leave the
+// inner one alive but unroutable: every message for its windows would
+// find a null `g_currentApp` and the window would silently stop
+// responding.
+//
+// The stack lives on the HEAP, behind a `thread_local` POINTER. The
+// pointer has a trivial destructor, so no C++ destruction rule can
+// invalidate it -- the same problem the text-measurement cache has, and
+// the same reason it is solved the same way. (A `thread_local` vector
+// would be DESTROYED when the thread exits, which happens BEFORE the
+// process's static objects are destroyed -- and an Application destroyed
+// by a static destructor would then reach for a destroyed stack.)
+namespace detail {
+    struct AppStack {
+        std::vector<Application*> apps;
+    };
+    inline AppStack& CurrentAppStack() {
+        static thread_local AppStack* stack = new AppStack();
+        return *stack;
+    }
+
+    // Makes `app` the current one, and remembers it so it can be
+    // restored when it goes away.
+    inline void PushCurrentApp(Application* app) {
+        CurrentAppStack().apps.push_back(app);
+        g_currentApp = app;
+    }
+
+    // Removes `app` from the stack. If it was the current one, the
+    // current one becomes the most recently constructed Application that
+    // is still alive -- or null if there is none.
+    //
+    // The search runs BACKWARDS, because the stack can hold the same
+    // pointer twice: an Application that was copied or moved could have
+    // registered itself twice, and only the LAST registration should be
+    // removed.
+    inline void PopCurrentApp(Application* app) {
+        AppStack& st = CurrentAppStack();
+        for (auto it = st.apps.rbegin(); it != st.apps.rend(); ++it) {
+            if (*it != app) continue;
+            st.apps.erase(std::next(it).base());
+            break;
+        }
+        // If the destroyed Application was the current one, the current
+        // one is now the top of the stack -- the Application that was
+        // constructed before it and has not been destroyed.
+        if (g_currentApp == app) {
+            g_currentApp = st.apps.empty() ? nullptr : st.apps.back();
+        }
+    }
+}
 
 // The Win that is CURRENTLY being created.
 //
@@ -10912,54 +11460,9 @@ namespace detail {
         return (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     }
 
-    // Per-thread measurement device context.
-    //
-    // A measurement DC carries no state we depend on beyond the selected
-    // font, and a GDI DC belongs to the thread that created it, so one
-    // cached DC per thread is safe: a layout pass runs entirely on one
-    // thread and nothing else ever touches this handle.
-    struct TextMeasureDC {
-        HDC      dc   = nullptr;   // cached device context
-        HFONT    font = nullptr;   // font currently selected into `dc`
-        uint64_t gen  = 0;         // font generation these extents belong to
-        ~TextMeasureDC() { if (dc) DeleteDC(dc); }
-    };
-
-    // Memoized text extents.
-    //
-    // GetTextExtentPoint32W is a pure function of (font, string) — it does
-    // not depend on the DC's other state, the window size, or anything the
-    // caller can observe — so it memoizes exactly. The cache is keyed on
-    // the HFONT as well as the text and is dropped wholesale when the font
-    // changes, which is what makes it safe across WM_DPICHANGED: a stale
-    // font would report widths for the wrong monitor.
-    //
-    // The entry count is bounded by the number of distinct strings the app
-    // ever measures, and is flushed once it exceeds a generous cap —
-    // correctness never depends on a hit.
-    struct TextExtentCache {
-        // text -> FULL pixel extent.
-        //
-        // Both cx and cy must be cached, not just the width: callers read
-        // the whole SIZE, so a cache that returned cy = 0 on a hit would
-        // make a widget's height depend on whether the cache happened to be
-        // warm.
-        std::unordered_map<std::wstring, SIZE> extent;
-        size_t maxEntries = 4096;
-    };
-    inline TextExtentCache& ExtentCache() {
-        static thread_local TextExtentCache cache;
-        return cache;
-    }
-
-    inline TextMeasureDC& MeasureDC() {
-        static thread_local TextMeasureDC cache;
-        return cache;
-    }
-
     // Process-wide generation counter for measurement fonts.
     //
-    // The cache itself is thread_local (a GDI DC belongs to the thread that
+    // The cache itself is thread-local (a GDI DC belongs to the thread that
     // created it), but font replacement is NOT thread-local: an Application
     // can be constructed on a worker thread that then publishes windows, or
     // destroyed on whichever thread tears it down. If thread A replaces the
@@ -10970,8 +11473,308 @@ namespace detail {
     // every thread: each thread compares its own recorded generation against
     // the current one on the measure path, and drops its cache the first
     // time it notices the mismatch. The check is one relaxed atomic load on
-    // an uncontended variable — far cheaper than the GDI call it replaces.
+    // an uncontended variable -- far cheaper than the GDI call it replaces.
     inline std::atomic<uint64_t> g_fontGeneration{ 1 };
+
+    // ── Text baseline metrics ──
+    //
+    // The row-alignment rule needs to know where a control draws its
+    // text, and the answer differs per native class:
+    //
+    //   * STATIC (a Label)     draws its caption at the TOP of its client
+    //                           area, at the font's ascent;
+    //   * EDIT                  does the same, but its client area is
+    //                           inset by the sunken frame, so the text
+    //                           lands 2 PHYSICAL pixels lower;
+    //   * BUTTON / COMBOBOX     draw their text VERTICALLY CENTRED in
+    //                           the box.
+    //
+    // These numbers are in PHYSICAL pixels, not DIPs, because the sunken
+    // frame is a fixed number of pixels at every DPI. A DIP count would
+    // be wrong on every monitor but one.
+    struct TextMetricsCache {
+        int ascent = 0;       // the distance from the top of a line to its baseline
+        int capHeight = 0;    // the height of a capital letter
+        int lineHeight = 0;   // the full height of a line (ascent + descent + leading)
+        bool valid = false;
+    };
+
+    // The font's vertical metrics, in physical pixels.
+    //
+    // Read from the SAME font the controls render with (UiFont), so the
+    // numbers describe the text the user actually sees.
+    //
+    // The metrics change when the font does, and the font changes on a
+    // DPI change. The font GENERATION counter is the SDK's existing
+    // signal for exactly that (see InvalidateTextMetrics), so it is
+    // reused here rather than a second, parallel mechanism.
+    inline TextMetricsCache& FontMetrics() {
+        static thread_local TextMetricsCache cache{};
+        static thread_local uint64_t gen = 0;
+        const uint64_t now = g_fontGeneration.load(std::memory_order_acquire);
+        if (cache.valid && gen == now) return cache;
+
+        HDC dc = CreateCompatibleDC(nullptr);
+        if (dc) {
+            HGDIOBJ old = SelectObject(dc, UiFont());
+            TEXTMETRICW tm{};
+            if (GetTextMetricsW(dc, &tm)) {
+                cache.ascent = tm.tmAscent;
+                cache.lineHeight = tm.tmHeight;
+                // The cap height is the height of a capital letter. GDI
+                // does not report it directly, but tmHeight - tmDescent -
+                // tmInternalLeading is the distance from the baseline to
+                // the top of the line box, which for most UI fonts is the
+                // ascender's height - close enough to place a text band.
+                cache.capHeight = tm.tmHeight - tm.tmDescent - tm.tmInternalLeading;
+                if (cache.capHeight < 1) cache.capHeight = tm.tmAscent;
+                cache.valid = true;
+                gen = now;
+            }
+            SelectObject(dc, old);
+            DeleteDC(dc);
+        }
+        return cache;
+    }
+
+    // How far a control's CLIENT area is inset from its WINDOW.
+    //
+    // A sunken frame (WS_EX_CLIENTEDGE, WS_BORDER) is part of the
+    // non-client area, so the client area starts a couple of pixels
+    // inside the window. The text of such a control is therefore drawn
+    // that many pixels lower than the text of a control with no frame.
+    //
+    // This is measured rather than assumed, because the inset depends on
+    // the window's style AND on the system theme, and it is a fixed
+    // number of PHYSICAL pixels at every DPI.
+    inline int ClientFrameInset(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd)) return 0;
+        RECT wr{}, cr{};
+        if (!GetWindowRect(hwnd, &wr)) return 0;
+        if (!GetClientRect(hwnd, &cr)) return 0;
+        POINT tl{ cr.left, cr.top };
+        if (!ClientToScreen(hwnd, &tl)) return 0;
+        return tl.y - wr.top;
+    }
+
+    // The baseline of a control that draws its text VERTICALLY CENTRED in
+    // its box, measured from the top of the box, in physical pixels.
+    //
+    // A centred text band of height `band` starts at (boxH - band) / 2,
+    // and the baseline sits `ascent` further down inside it.
+    //
+    // The band is the font's LINE height PLUS ONE, not its line height.
+    //
+    // This was measured, not guessed. The native classes centre the line
+    // box of the text, and Win32's own line box is one pixel TALLER than
+    // GDI's reported tmHeight: for the default 9pt Segoe UI at 96 DPI
+    // (tmHeight 37, tmAscent 30) the band is 38.
+    //
+    // Measured across five font sizes and five box heights (25 points,
+    // tools/probe_font_band_final.cpp):
+    //
+    //     8pt   tmHeight 32   band 33
+    //     9pt   tmHeight 37   band 38
+    //     10pt  tmHeight 41   band 42
+    //     12pt  tmHeight 48   band 49
+    //     16pt  tmHeight 65   band 66
+    //
+    // Using tmHeight put the baseline ONE PIXEL HIGH every time, which
+    // is exactly the kind of half-pixel misalignment the row alignment
+    // exists to remove. The band tracks the FONT, so the extra pixel
+    // belongs to the line box rather than to any one control class - and
+    // one rule therefore covers BUTTON, CHECKBOX, RADIO and COMBOBOX.
+    inline int CentredBaselineOffset(int boxHeightPx) {
+        const TextMetricsCache& fm = FontMetrics();
+        if (!fm.valid) return -1;
+        const int band = fm.lineHeight + 1;
+        return (boxHeightPx - band) / 2 + fm.ascent;
+    }
+
+    // The per-thread measurement state.
+    //
+    // It holds BOTH the memoized extents and the measuring DC, because
+    // both of them used to live in a `thread_local` object, and a
+    // thread_local is DESTROYED when the thread exits -- which happens
+    // BEFORE the process's static objects are destroyed. An Application
+    // destroyed by a static destructor therefore reached for a cache that
+    // was already gone: clearing the destroyed unordered_map walked a
+    // freed bucket array and killed the process with a heap corruption
+    // (0xC0000374, measured).
+    //
+    // The state therefore lives on the HEAP, and the per-thread accessor
+    // hands out a pointer to it. Nothing owns it through a C++ lifetime
+    // rule, so no destructor ordering can invalidate it.
+    struct ExtentState {
+        // The memoized extents, keyed by the measured string.
+        std::unordered_map<std::wstring, SIZE> extent;
+        // The cap on the number of memoized entries. The table is flushed
+        // wholesale when it grows past it: correctness never depends on a
+        // hit, only the memory does.
+        size_t maxEntries = 4096;
+        // The measuring DC and the font currently selected into it. A DC
+        // belongs to the thread that created it, so these are per-thread.
+        HDC   dc   = nullptr;
+        HFONT font = nullptr;
+        // The font generation these extents were measured with.
+        uint64_t gen = 0;
+    };
+
+    // Releases a thread's measurement state when the thread exits.
+    //
+    // This runs on the thread that owned the state, so deleting the DC
+    // here is legal -- a DC must not be deleted from another thread.
+    inline void CALLBACK ExtentStateRelease(void* data) {
+        ExtentState* st = static_cast<ExtentState*>(data);
+        if (!st) return;
+        if (st->dc) {
+            // Hand the DC a stock font first: the selected font may be
+            // one the SDK has already deleted, and a DC that still holds
+            // a deleted font keeps the deletion pending forever.
+            SelectObject(st->dc, GetStockObject(DEFAULT_GUI_FONT));
+            DeleteDC(st->dc);
+            st->dc = nullptr;
+            st->font = nullptr;
+        }
+        st->extent.clear();
+        delete st;
+    }
+
+    // The FLS slot that holds the calling thread's measurement state.
+    //
+    // FIBER LOCAL STORAGE is used rather than a `thread_local` because it
+    // decouples the state's lifetime from C++'s destruction order:
+    //
+    //   * A `thread_local` with a non-trivial destructor is destroyed when
+    //     the thread exits, and the thread's storage is then GONE. A late
+    //     call from a static destructor would touch destroyed memory --
+    //     which is the bug this whole arrangement exists to avoid.
+    //
+    //   * An FLS slot is released by Win32 itself, and the slot's value
+    //     stays readable until then. Even if the release has already
+    //     happened, `FlsGetValue` simply returns null and a fresh state
+    //     is created, so a late call always finds something valid.
+    //
+    // The index is held in an ATOMIC, not in a function-local static with
+    // a mutex: a `static std::mutex` has a non-trivial destructor, so it
+    // is destroyed during the process's teardown -- and a call that
+    // arrives after that (from a static destructor) would lock a
+    // DESTROYED mutex. That is the same class of bug as the one this
+    // arrangement exists to fix, so it must not be reintroduced here.
+    //
+    // FlsAlloc is itself thread-safe, so the atomic compare-exchange
+    // only has to make sure that exactly ONE index wins and that the
+    // losers' indices are given back.
+    inline DWORD ExtentFlsIndex() {
+        static std::atomic<DWORD> idx{ FLS_OUT_OF_INDEXES };
+        DWORD cur = idx.load(std::memory_order_acquire);
+        if (cur != FLS_OUT_OF_INDEXES) return cur;
+        DWORD fresh = FlsAlloc(ExtentStateRelease);
+        if (fresh == FLS_OUT_OF_INDEXES) return FLS_OUT_OF_INDEXES;
+        DWORD expected = FLS_OUT_OF_INDEXES;
+        if (idx.compare_exchange_strong(expected, fresh,
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_acquire)) {
+            return fresh;
+        }
+        // Another thread won the race. Give our index back so it does
+        // not stay allocated for the life of the process.
+        FlsFree(fresh);
+        return expected;
+    }
+
+    // The measurement state of the calling thread.
+    //
+    // The state is created on first use and released by the FLS callback
+    // when the thread exits, so a thread that measures text and then goes
+    // away does not leak its DC.
+    inline ExtentState* ThreadExtentState() {
+        const DWORD idx = ExtentFlsIndex();
+        if (idx == FLS_OUT_OF_INDEXES) {
+            // FLS is unavailable -- it can only fail if the process is
+            // out of resources.
+            //
+            // The fallback is a HEAP state pointed to by a thread_local
+            // POINTER. Both halves matter:
+            //
+            //   * The pointer has a trivial destructor, so no C++
+            //     destruction rule can invalidate it -- the same problem
+            //     the FLS path exists to solve.
+            //
+            //   * The state itself lives on the heap, so it stays valid
+            //     even after the thread_local pointer is gone. A late
+            //     call from a static destructor still finds a real
+            //     object.
+            //
+            // One state per THREAD, not one per process: a shared state
+            // would be written by several threads at once, and its GDI
+            // device context would be used by a thread that did not
+            // create it.
+            static thread_local ExtentState* fb = new ExtentState();
+            return fb;
+        }
+        ExtentState* st = static_cast<ExtentState*>(FlsGetValue(idx));
+        if (!st) {
+            st = new ExtentState();
+            if (!FlsSetValue(idx, st)) {
+                // The slot refused the value -- which happens if the
+                // thread's FLS storage has already been released. Keep
+                // the state alive on the heap rather than losing it; the
+                // process is on its way out anyway.
+                return st;
+            }
+        }
+        return st;
+    }
+
+    // The memoized extents of the calling thread.
+    //
+    // The object holds NO state: it resolves the thread's ExtentState on
+    // every call. That matters because the state can be replaced -- the
+    // thread's FLS slot is released when the thread exits, and a late
+    // call from a static destructor has to find whatever is current
+    // rather than a pointer captured long ago.
+    struct TextExtentCache {
+        // Drop the memoized extents. Safe to call at ANY time, including
+        // after the thread has started to tear down.
+        void clear() {
+            ThreadExtentState()->extent.clear();
+        }
+
+        // Look a string up. Returns nullptr when it is not cached.
+        const SIZE* find(const std::wstring& s) {
+            ExtentState* st = ThreadExtentState();
+            auto it = st->extent.find(s);
+            return (it == st->extent.end()) ? nullptr : &it->second;
+        }
+
+        // Add an entry, dropping the whole table when it grows past the
+        // cap. The cap keeps the memoization bounded; correctness never
+        // depends on a hit.
+        void insert(const std::wstring& s, SIZE sz) {
+            ExtentState* st = ThreadExtentState();
+            if (st->extent.size() >= st->maxEntries) st->extent.clear();
+            st->extent.emplace(s, sz);
+        }
+
+        size_t size() {
+            return ThreadExtentState()->extent.size();
+        }
+    };
+
+    inline TextExtentCache& ExtentCache() {
+        // A stateless facade. It owns no resource, so there is nothing
+        // for a thread_local destructor to do and nothing for the
+        // process teardown to trip over.
+        static TextExtentCache cache;
+        return cache;
+    }
+
+    // The per-thread measuring DC, from the same place as the extent
+    // cache. It is a raw pointer rather than a reference so that a late
+    // call -- from a static destructor, after the thread's thread_local
+    // objects are gone -- still reaches a valid object.
+    inline ExtentState* MeasureState() { return ThreadExtentState(); }
 
     // Invalidate every memoized extent, in this thread and (via the
     // generation counter) in every other thread.
@@ -10988,18 +11791,24 @@ namespace detail {
     // There is a second, independent reason this has to deselect as well as
     // clear: MeasureTextPx leaves its font SELECTED into the cached DC, and
     // every caller of this function is about to DeleteObject that very font.
-    // Win32 refuses to delete a GDI object that is selected into a DC — the
-    // deletion is deferred until it is deselected — so the DC would keep
+    // Win32 refuses to delete a GDI object that is selected into a DC -- the
+    // deletion is deferred until it is deselected -- so the DC would keep
     // measuring with a font the SDK already believes is gone. Handing the DC
     // a process-owned stock font keeps the cached DC's selection from ever
     // outliving the font the SDK created.
     inline void InvalidateTextMetrics() {
-        TextMeasureDC& c = MeasureDC();
-        if (c.dc && c.font) {
-            SelectObject(c.dc, GetStockObject(DEFAULT_GUI_FONT));
-            c.font = nullptr;
+        // The state lives on the heap, reached through the thread's FLS
+        // slot, so this call is safe even when the thread's C++ objects
+        // have already been destroyed. That is exactly the state
+        // ~Application is in when it runs from a static destructor: the
+        // thread's thread_local objects are destroyed BEFORE the
+        // process's static objects.
+        ExtentState* st = MeasureState();
+        if (st->dc && st->font) {
+            SelectObject(st->dc, GetStockObject(DEFAULT_GUI_FONT));
+            st->font = nullptr;
         }
-        ExtentCache().extent.clear();
+        ExtentCache().clear();
         // Publish the invalidation to every other thread's cache. Release
         // ordering so a thread that observes the new generation is
         // guaranteed to see the font change that motivated it.
@@ -11007,52 +11816,53 @@ namespace detail {
     }
 
     inline SIZE MeasureTextPx(const std::wstring& s) {
-        TextMeasureDC& c = MeasureDC();
-        if (!c.dc) {
-            c.dc = CreateCompatibleDC(nullptr);
-            // Out of GDI handles. Report a zero extent rather than crashing:
-            // the layout engine clamps measured widths to sane minima, so a
-            // control degrades to its default size instead of taking the
-            // process down.
-            if (!c.dc) return {};
+        // Resolve the thread's state. The FLS slot also arranges for the
+        // measuring DC to be released when the thread exits.
+        ExtentState* c = MeasureState();
+        if (!c->dc) {
+            c->dc = CreateCompatibleDC(nullptr);
+            // Out of GDI handles. Report a zero extent rather than
+            // crashing: the layout engine clamps measured widths to
+            // sane minima, so a control degrades to its default size
+            // instead of taking the process down.
+            if (!c->dc) return {};
         }
-        // Cross-thread invalidation. If any thread replaced the font since we
-        // last measured, this thread's extents were measured with a font
-        // that no longer exists — so drop them before consulting the table.
-        // This is what makes the cache safe when the Application that owns
-        // the font lives on a different thread than the one laying out.
+        // Cross-thread invalidation. If any thread replaced the font since
+        // we last measured, this thread's extents were measured with a
+        // font that no longer exists -- so drop them before consulting the
+        // table. This is what makes the cache safe when the Application
+        // that owns the font lives on a different thread than the one
+        // laying out.
         const uint64_t gen = g_fontGeneration.load(std::memory_order_acquire);
-        if (gen != c.gen) {
-            ExtentCache().extent.clear();
-            c.gen = gen;
+        if (gen != c->gen) {
+            ExtentCache().clear();
+            c->gen = gen;
         }
 
         // The application's font is replaced on every WM_DPICHANGED, so the
         // cached DC may still hold the previous one. Re-select whenever the
-        // handle differs — measuring against a stale font silently
-        // under- or over-reports every width, which is exactly the class of
-        // bug this cache could otherwise introduce. Comparing handles is far
+        // handle differs -- measuring against a stale font silently under-
+        // or over-reports every width, which is exactly the class of bug
+        // this cache could otherwise introduce. Comparing handles is far
         // cheaper than a SelectObject, and a mismatch only happens on a DPI
         // change.
         HFONT want = UiFont();
-        if (want != c.font) {
-            SelectObject(c.dc, want);
-            c.font = want;
-            // Every cached width was measured in the previous font. Drop the
-            // table rather than trying to re-key it: a DPI change is rare,
-            // and a stale width is the exact bug class this cache exists to
-            // avoid.
-            ExtentCache().extent.clear();
+        if (want != c->font) {
+            SelectObject(c->dc, want);
+            c->font = want;
+            // Every cached width was measured in the previous font. Drop
+            // the table rather than trying to re-key it: a DPI change is
+            // rare, and a stale width is the exact bug class this cache
+            // exists to avoid.
+            ExtentCache().clear();
         }
 
         TextExtentCache& cache = ExtentCache();
-        auto it = cache.extent.find(s);
-        if (it != cache.extent.end()) return it->second;
+        if (const SIZE* hit = cache.find(s)) return *hit;
 
         SIZE sz{};
-        GetTextExtentPoint32W(c.dc, s.c_str(), (int)s.size(), &sz);
-        if (cache.extent.size() >= cache.maxEntries) cache.extent.clear();
-        cache.extent.emplace(s, sz);
+        GetTextExtentPoint32W(c->dc, s.c_str(), (int)s.size(), &sz);
+        cache.insert(s, sz);
         return sz;
     }
 
@@ -11612,13 +12422,52 @@ namespace detail {
     // been hovered — and the entries are removed when the window is
     // destroyed. The maps are never iterated except to erase, so their
     // size is bounded by the number of live widget windows.
+    //
+    // The maps live on the HEAP, and they are never destroyed.
+    //
+    // They used to be function-local statics of type
+    // `std::unordered_map<HWND, bool>`, and a function-local static with
+    // a non-trivial destructor is destroyed during the process's
+    // teardown, in REVERSE ORDER OF CONSTRUCTION. That made the teardown
+    // order depend on when the map happened to be first touched:
+    //
+    //   * A namespace-scope `static Application` is registered for
+    //     destruction during static initialization.
+    //   * If the hover map was first touched later -- from main(), or
+    //     from the first mouse move -- it was constructed AFTER that
+    //     registration, and therefore destroyed BEFORE it.
+    //   * `~Application` then destroys the windows, which runs
+    //     WM_DESTROY, which calls `unregisterHWND`, which calls
+    //     `ForgetHoverState` -- which erases from the DESTROYED map.
+    //
+    // Measured with instrumentation:
+    //
+    //     [HoverInsideMap DESTROYED]
+    //     [ForgetHoverState] hwnd=0000000000d6084a
+    //
+    // So the erase ran on a freed bucket array. It does not always
+    // crash -- the freed memory usually still holds the old contents --
+    // but it is a genuine use-after-free, and the same class of bug as
+    // the measurement-cache one.
+    //
+    // Keeping the maps on the heap removes the destructor from the
+    // picture entirely: nothing is registered for cleanup, so no
+    // ordering rule can invalidate them. The maps live for the life of
+    // the process, and their entries are erased when the widget window
+    // goes away, so they do not grow without bound.
+    struct HoverMaps {
+        std::unordered_map<HWND, bool> inside;
+        std::unordered_map<HWND, bool> tracking;
+    };
+    inline HoverMaps& HoverMapsRef() {
+        static HoverMaps* maps = new HoverMaps();
+        return *maps;
+    }
     inline std::unordered_map<HWND, bool>& HoverInsideMap() {
-        static std::unordered_map<HWND, bool> m;
-        return m;
+        return HoverMapsRef().inside;
     }
     inline std::unordered_map<HWND, bool>& HoverTrackingMap() {
-        static std::unordered_map<HWND, bool> m;
-        return m;
+        return HoverMapsRef().tracking;
     }
     inline bool HoverInside(HWND h) {
         auto& m = HoverInsideMap();
@@ -12045,7 +12894,10 @@ inline Application::Application(const ApplicationOptions& opts) {
     options = opts;
     metrics = MetricsFor(opts.density);
     hInst = GetModuleHandleW(nullptr);
-    detail::g_currentApp = this;
+    // Become the current Application on this thread, and remember the
+    // stack so that destroying THIS one can hand the role back to the
+    // Application that was current before it. See detail::PushCurrentApp.
+    detail::PushCurrentApp(this);
 
     // Enable Per-Monitor V2 DPI awareness (Windows 10 1703+).
     // Without it, Windows caches a process-wide DPI from the launcher's
@@ -12243,7 +13095,19 @@ inline Application::~Application() {
     // a destroyed Application. Defensive: most cleanup paths happen
     // before app.Run() returns, but plugin hosts and test harnesses
     // sometimes destroy Application explicitly.
-    detail::g_currentApp = nullptr;
+    //
+    // The pointer is only handed back if THIS Application was the
+    // current one. Two Applications can be alive on one thread -- a test
+    // harness that builds an Application per case, or a plugin host that
+    // brings a UI up inside a host that already has one -- and the inner
+    // one's constructor took the role over.
+    //
+    // Clearing it unconditionally would leave the INNER Application alive
+    // but unroutable: every message for its windows would find a null
+    // `g_currentApp` and the window would silently stop responding.
+    // `PopCurrentApp` restores the Application that was current before
+    // this one, which is exactly the one that is still alive.
+    detail::PopCurrentApp(this);
 }
 
 inline void Application::registerHWND(Widget* w, HWND h) {
@@ -12283,7 +13147,9 @@ inline void Application::registerHWND(Widget* w, HWND h) {
         w->topHwnd_ = top ? top : h;
     }
     SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(w));
-}inline void Application::unregisterHWND(HWND h) {
+}
+
+inline void Application::unregisterHWND(HWND h) {
     auto it = widgetOf.find(h);
     if (it != widgetOf.end()) {
         Widget* w = it->second;
@@ -15303,6 +16169,125 @@ inline void Widget::OnSync() {}
 // overwritten by descendant OnSync implementations calling SetWindowPos.
 inline void Widget::OnAfterSync() {}
 
+// The default: a widget that draws no single line of text of its own.
+// The layout engine uses -1 to mean "this widget is not part of the
+// baseline alignment".
+inline int Widget::TextBaselineOffset([[maybe_unused]] int boxHeightPx) const { return -1; }
+
+// ── The per-widget baseline offsets ──
+//
+// Each of these is the distance, in PHYSICAL pixels, between the top of
+// the widget's own box and the baseline of the text it draws.
+//
+// The numbers come from the MEASURED behaviour of the native classes
+// (see tools/probe_row_align_final.cpp and tools/probe_font_band_final.cpp),
+// not from a guess:
+//
+//   STATIC   the caption sits at the top of the client area, at the
+//            font's ascent;
+//   EDIT     the same, but the client area is inset by the sunken
+//            frame, and the class draws its text 1 pixel lower inside
+//            the client area;
+//   BUTTON   the caption is vertically CENTRED in the box;
+//   COMBOBOX the selection is vertically CENTRED in the field area.
+//
+// `boxHeightPx` is the height the widget is ABOUT TO BE GIVEN, in
+// physical pixels. The centred classes need it, because their baseline
+// is a function of the box height.
+
+// A Label is a STATIC: the caption sits at the top of the client area.
+inline int Label::TextBaselineOffset([[maybe_unused]] int boxHeightPx) const {
+    const detail::TextMetricsCache& fm = detail::FontMetrics();
+    if (!fm.valid) return -1;
+    return fm.ascent;
+}
+
+// An Edit is an EDIT: the sunken frame pushes the client area down, and
+// the class draws its text 1 pixel lower inside it than a STATIC does.
+//
+// A MULTI-LINE field has no single baseline — its text is a block — so
+// it opts out of the alignment.
+inline int Edit::TextBaselineOffset([[maybe_unused]] int boxHeightPx) const {
+    if (multiline) return -1;
+    const detail::TextMetricsCache& fm = detail::FontMetrics();
+    if (!fm.valid) return -1;
+    return detail::ClientFrameInset(hwnd) + fm.ascent + 1;
+}
+
+// A Button centres its caption in the box.
+inline int Button::TextBaselineOffset(int boxHeightPx) const {
+    if (boxHeightPx < 0) return -1;
+    return detail::CentredBaselineOffset(boxHeightPx);
+}
+
+// A Checkbox centres its caption in the box.
+inline int Checkbox::TextBaselineOffset(int boxHeightPx) const {
+    if (boxHeightPx < 0) return -1;
+    return detail::CentredBaselineOffset(boxHeightPx);
+}
+
+// A Radio centres its caption in the box.
+inline int Radio::TextBaselineOffset(int boxHeightPx) const {
+    if (boxHeightPx < 0) return -1;
+    return detail::CentredBaselineOffset(boxHeightPx);
+}
+
+// A ComboBox centres its selection in the field area.
+//
+// The field is NOT the control's whole box, and the two native modes
+// put the text in DIFFERENT places:
+//
+//   * a CBS_DROPDOWN (the SDK's default) has a CHILD EDIT window, and
+//     the selection is drawn in it. The child is an EDIT with no frame
+//     of its own, so its caption sits at the font's ascent, and the
+//     combo's baseline is the child's top plus that ascent.
+//     Measured: the child sits 3 physical pixels below the combo's top,
+//     so the baseline is 3 + 30 = 33.
+//
+//   * a CBS_DROPDOWNLIST has NO child edit - it draws the selection
+//     itself, in the FIELD area. The field is taller than the item
+//     height, so the item's line box is CENTRED in it:
+//     the baseline is the field's top plus (fieldHeight - itemHeight)
+//     / 2 plus the ascent. Measured: field 39 tall, item height 37,
+//     so the baseline is 3 + 1 + 30 = 34.
+//
+// The field's rectangle comes from COMBOBOXINFO::rcItem, and the item
+// height from CB_GETITEMHEIGHT - both are read from the control rather
+// than hard-coded, because they depend on the font and the theme.
+inline int ComboBox_::TextBaselineOffset([[maybe_unused]] int boxHeightPx) const {
+    const detail::TextMetricsCache& fm = detail::FontMetrics();
+    if (!fm.valid) return -1;
+    if (!hwnd) return -1;
+
+    COMBOBOXINFO cbi{};
+    cbi.cbSize = sizeof(cbi);
+    if (!::GetComboBoxInfo(hwnd, &cbi)) return -1;
+
+    // The child's own top, relative to the combo's window.
+    int childTop = 0;
+    if (cbi.hwndItem) {
+        RECT wr{}, ir{};
+        if (!::GetWindowRect(hwnd, &wr)) return -1;
+        if (!::GetWindowRect(cbi.hwndItem, &ir)) return -1;
+        childTop = ir.top - wr.top;
+    }
+
+    // The FIELD area, in the control's client coordinates.
+    const int fieldTop = cbi.rcItem.top;
+    const int fieldH = cbi.rcItem.bottom - cbi.rcItem.top;
+
+    if (cbi.hwndItem) {
+        // The CBS_DROPDOWN case: the text is in the child edit, at the
+        // ascent of the child's client area.
+        return childTop + fm.ascent;
+    }
+
+    // The CBS_DROPDOWNLIST case: the selection is centred in the field.
+    const int itemH = (int)::SendMessageW(hwnd, CB_GETITEMHEIGHT, 0, 0);
+    if (itemH <= 0 || fieldH <= 0) return -1;
+    return childTop + fieldTop + (fieldH - itemH) / 2 + fm.ascent;
+}
+
 // ApplyVisible pushes a container-driven visibility state into the native
 // window.
 //
@@ -15831,7 +16816,84 @@ inline void Grid::OnArrange(Rect final) {
     // Place every widget at the cell it was given. The placements come
     // straight from ResolveGridCells, so the widget's box is derived from
     // the SAME cells the measure pass sized the tracks with.
-    for (const auto& pl : placements) {
+    //
+    // ── Baseline alignment within a row ──
+    //
+    // The widgets in one GRID ROW are a row of controls, just like the
+    // children of an HStack — so they share a baseline too. Without it a
+    // Grid of a Label and a text field shows the same misalignment as an
+    // HStack does.
+    //
+    // Each row gets its own baseline, and the row's baseline is the
+    // DEEPEST one in that row: the row's height is the tallest child's
+    // height, so the tallest child's centred baseline is the one that
+    // leaves every other child's text inside the row.
+    //
+    // The height a child is about to be given is needed FIRST: the
+    // centred classes derive their baseline from the box height, and
+    // `bounds_` still holds the previous pass's box at this point.
+    // The baseline alignment moves the child DOWN so that its text
+    // shares the row's baseline.
+    //
+    // The shift is PER CHILD, not per row: each child has its own
+    // baseline, and each needs its own distance to reach the row's.
+    // A per-row shift would move every child in the row by the SAME
+    // amount, which would leave them just as misaligned as before —
+    // only the row as a whole would be lower.
+    std::vector<double> baselineShift(placements.size(), 0.0);
+    // The measured height of a child, found BY POINTER (the placements
+    // list skips children that were given no cell, so counting would
+    // pair a placement with the wrong child's size).
+    auto childSizeOf = [&](Widget* w) -> double {
+        for (size_t i = 0; i < children.size(); ++i)
+            if (children[i].get() == w) return childSizes[i].h;
+        return 0.0;
+    };
+    for (int r = 0; r < nr; ++r) {
+        // The children in this row, with the heights they are about to
+        // be given.
+        std::vector<size_t> rowPlacements;
+        std::vector<int> rowHeightPx;
+        for (size_t pi = 0; pi < placements.size(); ++pi) {
+            const Placement& pl = placements[pi];
+            if (pl.row != r) continue;
+            const int rowEnd = pl.row + pl.rowSpan - 1;
+            // A widget that spans several rows belongs to the row it
+            // STARTS in; it is not aligned against the rows it spans.
+            const double spanH = std::max(0.0, rowY[rowEnd] + rowH[rowEnd] - rowY[pl.row]);
+            const int hPx = (int)std::lround(spanH * detail::Scale());
+            rowPlacements.push_back(pi);
+            rowHeightPx.push_back(hPx);
+        }
+        if (rowPlacements.empty()) continue;
+
+        double rowBaseline = -1.0;
+        for (size_t k = 0; k < rowPlacements.size(); ++k) {
+            const int off = placements[rowPlacements[k]].widget->TextBaselineOffset(rowHeightPx[k]);
+            if (off < 0) continue;
+            rowBaseline = std::max(rowBaseline, (double)off);
+        }
+        if (rowBaseline < 0.0) continue;
+
+        for (size_t k = 0; k < rowPlacements.size(); ++k) {
+            const size_t pi = rowPlacements[k];
+            const Placement& pl = placements[pi];
+            const int off = pl.widget->TextBaselineOffset(rowHeightPx[k]);
+            if (off < 0) continue;
+            const double shiftPx = rowBaseline - (double)off;
+            if (shiftPx <= 0.0) continue;
+            // The child must still fit inside its cell.
+            const int rowEnd = pl.row + pl.rowSpan - 1;
+            const double spanH = std::max(0.0, rowY[rowEnd] + rowH[rowEnd] - rowY[pl.row]);
+            const double maxShiftPx = (spanH - childSizeOf(pl.widget)) * detail::Scale();
+            if (maxShiftPx <= 0.0) continue;
+            const double usePx = std::min(shiftPx, maxShiftPx);
+            baselineShift[pi] = std::floor(usePx) / detail::Scale();
+        }
+    }
+
+    for (size_t pi = 0; pi < placements.size(); ++pi) {
+        const Placement& pl = placements[pi];
         const int c = pl.col, r = pl.row;
         const int colEnd = c + pl.colSpan - 1;
         const int rowEnd = r + pl.rowSpan - 1;
@@ -15843,7 +16905,9 @@ inline void Grid::OnArrange(Rect final) {
         const double spanW = std::max(0.0, colX[colEnd] + colW[colEnd] - x);
         const double spanH = std::max(0.0, rowY[rowEnd] + rowH[rowEnd] - y);
 
-        pl.widget->OnArrange({ x, y, spanW, spanH });
+        // The baseline alignment moves the child DOWN so that its text
+        // shares the row's baseline.
+        pl.widget->OnArrange({ x, y + baselineShift[pi], spanW, spanH });
     }
 }
 
@@ -16430,6 +17494,103 @@ inline void HStack::OnArrange(Rect final) {
         double totalGrow = 0;
         for (auto& c : children) if (c->visible) totalGrow += c->growX_;
 
+        // ── Baseline alignment ──
+        //
+        // The native control classes do NOT agree on where their own
+        // text sits inside their box:
+        //
+        //   * a STATIC (a Label) draws its caption at the TOP of its
+        //     client area, at the font's ascent;
+        //   * an EDIT does the same, but its client area is inset by the
+        //     sunken frame — 2 PHYSICAL pixels at every DPI — and the
+        //     class draws its text 1 pixel lower inside the client area;
+        //   * a BUTTON, a COMBOBOX, a CHECKBOX and a RADIO draw their
+        //     text VERTICALLY CENTRED.
+        //
+        // So in a row of a Label and a text field, the two texts are 3
+        // physical pixels apart, and in a row of a Label and a Button
+        // they are 8 — which is exactly the "the row is not aligned"
+        // complaint.
+        //
+        // The fix is to align the BASELINES rather than the boxes. Each
+        // child reports where its own baseline is (Widget::
+        // TextBaselineOffset), the row picks one baseline for everybody,
+        // and a child whose baseline is above the row's is moved DOWN
+        // to reach it.
+        //
+        // The offsets are in PHYSICAL pixels, because the sunken frame is
+        // a fixed number of pixels at every DPI, so a DIP count would be
+        // wrong on every monitor but one.
+        //
+        // Only the children that DRAW TEXT take part: a container, a list
+        // or a multi-line field reports -1 and is left alone. The row's
+        // own alignment (Align::Center / Align::Right) still applies —
+        // the baseline alignment is applied ON TOP of it, so the row
+        // keeps its alignment and the texts additionally share a line.
+        std::vector<double> baselineShift(children.size(), 0.0);
+        {
+            // The HEIGHT each child is about to be given, in physical
+            // pixels.
+            //
+            // The centred classes (BUTTON, CHECKBOX, RADIO) derive their
+            // baseline from the box height, so the height has to be known
+            // BEFORE the child is arranged. `bounds_` cannot be used for
+            // that: the parent asks for the baseline before it arranges
+            // the child, so `bounds_` still holds the PREVIOUS pass's box
+            // (and on the first pass it is still {0,0,0,0}).
+            //
+            // The height is computed the same way the arrangement loop
+            // computes it — the measured preferred height, grown to the
+            // row's inner height for a child that asked to grow, and
+            // clamped to the row — so the two cannot disagree.
+            std::vector<int> childHeightPx(children.size(), -1);
+            for (size_t i = 0; i < children.size(); ++i) {
+                if (!children[i]->visible) continue;
+                double h = (children[i]->growY_ > 0) ? innerH
+                                                     : (i < childSizes.size() ? childSizes[i].h : 0.0);
+                if (h > innerH) h = innerH;
+                if (h < 0) h = 0;
+                childHeightPx[i] = (int)std::lround(h * detail::Scale());
+            }
+
+            // The row's baseline, in pixels from the top of the row's
+            // content box.
+            double rowBaseline = -1.0;
+            for (size_t i = 0; i < children.size(); ++i) {
+                if (!children[i]->visible) continue;
+                const int off = children[i]->TextBaselineOffset(childHeightPx[i]);
+                if (off < 0) continue;
+                // The offset is measured from the top of the child's own
+                // box, and every child in the row starts at the same y
+                // (before the alignment offset is applied), so the
+                // offsets are directly comparable.
+                rowBaseline = std::max(rowBaseline, (double)off);
+            }
+            if (rowBaseline >= 0.0) {
+                const double scale = detail::Scale();
+                for (size_t i = 0; i < children.size(); ++i) {
+                    if (!children[i]->visible) continue;
+                    const int off = children[i]->TextBaselineOffset(childHeightPx[i]);
+                    if (off < 0) continue;
+                    // How far this child's baseline has to move DOWN to
+                    // reach the row's baseline, in pixels.
+                    const double shiftPx = rowBaseline - (double)off;
+                    if (shiftPx <= 0.0) continue;
+                    // The child must still fit inside the row: a child
+                    // whose box already reaches the row's bottom edge
+                    // cannot be moved down without spilling out of it.
+                    const double childH = (i < childSizes.size()) ? childSizes[i].h : 0.0;
+                    const double maxShiftPx = (innerH - childH) * scale;
+                    if (maxShiftPx <= 0.0) continue;
+                    double usePx = std::min(shiftPx, maxShiftPx);
+                    // Round to a whole pixel: a fractional pixel position
+                    // would make the control land on a half pixel and the
+                    // text would be rendered with a sub-pixel offset.
+                    baselineShift[i] = std::floor(usePx) / scale;
+                }
+            }
+        }
+
         // A child only gets leftover space when it explicitly opted in via
         // growX_ / setFlexGrow. Align::Stretch does not auto-distribute
         // to every child, because doing so silently overrode fixedWidth
@@ -16462,6 +17623,9 @@ inline void HStack::OnArrange(Rect final) {
             if (h < 0) h = 0;
             if (align == Align::Center) y += (innerH - h) / 2.0;
             else if (align == Align::Right) y += (innerH - h);
+            // The baseline alignment (computed above) moves the child
+            // DOWN so that its text shares the row's baseline.
+            y += baselineShift[idx];
             c->OnArrange({x, y, w, h});
             // Advance by the per-child share of the (possibly trimmed) gap
             // budget. Advancing by the untrimmed total would push the
@@ -16543,7 +17707,52 @@ inline void HStack::OnArrange(Rect final) {
             extra = (availW - row.width) / rowGrow;   // per-unit, scaled below
         }
 
-        for (size_t idx2 : row.indices) {
+        // ── Baseline alignment ──
+        //
+        // Each WRAPPED row is a row of its own, so it gets its own
+        // baseline — the same rule the no-wrap branch applies to the
+        // single row (see the comment there for the reasoning).
+        //
+        // The height a child is about to be given is needed FIRST: the
+        // centred classes derive their baseline from the box height, and
+        // `bounds_` still holds the previous pass's box at this point.
+        std::vector<double> rowShift(row.indices.size(), 0.0);
+        {
+            std::vector<int> rowHeightPx(row.indices.size(), -1);
+            for (size_t k = 0; k < row.indices.size(); ++k) {
+                const size_t idx2 = row.indices[k];
+                double h = childSizes[idx2].h;
+                if (h > row.height) h = row.height;
+                if (h < 0) h = 0;
+                rowHeightPx[k] = (int)std::lround(h * detail::Scale());
+            }
+            double rowBaseline = -1.0;
+            for (size_t k = 0; k < row.indices.size(); ++k) {
+                const int off = children[row.indices[k]]->TextBaselineOffset(rowHeightPx[k]);
+                if (off < 0) continue;
+                rowBaseline = std::max(rowBaseline, (double)off);
+            }
+            if (rowBaseline >= 0.0) {
+                const double scale = detail::Scale();
+                for (size_t k = 0; k < row.indices.size(); ++k) {
+                    const size_t idx2 = row.indices[k];
+                    const int off = children[idx2]->TextBaselineOffset(rowHeightPx[k]);
+                    if (off < 0) continue;
+                    const double shiftPx = rowBaseline - (double)off;
+                    if (shiftPx <= 0.0) continue;
+                    // The child must still fit inside the row.
+                    double childH = childSizes[idx2].h;
+                    if (childH > row.height) childH = row.height;
+                    const double maxShiftPx = (row.height - childH) * scale;
+                    if (maxShiftPx <= 0.0) continue;
+                    const double usePx = std::min(shiftPx, maxShiftPx);
+                    rowShift[k] = std::floor(usePx) / scale;
+                }
+            }
+        }
+
+        for (size_t k = 0; k < row.indices.size(); ++k) {
+            const size_t idx2 = row.indices[k];
             Widget& c = *children[idx2];
             Size cs = childSizes[idx2];
             double w = cs.w + (c.growX_ > 0 ? extra * c.growX_ : 0.0);
@@ -16552,6 +17761,9 @@ inline void HStack::OnArrange(Rect final) {
             double cy = y;
             if (align == Align::Center) cy += (row.height - h) / 2.0;
             else if (align == Align::Right) cy += row.height - h;
+            // The baseline alignment moves the child DOWN so that its text
+            // shares the row's baseline.
+            cy += rowShift[k];
             c.OnArrange({x, cy, w, h});
             // Advance by `w + spacing` for every child except the
             // last one in this row.
@@ -17600,9 +18812,25 @@ inline void Button::OnSync() {
         // old `const std::wstring want = ...` copied the whole string on
         // every sync pass of every button — a heap allocation per widget
         // per frame for a comparison that almost always says "no change".
-        const std::wstring& want = bindText ? bindText->get() : text;
-        if (detail::CaptionNeedsUpdate(hwnd, want)) {
-            SetWindowTextW(hwnd, want.c_str());
+        //
+        // The reference is only safe while the model is ALIVE: a model
+        // that was destroyed while this button lived would leave the
+        // reference dangling. So the alive check comes first, and the
+        // widget falls back to its own text.
+        const std::wstring* want = &text;
+        std::wstring modelText;
+        if (bindText) {
+            if (!bindText->alive()) {
+                // The model is gone. The widget keeps whatever text it
+                // already has.
+                want = &text;
+            } else {
+                modelText = bindText->get();
+                want = &modelText;
+            }
+        }
+        if (detail::CaptionNeedsUpdate(hwnd, *want)) {
+            SetWindowTextW(hwnd, want->c_str());
             painted = true;
         }
     }
@@ -17941,7 +19169,7 @@ inline LRESULT Edit::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, L
         // `Slider::SetValue`.
         if (bindText) {
             applyingModel = true;
-            bindText->set_if_different(text);
+            WriteBack(bindText, text);
             applyingModel = false;
         }
         { ChangeEvent ev; ev.sender = this; onChange.emit(ev); }
@@ -18773,7 +20001,7 @@ inline void Checkbox::OnSync() {
         // `set` would announce "false" to the observers even though
         // nothing they can observe had changed. The same rule as
         // `Slider::SetValue`.
-        if (bindValue) bindValue->set_if_different(checked);
+        WriteBack(bindValue, checked);
     }
 }
 inline LRESULT Checkbox::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -18789,7 +20017,7 @@ inline LRESULT Checkbox::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM 
         // false — and a plain `set` would announce that to the observers
         // even though the bound bool had not changed. The same rule as
         // `Slider::SetValue`.
-        if (bindValue) bindValue->set_if_different(checked);
+        WriteBack(bindValue, checked);
         { ChangeEvent ev; ev.sender = this; onChange.emit(ev); }
         return 0;
     }
@@ -19191,7 +20419,7 @@ inline void Radio::ClearSiblingsInGroup() {
         // A bound model OWNS the state, so clearing the radio clears the
         // model. The same rule as `Slider::SetValue`.
         if (radios[i]->bindValue) {
-            radios[i]->bindValue->set_if_different(false);
+            WriteBack(radios[i]->bindValue, false);
         }
     }
 }
@@ -19587,12 +20815,12 @@ inline LRESULT ComboBox_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM
         selectedIndex = ModelIndexOfNativeRow(
             (int)::SendMessageW(hwnd, CB_GETCURSEL, 0, 0));
         if (selectedIndex >= 0 && selectedIndex < (int)items.size()) {
-            if (bindText) bindText->set_if_different(items[selectedIndex]);
+            WriteBack(bindText, items[selectedIndex]);
         } else {
             // The user cleared the selection (clicked the blank
             // area of the dropped list). bindText must be cleared too, or
             // the model and the visible UI disagree.
-            if (bindText) bindText->set_if_different(std::wstring());
+            WriteBack(bindText, std::wstring());
         }
         { SelectEvent ev; ev.sender = this; ev.index = selectedIndex; onSelect.emit(ev); }
         return 0;
@@ -19711,8 +20939,11 @@ inline void ListBox_::OnSync() {
             // The rebuild has to restore the SELECTED SET as well as the
             // caret: the model holds both, and a rebuilt control starts
             // with nothing selected.
-            const std::vector<int> wantSet =
-                bindSelection ? bindSelection->get() : std::vector<int>();
+            //
+            // The model is read SAFELY: it may have been destroyed while
+            // this widget lived.
+            std::vector<int> wantSet;
+            if (bindSelection) ReadBack(bindSelection, wantSet);
             if (detail::RecreateWidget(*this, parentHwnd,
                                        detail::g_currentApp ? detail::g_currentApp->hInst : nullptr)) {
                 // OnCreate restored the items and the caret. The set is
@@ -19818,7 +21049,10 @@ inline void ListBox_::OnSync() {
     // the model did not ask for — and the next sync would push the
     // model's full request back, so the two would disagree.
     if (bindSelection) {
-        const std::vector<int> wantSel = bindSelection->get();
+        // The model is read SAFELY: it may have been destroyed while this
+        // widget lived, and reading it then would read freed memory.
+        std::vector<int> wantSel;
+        if (!ReadBack(bindSelection, wantSel)) return;
         bool allPresent = true;
         for (int i : wantSel) {
             if (i < 0 || i >= (int)items.size()) { allPresent = false; break; }
@@ -19836,7 +21070,7 @@ inline LRESULT ListBox_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM 
         // `set_if_different` rather than `set`, so a pick that lands on
         // the row that was already selected does not fire the watchers a
         // second time for no reason.
-        if (bindValue) bindValue->set_if_different(selectedIndex);
+        WriteBack(bindValue, selectedIndex);
         // The SET model follows too — on a multi-select list box the
         // single index only says where the CARET is, and the set says
         // what is actually selected.
@@ -20411,7 +21645,7 @@ inline void ListView_::OnSync() {
               if (cur == selectedIndex) return 0;
               selectedIndex = cur;
               // The user picked a row: the model follows.
-              if (bindValue) bindValue->set_if_different(cur);
+              WriteBack(bindValue, cur);
               { SelectEvent ev; ev.sender = this; ev.index = cur; onItemSelect.emit(ev); }
               return 0;
           }
@@ -20434,7 +21668,7 @@ inline void ListView_::OnSync() {
             if (ia->iItem == selectedIndex) return 0;
             selectedIndex = ia->iItem;
             // The user clicked a row: the model follows.
-            if (bindValue) bindValue->set_if_different(ia->iItem);
+            WriteBack(bindValue, ia->iItem);
             { SelectEvent ev; ev.sender = this; ev.index = ia->iItem; onItemSelect.emit(ev); }
             return 0;
           }
@@ -20687,7 +21921,7 @@ inline void TreeView_::OnCreate(HWND parent, HINSTANCE hi) {
     // A bound path selects a node, and the native tree only exists now.
     // Without this the bound selection was applied when there was no
     // control to apply it to, and never took effect.
-    if (bindValue) SelectPath(bindValue->get());
+    if (bindValue && bindValue->alive()) SelectPath(bindValue->get());
 }
 inline void TreeView_::OnSync() {
     if (!hwnd) return;
@@ -20812,7 +22046,7 @@ inline void TreeView_::OnSync() {
         // the selection by INDEX, and an index moves when the tree's
         // shape changes — the path does not. So the bound path is
         // re-applied after the rebuild.
-        if (bindValue) SelectPath(bindValue->get());
+        if (bindValue && bindValue->alive()) SelectPath(bindValue->get());
     }
     // ── check-box state ────────────────────────────────────────────────
     //
@@ -20997,7 +22231,7 @@ inline void TreeView_::RemoveNode(HTREEITEM h) {
                 path = detail::TreeNodePath(roots, (int)sit->second);
             }
         }
-        bindValue->set_if_different(path);
+        WriteBack(bindValue, path);
     }
 }
 
@@ -21076,7 +22310,7 @@ inline void TreeView_::SelectPath(const std::wstring& path) {
         if (hwnd) Select(nullptr);
         // The model follows a programmatic change too — a bound model
         // OWNS the selection. The same rule as `Slider::SetValue`.
-        if (bindValue) bindValue->set_if_different(std::wstring());
+        WriteBack(bindValue, std::wstring());
         return;
     }
     const int index = detail::TreeNodeIndexByPath(roots, path);
@@ -21084,7 +22318,7 @@ inline void TreeView_::SelectPath(const std::wstring& path) {
         if (hwnd) Select(nullptr);
         // The path names no node. The selection is cleared, so the model
         // says "nothing selected" too.
-        if (bindValue) bindValue->set_if_different(std::wstring());
+        WriteBack(bindValue, std::wstring());
         return;
     }
     // The handle table is in the same DFS order as the model's index
@@ -21102,7 +22336,7 @@ inline void TreeView_::SelectPath(const std::wstring& path) {
     // NATIVE selection, which does not exist yet when the tree has no
     // window yet — and the model would then be written with an empty
     // string, undoing the selection that was just asked for.
-    if (bindValue) bindValue->set_if_different(path);
+    WriteBack(bindValue, path);
 }
 
 inline LRESULT TreeView_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[maybe_unused]] WPARAM w, LPARAM l) {
@@ -21145,7 +22379,7 @@ inline LRESULT TreeView_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[mayb
                     if (it != handleIndex.end())
                         path = detail::TreeNodePath(roots, (int)it->second);
                 }
-                bindValue->set_if_different(path);
+                WriteBack(bindValue, path);
             }
             // A selection the SDK made itself (Select() / RemoveNode()) is
             // not a user action. See DESIGN.md §3.6.
@@ -21683,7 +22917,7 @@ inline void TabControl_::RemoveTab(int i) {
     // the model kept the OLD index and pointed at a different tab than
     // the widget showed — the two disagreed about what was selected, and
     // the next sync pass pushed the stale index back into the control.
-    if (bindValue) bindValue->set_if_different(selectedIndex);
+    WriteBack(bindValue, selectedIndex);
 }
 inline void TabControl_::SetTabTitle(int i, const std::wstring& title) {
     if (i < 0 || i >= (int)tabs.size()) return;
@@ -22065,7 +23299,7 @@ inline LRESULT TabControl_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[ma
               int newIdx = TabCtrl_GetCurSel(hwnd);
               if (newIdx >= 0) selectedIndex = newIdx;
               // The user picked a tab: the model follows.
-              if (bindValue) bindValue->set_if_different(selectedIndex);
+              WriteBack(bindValue, selectedIndex);
               OnSync();      // re-position everything
               OnAfterSync(); // enforce body visibility (last)
               { SelectEvent ev; ev.sender = this; ev.index = selectedIndex; onSelect.emit(ev); }
@@ -22189,7 +23423,7 @@ inline void Slider::OnSync() {
         // The bound model OWNS the value, so a range change that moved the
         // position has to reach it. Without this the model kept the
         // out-of-range value while the control showed the clamped one.
-        if (bindValue) bindValue->set_if_different(value);
+        WriteBack(bindValue, value);
     }
     int cur = (int)::SendMessageW(hwnd, TBM_GETPOS, 0, 0);
     if (cur != value) ::SendMessageW(hwnd, TBM_SETPOS, TRUE, value);
@@ -22250,7 +23484,7 @@ inline LRESULT Slider::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w,
                 // unconditionally, even when the position did not move.
                 // A watcher that appends to a log, or that pushes the
                 // value into a store, saw the same value twice.
-                if (bindValue) bindValue->set_if_different(value);
+                WriteBack(bindValue, value);
                 // The SIGNAL is deduplicated the same way.
                 //
                 // SB_ENDSCROLL follows SB_THUMBPOSITION at the end of a
@@ -22336,7 +23570,7 @@ inline void Progress::OnCreate(HWND parent, HINSTANCE hi) {
           // The bound model OWNS the value, so a range change that moved
           // the position has to reach it. Without this the model kept the
           // out-of-range value while the bar showed the clamped one.
-          if (bindValue) bindValue->set_if_different(value);
+          WriteBack(bindValue, value);
       }
       // Only push to hwnd if the value actually changed. Without
       // this, every layout pass (e.g. window resize, DPI change) re-issued
@@ -22500,7 +23734,7 @@ inline LRESULT Scrollbar_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARA
                 // Write back to the bound Observable BEFORE emitting the
                 // event, so the observer reads the up-to-date value —
                 // the same ordering `Slider` uses.
-                if (bindValue) bindValue->set_if_different(value);
+                WriteBack(bindValue, value);
                 { ScrollEvent ev; ev.sender = this; ev.value = newPos; ev.code = code; onScroll.emit(ev); }
             }
         }
@@ -22542,7 +23776,7 @@ inline LRESULT Hotkey::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w,
         WORD r = (WORD)::SendMessageW(hwnd, HKM_GETHOTKEY, 0, 0);
         vkey = LOBYTE(r); modifiers = HIBYTE(r);
         // The user picked a combo: the model follows.
-        if (bindValue) bindValue->set_if_different(GetHotkeyText());
+        WriteBack(bindValue, GetHotkeyText());
         { ChangeEvent ev; ev.sender = this; onChange.emit(ev); }
         return 0;
     }
@@ -22914,7 +24148,7 @@ inline void IpAddress_::OnCreate(HWND parent, HINSTANCE hi) {
                 case 3: d = (uint8_t)v; break;
             }
             // The user edited an octet: the model follows.
-            if (bindValue) bindValue->set_if_different(GetValueText());
+            WriteBack(bindValue, GetValueText());
             ChangeEvent ev; ev.sender = this; onChange.emit(ev);
         });
     }
@@ -22979,7 +24213,7 @@ inline void IpAddress_::SetValue(uint8_t a_, uint8_t b_, uint8_t c_, uint8_t d_)
     // The model follows a programmatic change too — a bound model OWNS
     // the address, so a change made in code has to reach it. The same
     // rule as `Slider::SetValue`.
-    if (bindValue) bindValue->set_if_different(GetValueText());
+    WriteBack(bindValue, GetValueText());
 }
 
 inline IpAddress_::~IpAddress_() {
@@ -23033,7 +24267,7 @@ inline void MonthCalendar_::SetSelectionText(const std::wstring& s) {
         valueEnd = none;
         // The model follows a programmatic change too — a bound model
         // OWNS the selection. The same rule as `Slider::SetValue`.
-        if (bindValue) bindValue->set_if_different(std::wstring());
+        WriteBack(bindValue, std::wstring());
         return;
     }
     // A range is written "from .. to"; a single date is just the date.
@@ -23076,7 +24310,7 @@ inline void MonthCalendar_::SetSelectionText(const std::wstring& s) {
     // The text is built from the MODEL's value, not from a read-back of
     // the control: the model is what was just set, and reading the
     // control back here would re-introduce the ordering bug above.
-    if (bindValue) bindValue->set_if_different(SelectionTextFromModel());
+    WriteBack(bindValue, SelectionTextFromModel());
 }
 inline void MonthCalendar_::OnCreate(HWND parent, HINSTANCE hi) {
     // WS_TABSTOP — the calendar is a tab stop. The standard control classes
@@ -23243,7 +24477,7 @@ inline LRESULT MonthCalendar_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [
               // of the control. The two agree, but building it from the
               // model keeps the write-back and the query on one source of
               // truth.
-              if (bindValue) bindValue->set_if_different(SelectionTextFromModel());
+              WriteBack(bindValue, SelectionTextFromModel());
               SelectEvent ev; ev.sender = this; ev.index = 0; onSelect.emit(ev);
               return 0;
         }
@@ -23608,6 +24842,26 @@ inline void Statusbar_::OnCreate(HWND parent, HINSTANCE hi) {
 inline void Statusbar_::SyncParts() {
     if (!hwnd) return;
     const int n = (int)parts.size();
+    // Apply the BOUND models before the text is pushed.
+    //
+    // The watcher fires when the model changes, so the text is normally
+    // already current. But the watcher writes into `parts[i].text` and
+    // the CONTROL, and a model that was set BEFORE the widget existed is
+    // applied by the constructor — so the two paths agree.
+    //
+    // This re-read is the safety net: it makes the sync pass itself
+    // honour the model, so the bar cannot drift from it even if a watcher
+    // was lost (a replaced parts vector, a re-created native window).
+    //
+    // The read is SAFE: a model that was destroyed while this widget lived
+    // is skipped rather than dereferenced.
+    for (size_t i = 0; i < parts.size(); ++i) {
+        Observable<std::wstring>* obs = parts[i].bindText;
+        if (!obs) continue;
+        if (!obs->alive()) continue;
+        if (parts[i].text == obs->get()) continue;
+        parts[i].text = obs->get();
+    }
     // An EMPTY model is a real state, not "nothing to do": the caller
     // cleared `parts` to say "this bar has no parts any more", and the
     // native control still showed the boundaries and the texts it had.
@@ -24548,7 +25802,7 @@ inline LRESULT RichEdit_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM
             // the start of the field after every keystroke.
             if (bindText) {
                 applyingModel = true;
-                bindText->set_if_different(text);
+                WriteBack(bindText, text);
                 applyingModel = false;
             }
             { ChangeEvent ev; ev.sender = this; onChange.emit(ev); }

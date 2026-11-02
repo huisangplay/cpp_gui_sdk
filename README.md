@@ -501,6 +501,36 @@ Containers expose `spacing` and `paddingLeft/Top/Right/Bottom`. A value of
 `-1` means "inherit the application's density"; an explicit value (including
 `0`) always wins.
 
+### Baseline alignment
+
+The controls in a row line up on their **text baseline**, not on their box
+edges. The native classes disagree about where their own text sits inside
+their box — a `STATIC` puts its caption at the top of its client area, an
+`EDIT` at the top of its (inset) client area, and a `BUTTON` centres its
+caption — so a `Label` next to a text field would be a few pixels apart.
+
+The SDK measures each class's real behaviour and aligns the rows:
+
+```cpp
+auto row = std::make_unique<HStack>();
+row->Add(std::make_unique<Label>(Label::Options{ .text = L"Name" }));
+row->Add(std::make_unique<Edit>());
+row->Add(std::make_unique<Button>(Button::Options{ .text = L"OK" }));
+```
+
+The `HStack` (and the wrapped `HStack`, and each `Grid` row) picks one
+baseline for the row and moves the controls that sit above it down to
+reach it. The row's own `align` still applies — the baseline alignment is
+layered on top of it.
+
+The offsets are in **physical** pixels, because a sunken frame is a fixed
+number of pixels at every DPI, so a DIP count would be wrong on every
+monitor but one. They are re-measured when the font changes, so a DPI
+change keeps the alignment.
+
+A widget that draws no single line of text (a container, a list, a
+multi-line field) takes no part in the alignment.
+
 ### Wrapping text
 
 A `Label` does **not** wrap by default. A Win32 `STATIC` control draws its
@@ -1163,6 +1193,10 @@ reads the same file, so the two runners can never drift apart.
 | `probe_sync_cache` | an unchanged tree neither repaints nor moves its controls, a changed layout does both, and the caption comparison is correct for a short and a long caption |
 | `probe_sync_bench` | measures an idempotent layout+sync pass (the numbers in DESIGN.md §16.40 come from it) |
 | `probe_strip_comments` | the comment stripper's edge cases: a `//` inside a string literal, a `/*` inside a string, a division that is not a comment, a raw string that spans lines, a `#if` block's nesting |
+| `probe_row_align_final` | the controls in a row share ONE text baseline — the ink is measured, and the measured baselines must coincide |
+| `probe_combo_row` | a combo box shares the row's baseline, in both of its native modes (`CBS_DROPDOWN` and `CBS_DROPDOWNLIST`) |
+| `probe_grid_baseline` | the widgets in one grid row share one baseline, and each row gets its own |
+| `probe_font_band_final` | the height of the text band that the native classes centre — measured across five font sizes and five box heights |
 
 The probes are built with `-D_GLIBCXX_ASSERTIONS`, so an out-of-bounds
 `std::vector` access aborts instead of silently corrupting the heap.
