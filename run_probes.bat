@@ -12,7 +12,9 @@ REM -loleacc / -loleaut32 are needed by probe_model_containers2, which reads a
 REM native toolbar button's text through the ACCESSIBILITY object (the toolbar
 REM messages cannot read it back — see the note in that probe). Without them
 REM the link fails with "undefined reference to AccessibleObjectFromWindow".
-set LIBS=-lcomctl32 -luser32 -lgdi32 -ladvapi32 -lshell32 -lshlwapi -luxtheme -lgdiplus -lole32 -loleaut32 -loleacc -luuid
+REM -lbcrypt / -lcrypt32 are needed by probe_crypto, which exercises the
+REM Windows CNG crypto module in encrypt\crypto_win.hpp.
+set LIBS=-lcomctl32 -luser32 -lgdi32 -ladvapi32 -lshell32 -lshlwapi -luxtheme -lgdiplus -lole32 -loleaut32 -loleacc -luuid -lbcrypt -lcrypt32
 
 REM Probes with no extra inputs. Each is a single .cpp compiled on its own.
 REM
@@ -24,6 +26,19 @@ REM The probe list lives in probe_list.txt rather than in a `set`, because it
 REM is a long line and a long `set` line is exactly the kind of thing cmd
 REM truncates. run_probes_min.bat reads the same file, so the two runners
 REM can never drift apart.
+REM probe_strip_comments drives the stripper itself, so the stripper has to
+REM be built before the suite runs. The probe invokes
+REM tools\strip_comments.exe as a subprocess, so it cannot be the probe's own
+REM build product — it has to exist on disk when the probe runs.
+if not exist "tools\strip_comments.exe" (
+    echo Building tools\strip_comments.exe ...
+    g++ -std=c++20 -O1 -Wall -Wextra tools\strip_comments.cpp -o tools\strip_comments.exe
+    if not exist "tools\strip_comments.exe" (
+        echo ERROR: could not build tools\strip_comments.exe.
+        exit /b 1
+    )
+)
+
 set FAILED=0
 
 for /f "tokens=1" %%P in (probe_list.txt) do (

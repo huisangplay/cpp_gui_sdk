@@ -151,6 +151,7 @@ probe_menu_features
 probe_radio_group
 probe_radio_uncreated
 probe_radio_groupstart_runtime
+probe_raw_wsgroup_runtime
 probe_radio_model_native_mismatch
 probe_range_clamp_model
 probe_tab_clear
@@ -187,3 +188,11 @@ probe_row_align_final
 probe_combo_row
 probe_grid_baseline
 probe_font_band_final
+probe_post_to_ui
+probe_worker_model_write
+probe_set_value_api
+probe_set_value_generic
+probe_observable_threadsafe
+probe_baseline_matrix
+probe_crypto
+probe_crypto_tool

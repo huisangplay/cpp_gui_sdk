@@ -961,6 +961,156 @@ window has the focus. Ids are unique and never reused, so a stopped
 timer's id cannot fire a later timer. A widget's timers are stopped
 with the widget.
 
+### Long-running jobs: the model is the channel
+
+A button that kicks off a job which takes ten minutes **cannot** run it
+on the UI thread — the message loop stops, the window stops repainting,
+and Windows paints "Not Responding" over it. The job has to go to
+another thread.
+
+The SDK gives you **two** ways to get information from that worker back
+onto the screen, and the first one is usually the right one.
+
+#### 1. Set the model — `Observable::set` is thread-safe
+
+A bound model is the channel. The worker writes the model; the SDK
+pushes it into the widget **on the UI thread, automatically**:
+
+```cpp
+gui::Observable<int>          progress{ 0 };
+gui::Observable<std::wstring> logText{ L"" };
+
+auto* bar = new gui::Progress(gui::Progress::Options{ .minValue = 0, .maxValue = 100 });
+bar->bind(&progress);
+
+auto* log = new gui::Edit(gui::Edit::Options{ .text = L"", .multiline = true });
+log->bind(&logText);
+
+start->onClick.connect([&](gui::ClickEvent&) {
+    std::thread worker([&] {
+        for (int i = 1; i <= 100; ++i) {
+            const std::wstring line = DoOneStep(i);       // pure computation
+
+            // SAFE from this thread. The value lands immediately; the
+            // push into the widget is marshalled onto the UI thread.
+            logText.set(logText.get() + line + L"\r\n");
+            progress.set(i);
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    });
+    worker.detach();
+});
+```
+
+Why this is safe, and why it matters:
+
+- The **value** is written immediately, under a lock — so a worker can
+  read back what it just wrote, and a `std::wstring` is never torn.
+- The **push into the widget** is moved to the UI thread. A cross-thread
+  `SendMessage` would *block* the worker until the UI thread pumped —
+  and if the UI thread was waiting for that worker (a `join()`), the two
+  would wait for each other and the application would **deadlock**.
+  That deadlock was real, and it is now a regression test
+  (`probe_worker_model_write`).
+- On the UI thread the push happens **in place**, not on the next pump —
+  so `model.set(x)` followed by reading the widget back gives you `x`.
+
+#### 2. `Application::postToUi(fn)` — for everything that is not a value
+
+Enabling a button, closing a window, showing a menu — those are not
+values, so they need a callback:
+
+```cpp
+app.postToUi([&] {
+    start->enabled = true;
+    cancel->enabled = false;
+});
+```
+
+- **`Application::postToUi(fn)`** — queue `fn` to run on the UI thread.
+  Safe to call from **any** thread. Callbacks run in posting order, one
+  at a time, and never re-entrantly (a call from the UI thread itself
+  runs on the next pump, not inside `postToUi`). If no window exists
+  yet, the callback waits in the queue and runs as soon as one appears.
+  `Widget::postToUi(fn)` is the same thing, for a callback that is about
+  that widget.
+
+> The lifetime of anything your callback captures is **your**
+> responsibility: the callback is asynchronous, so the `Application`
+> may be gone before it runs. The SDK drops queued callbacks when the
+> `Application` is destroyed (rather than running them against a
+> half-destroyed app), but a worker that keeps posting after that needs
+> its own cancellation. See DESIGN.md §17.
+
+#### What is NOT safe from a worker thread
+
+Every **widget** setter — `Widget::SetValue(...)`, `SetText(...)`,
+`SetChecked(...)`, `SetSelectedIndex(...)` — touches the widget's HWND,
+which belongs to the UI thread. Call them from the UI thread only. Set
+the **model** from a worker instead.
+
+### One name for every value: `Widget::SetValue`
+
+Every value-bearing widget answers to the same three overloads, so a
+helper that holds a `Widget*` does not have to know which widget it is
+holding:
+
+```cpp
+widget->SetValue(L"Ada Lovelace");   // text
+widget->SetValue(42);                // a number or an index
+widget->SetValue(true);              // a flag
+```
+
+| Overload | Widgets that answer to it |
+|---|---|
+| `const std::wstring&` | `Button`, `Label`, `Edit`, `RichEdit`, `ComboBox`, `Hotkey`, `DateTime`, `MonthCalendar`, `IpAddress` |
+| `int` | `Slider`, `Progress`, `Scrollbar`, `ListBox`, `ListView`, `TabControl`, `ComboBox` |
+| `bool` | `Checkbox`, `Radio` |
+
+A widget that has no value of the requested kind **ignores** the call —
+it is a no-op, not an error. That is deliberate: a generic helper that
+walks a list of widgets should not have to switch on the type first.
+
+A **narrow** literal is applied as **text**, not as a flag. `SetValue("x")`
+would otherwise land on the `bool` overload — `const char*` converts to
+`bool` as a standard conversion, and a standard conversion beats the
+user-defined conversion to `std::wstring`. (The wide `SetValue(L"x")` has
+the same shape, which is why there is a `const wchar_t*` overload too.)
+
+The precise setters (`SetText`, `SetChecked`, `SetSelectedIndex`, and
+each widget's own `SetValue(int)`) all still work exactly as before.
+`SetValue` is the *generic* spelling; the others are the *precise* ones.
+
+### Reading a value back: `Widget::GetValue*`
+
+The mirror of `SetValue` — a helper that holds a `Widget*` can also ask
+what it holds:
+
+```cpp
+std::wstring caption = widget->GetValueText();
+int          index   = widget->GetValueInt();
+bool         flag    = widget->GetValueBool();
+```
+
+A widget with no value of the requested kind answers with a **neutral**
+value — an empty string, `0`, or `false`. That is the mirror of the setter's
+rule: "a widget that has no value of this kind ignores the set".
+
+Each widget's read matches its write:
+
+| Widget | `GetValueText()` | `GetValueInt()` | `GetValueBool()` |
+|---|---|---|---|
+| `Button` / `Edit` / `RichEdit` / `Label` | the caption / text | — | — |
+| `Checkbox` / `Radio` | the caption | — | the checked state |
+| `ComboBox` | the **selected item's caption** | the selected index | — |
+| `ListBox` / `ListView` / `TabControl` | — | the selected index | — |
+| `TreeView` | the **selected node's path** | — | — |
+| `Slider` / `Progress` / `Scrollbar` | — | the value | — |
+| `Hotkey` | the combo text | — | — |
+| `DateTime` / `MonthCalendar` | the date text | — | — |
+| `IpAddress` | the address text | — | — |
+
 ### Clipboard
 
 ```cpp
@@ -1019,7 +1169,7 @@ directory.
 
 ### Samples
 
-`samples/` holds eleven standalone sample programs, each focused on a
+`samples/` holds twelve standalone sample programs, each focused on a
 different part of the SDK:
 
 | Sample | Focus |
@@ -1035,9 +1185,10 @@ different part of the SDK:
 | `09_appfeatures` | application options, tooltips, file drop, hotkeys |
 | `10_dynamic` | mutating the collections and the toolbar at runtime |
 | `11_windows` | child windows, owned top-level windows, and modal dialogs |
+| `12_background` | a long job on a worker thread, reporting into a live log |
 
 ```bat
-build_samples.bat          :: build all eleven
+build_samples.bat          :: build all twelve
 build_samples.bat 01       :: build only the ones whose name starts with "01"
 ```
 
@@ -1142,6 +1293,13 @@ reads the same file, so the two runners can never drift apart.
 | `probe_watch_uaf` | a `watch()` callback may destroy the observable it is watching without a use-after-free |
 | `probe_signal` | a `Signal::emit` survives a handler that connects or disconnects during the dispatch |
 | `probe_signal_ub` | the callable a `Signal::emit` is running through is not destroyed or moved by a handler that mutates the handler list mid-dispatch |
+| `probe_post_to_ui` | a callback posted from a worker thread runs on the UI thread, in order; a worker-thread model write reaches the widget, and `Widget::SetValue` is the generic entry point |
+| `probe_worker_model_write` | a bound model can be written from a worker thread without deadlocking against a `join()`, and the value is readable immediately |
+| `probe_set_value_api` | `Widget::SetValue` sets text, numbers and flags on the widgets that hold them, a widget ignores a value kind it does not have, and a narrow literal is applied as text rather than as a flag |
+| `probe_set_value_generic` | every value-bearing widget writes back to its bound model the same way the generic spelling does, and `Widget::GetValue*` reads back what `SetValue` wrote |
+| `probe_observable_threadsafe` | a worker thread writing a model while the UI thread binds or unbinds a widget does not corrupt the watcher table, and a concurrent read always sees a whole value |
+| `probe_crypto` | the crypto module: the AES-256-CBC and AES-256-GCM round trips, a wrong key being rejected, a fresh salt making every ciphertext unique, and the container format round trip |
+| `probe_crypto_tool` | the crypto tool's own encrypt/decrypt round trip: a typed key and a generated key behave the same, and one key does not open the other's ciphertext |
 | `probe_edit_limit` | `Edit::maxChars` reaches the native control in both directions, and `0` lifts the cap instead of locking the field |
 | `probe_field_scanner2` | a generic scanner over the ordinary controls: every public model field changes the native control when it is assigned |
 | `probe_tab_order` | the Tab key moves the focus between the SDK's controls, descends into a container, and treats a radio group as one stop |
@@ -1264,6 +1422,73 @@ matched the view's, permanently. The walk now finds the exact vector and
 position to erase from, counting in the same DFS order the rest of the
 SDK uses.
 
+### The crypto module
+
+`encrypt/` holds a header-only Windows CNG (BCrypt) wrapper, separate from
+`gui.hpp` — the SDK is a GUI library and has no business carrying a crypto
+API.
+
+| Header | What it is |
+|---|---|
+| `encrypt/crypto_win.hpp` | the raw module: random bytes, SHA-1/256/384/512, HMAC, AES-256-CBC / AES-256-GCM, PBKDF2, RSA sign/verify, RSA-OAEP, DPAPI |
+| `encrypt/crypto_format.hpp` | the **container format** the tool uses: a ciphertext packed with its salt, nonce and cipher, hex-encoded — plus `GenerateKey()` |
+| `encrypt/crypto_tool.cpp` | the GUI front-end over the module |
+
+```cpp
+#include "encrypt/crypto_format.hpp"
+
+using namespace utils::crypto;
+
+// Encrypt. The salt and the nonce are drawn fresh every time, so the same
+// passphrase never produces the same ciphertext twice.
+auto hex = EncryptToHex(SymCipher::AesGcm, "attack at dawn", L"my passphrase");
+
+// Decrypt.
+auto plain = DecryptFromHex(*hex, L"my passphrase", SymCipher::AesGcm);
+```
+
+Two libraries have to be linked:
+
+```powershell
+-lbcrypt   # BCryptGenRandom, AES, PBKDF2
+-lcrypt32  # DPAPI (CryptProtectData)
+```
+
+> **Note on the compiler differences.** MSVC's `<bcrypt.h>` declares
+> `BCryptGetProperty` and `BCryptExportKey` with an extra parameter that
+> the real DLL does not have, and `BCryptCloseAlgorithmProvider` with a
+> different arity than MinGW's. `crypto_win.hpp` hides that behind a
+> `bcapi` namespace that picks the right signature per compiler. The
+> compat layer used to be a separate `bcrypt_compat.hpp` — it was merged
+> in, because it had exactly one user and the split only added an include
+> path that could be wrong.
+
+#### The crypto tool
+
+`encrypt/crypto_tool.cpp` is a small GUI front-end over the module:
+
+```bat
+build_crypto_tool.bat
+```
+
+It takes a key, lets you pick **AES-256-CBC** or **AES-256-GCM**, and
+encrypts or decrypts the text in the input pane. The result is the
+hex-encoded container.
+
+The **key is shown in plain text** — the field is not a password field. A
+key you cannot read cannot be copied, and a key you cannot copy cannot be
+pasted back in to decrypt, which would make the tool useless for its own
+purpose. The **Generate** button fills the field with a fresh random key
+drawn from the CSPRNG, so you do not have to invent one. The generated
+alphabet deliberately excludes the four ambiguous characters (`l`, `1`,
+`O`, `0`) — they are the ones people mistype when they read a key off a
+screen.
+
+The tool is also a demo of the SDK's worker-thread pattern: the cipher runs
+on a worker thread, and the result comes back through an `Observable`, so
+the window stays responsive while a large input is encrypted. See
+`samples/12_background.cpp` for the same pattern explained in full.
+
 ### Trace logging
 
 Tracing is **off by default**. To turn it on:
@@ -1313,7 +1538,7 @@ does not understand `//` and an `#if`/`#endif` block has to keep its
 nesting.
 
 `run_probes_min.bat` builds and runs the whole probe suite against the
-stripped copy — the same 174 probes, the same checks, only a different
+stripped copy — the same 193 probes, the same checks, only a different
 `gui.hpp` on the include path. That is what makes the claim "the
 stripped header behaves identically" a tested one rather than a hopeful
 one.

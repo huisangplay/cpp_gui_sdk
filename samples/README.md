@@ -1,6 +1,6 @@
 # Samples
 
-Eleven standalone Win32 GUI programs, each focused on one part of the SDK.
+Twelve standalone Win32 GUI programs, each focused on one part of the SDK.
 Every one of them builds to a `.exe` next to its source, carries the
 `gui.manifest` (ComCtl32 v6 + Per-Monitor-V2 DPI), and reports what happens
 in a status bar at the bottom of its window.
@@ -42,6 +42,7 @@ you do not have to guess what a given control is supposed to do.
 | `09_appfeatures` | application options, tooltips, file drop, hotkeys |
 | `10_dynamic` | mutating the collections and the toolbar at runtime |
 | `11_windows` | child windows, owned top-level windows, and modal dialogs |
+| `12_background` | a long job on a worker thread, reporting into a live log |
 
 ### 01_controls — the catalog
 
@@ -185,6 +186,27 @@ The three kinds of window the SDK can open, side by side:
   has no taskbar button.
 * a **modal dialog** — `showModal(app, owner)` disables the main window
   until the dialog is closed, and does not return until then.
+
+### 12_background — a long job with a live log
+
+The "click a button, run a method that takes ten minutes, and watch its log
+scroll by" pattern, in full:
+
+* the job runs on a **worker thread**, so the window stays responsive —
+  a job on the UI thread freezes the message loop and Windows paints
+  "Not Responding" over the window;
+* the worker never touches a widget — it writes **models**. A model write
+  is safe from any thread: the value lands immediately, and the SDK pushes
+  it into the widget **on the UI thread**, automatically;
+* the model is the **channel** — the log text, the progress value and the
+  status line are all `Observable`s the widgets are bound to;
+* things that are **not** values (enabling a button) go through
+  `Application::postToUi`, which marshals them to the thread that owns the
+  windows;
+* **Cancel** stops the job — the worker checks an atomic flag between
+  steps, which is the only thing it reads from the UI's side.
+
+While it runs, drag the window, resize it, scroll the log — it all works.
 
 ## Assets
 

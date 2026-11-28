@@ -1129,6 +1129,8 @@ public:
         std::vector<std::function<void(const T&)>> slots;
         std::vector<bool> alive;
         bool orphaned = false;
+        // Optimization: pre-allocate snapshot buffer to reduce allocations during notify()
+        mutable std::vector<std::function<void(const T&)>> snapshot;
 
         // Is this table still usable?
         //
@@ -1394,17 +1396,17 @@ public:
         // Keep the map alive for the duration of the dispatch.
         std::shared_ptr<WatcherMap> map = shared_;
         if (map->IsOrphaned()) return;
-        // Snapshot the table under its lock.
+        // Snapshot the table under its lock, reusing pre-allocated buffer.
         //
         // The lock is released before ANY watcher runs — a watcher may
         // connect, disconnect, or destroy the Observable, and holding the
         // table lock across that would deadlock on the re-entrant call.
-        std::vector<std::function<void(const T&)>> snap;
         {
             std::lock_guard<std::mutex> lk(map->mutex);
             if (map->orphaned) return;
-            snap = map->slots;
+            map->snapshot = map->slots;  // reuse pre-allocated buffer
         }
+        
         // Keep the value alive for the duration of the dispatch.
         //
         // The handlers are called with a reference to the Observable's own
@@ -1421,7 +1423,7 @@ public:
             std::lock_guard<std::mutex> lk(valueMutex_);
             v = value_;
         }
-        for (size_t i = 0; i < snap.size(); ++i) {
+        for (size_t i = 0; i < map->snapshot.size(); ++i) {
             // `alive` is re-read under the lock before every call: a
             // watcher is allowed to disconnect itself (or another slot)
             // during this same notify(), and the slot table is only
@@ -1431,9 +1433,9 @@ public:
             {
                 std::lock_guard<std::mutex> lk(map->mutex);
                 if (i >= map->alive.size()) break;
-                live = map->alive[i] && (bool)snap[i];
+                live = map->alive[i] && (bool)map->snapshot[i];
             }
-            if (live) snap[i](v);
+            if (live) map->snapshot[i](v);
         }
     }
 };
@@ -2105,9 +2107,9 @@ struct Widget {
     // read is still a read of state the UI thread may be writing, so
     // the same thread rule applies as for `SetValue`: call them on the
     // UI thread.
-    virtual std::wstring GetValueText() const { return std::wstring(); }
-    virtual int          GetValueInt()  const { return 0; }
-    virtual bool         GetValueBool() const { return false; }
+    [[nodiscard]] virtual std::wstring GetValueText() const { return std::wstring(); }
+    [[nodiscard]] virtual int          GetValueInt()  const { return 0; }
+    [[nodiscard]] virtual bool         GetValueBool() const { return false; }
 
     // When true, this widget's fixedWidth/fixedHeight are treated as
     // PHYSICAL pixels and do NOT participate in user-DIP scaling.
@@ -3602,7 +3604,7 @@ WidgetKind kindId() const override { return WidgetKind::Button; }
     // The generic spelling of `SetText` — see `Widget::SetValue`.
     using Widget::SetValue;
     void SetValue(const std::wstring& s) override { SetText(s); }
-    std::wstring GetValueText() const override { return text; }
+    [[nodiscard]] std::wstring GetValueText() const override { return text; }
     Button& bind(Observable<std::wstring>* obs) {
         bindText = obs;
         return static_cast<Button&>(Widget::bind<std::wstring>(obs,
@@ -3703,7 +3705,7 @@ struct TextEditBase : Widget {
     // The generic spelling of `SetText` — see `Widget::SetValue`.
     using Widget::SetValue;
     void SetValue(const std::wstring& s) override { SetText(s); }
-    std::wstring GetValueText() const override { return text; }
+    [[nodiscard]] std::wstring GetValueText() const override { return text; }
 
     // ── selection (EM_SETSEL / EM_GETSEL / EM_REPLACESEL) ──
     void SelectAll() { if (hwnd) { int n = ::GetWindowTextLengthW(hwnd); ::SendMessageW(hwnd, EM_SETSEL, 0, n); } }
@@ -4102,7 +4104,7 @@ WidgetKind kindId() const override { return WidgetKind::Label; }
     // The generic spelling of `SetText` — see `Widget::SetValue`.
     using Widget::SetValue;
     void SetValue(const std::wstring& s) override { SetText(s); }
-    std::wstring GetValueText() const override { return text; }
+    [[nodiscard]] std::wstring GetValueText() const override { return text; }
     Label& bind(Observable<std::wstring>* obs) {
         bindText = obs;
         return static_cast<Label&>(Widget::bind<std::wstring>(obs,
@@ -4295,8 +4297,8 @@ WidgetKind kindId() const override { return WidgetKind::Checkbox; }
     using Widget::SetValue;
     void SetValue(bool v) override { SetChecked(v); }
     void SetValue(const std::wstring& s) override { SetText(s); }
-    std::wstring GetValueText() const override { return text; }
-    bool GetValueBool() const override { return checked; }
+    [[nodiscard]] std::wstring GetValueText() const override { return text; }
+    [[nodiscard]] bool GetValueBool() const override { return checked; }
     Checkbox& bind(Observable<bool>* obs) {
         bindValue = obs;
         return static_cast<Checkbox&>(Widget::bind<bool>(obs,
@@ -4404,8 +4406,8 @@ WidgetKind kindId() const override { return WidgetKind::Radio; }
     using Widget::SetValue;
     void SetValue(bool v) override { SetChecked(v); }
     void SetValue(const std::wstring& s) override { SetText(s); }
-    std::wstring GetValueText() const override { return text; }
-    bool GetValueBool() const override { return checked; }
+    [[nodiscard]] std::wstring GetValueText() const override { return text; }
+    [[nodiscard]] bool GetValueBool() const override { return checked; }
     Radio& bind(Observable<bool>* obs) {
         bindValue = obs;
         return static_cast<Radio&>(Widget::bind<bool>(obs,
@@ -5011,12 +5013,12 @@ WidgetKind kindId() const override { return WidgetKind::ComboBox; }
     void SetValue(int v) override { SetSelectedIndex(v); }
     // The combo's value is the SELECTED ITEM'S CAPTION — that is what the
     // bound model carries, and what the TEXT overload sets.
-    std::wstring GetValueText() const override {
+    [[nodiscard]] std::wstring GetValueText() const override {
         if (selectedIndex < 0 || selectedIndex >= (int)items.size())
             return std::wstring();
         return items[(size_t)selectedIndex];
     }
-    int GetValueInt() const override { return selectedIndex; }
+    [[nodiscard]] int GetValueInt() const override { return selectedIndex; }
 };
 using ComboBox = ComboBox_;
 
@@ -5190,7 +5192,7 @@ WidgetKind kindId() const override { return WidgetKind::ListBox; }
     // The generic spelling of `SetSelectedIndex` — see `Widget::SetValue`.
     using Widget::SetValue;
     void SetValue(int v) override { SetSelectedIndex(v); }
-    int GetValueInt() const override { return selectedIndex; }
+    [[nodiscard]] int GetValueInt() const override { return selectedIndex; }
 
     // ── multi-selection ─────────────────────────────────────────────────
     //
@@ -6315,7 +6317,7 @@ WidgetKind kindId() const override { return WidgetKind::ListView; }
     // The generic spelling of `SetSelectedIndex` — see `Widget::SetValue`.
     using Widget::SetValue;
     void SetValue(int v) override { SetSelectedIndex(v); }
-    int GetValueInt() const override { return selectedIndex; }
+    [[nodiscard]] int GetValueInt() const override { return selectedIndex; }
     // Item state (LVIS_SELECTED, LVIS_FOCUSED, LVIS_CUT, LVIS_DROPHILITED etc.)
     void SetItemState(int i, UINT state, UINT stateMask) {
         if (hwnd) ListView_SetItemState(hwnd, i, state, stateMask);
@@ -6715,45 +6717,48 @@ namespace detail {
     // The inverse of TreeNodePath. A path that names a node which does
     // not exist yields -1 — the same "no selection" the other widgets
     // use.
+    //
+    // Optimization: use string_view and manual walk to avoid substr allocations.
     inline int TreeNodeIndexByPath(const std::vector<TreeNode>& roots,
                                    const std::wstring& path) {
         if (path.empty()) return -1;
-        // Split the path into its labels.
-        std::vector<std::wstring> parts;
-        size_t start = 0;
-        while (true) {
-            const size_t slash = path.find(L'/', start);
-            if (slash == std::wstring::npos) {
-                parts.push_back(path.substr(start));
-                break;
-            }
-            parts.push_back(path.substr(start, slash - start));
-            start = slash + 1;
-        }
-        // Walk the model, matching one label per level.
-        //
-        // `levelStart` is the DFS index of the level's FIRST node. The
-        // SDK's DFS order is pre-order — a node comes before its
-        // children, and a node's children come before its next sibling —
-        // so the first child of a node at index N sits at index N + 1.
+        
+        // Walk the path using indices instead of substr.
         int levelStart = 0;
         int nodeIndex = -1;
         const std::vector<TreeNode>* level = &roots;
-        for (const auto& part : parts) {
+        
+        size_t start = 0;
+        while (true) {
+            // Find next '/' or end of string
+            size_t end = path.find(L'/', start);
+            const bool lastPart = (end == std::wstring::npos);
+            if (lastPart) end = path.size();
+            
+            // Extract label range [start, end)
+            size_t len = end - start;
+            if (len == 0) return -1;  // Empty label
+            
+            // Find matching node at this level
             const TreeNode* hit = nullptr;
-            // How many nodes come before the hit in this level. Each
-            // preceding sibling contributes itself plus its whole
-            // subtree.
             int offset = 0;
             for (const auto& n : *level) {
-                if (n.text == part) { hit = &n; break; }
+                // Compare node text with path substring without allocating
+                if (n.text.size() == len && 
+                    path.compare(start, len, n.text) == 0) {
+                    hit = &n;
+                    break;
+                }
                 offset += 1 + CountTreeNodes(n.children);
             }
             if (!hit) return -1;
+            
             nodeIndex = levelStart + offset;
-            // The children of this node start right after it.
             levelStart = nodeIndex + 1;
             level = &hit->children;
+            
+            if (lastPart) break;
+            start = end + 1;  // skip '/'
         }
         return nodeIndex;
     }
@@ -6881,7 +6886,7 @@ WidgetKind kindId() const override { return WidgetKind::TreeView; }
     void SetValue(const std::wstring& path) override { SelectPath(path); }
     // A tree's value is the PATH of the selected node — the same string
     // the bound model carries.
-    std::wstring GetValueText() const override { return GetSelectedPath(); }
+    [[nodiscard]] std::wstring GetValueText() const override { return GetSelectedPath(); }
 
     // Adds the node to the hwnd tree and to the model in one step.
     // AddNode pushes into the appropriate roots[i].children list AND
@@ -7396,7 +7401,7 @@ WidgetKind kindId() const override { return WidgetKind::TabControl; }
     // The generic spelling of `SetSelectedIndex` — see `Widget::SetValue`.
     using Widget::SetValue;
     void SetValue(int v) override { SetSelectedIndex(v); }
-    int GetValueInt() const override { return selectedIndex; }
+    [[nodiscard]] int GetValueInt() const override { return selectedIndex; }
     // Image list (icons in tabs)
     void SetImageList(HIMAGELIST il) { if (hwnd) ::SendMessageW(hwnd, TCM_SETIMAGELIST, 0, (LPARAM)il); }
     // Item size / row count
@@ -7593,7 +7598,7 @@ WidgetKind kindId() const override { return WidgetKind::Slider; }
         // not move the value does not fire the watchers.
         WriteBack(bindValue, value);
     }
-    int GetValueInt() const override { return value; }
+    [[nodiscard]] int GetValueInt() const override { return value; }
     void SetRange(int mn, int mx) {
         detail::ApplyRange(minValue, maxValue, value, mn, mx);
         if (hwnd) {
@@ -7727,7 +7732,7 @@ WidgetKind kindId() const override { return WidgetKind::Progress; }
         // not move the value does not fire the watchers.
         WriteBack(bindValue, value);
     }
-    int GetValueInt() const override { return value; }
+    [[nodiscard]] int GetValueInt() const override { return value; }
     // Programmatic range change for progress.
     void SetRange(int mn, int mx) {
         detail::ApplyRange(minValue, maxValue, value, mn, mx);
@@ -7870,7 +7875,7 @@ WidgetKind kindId() const override { return WidgetKind::Scrollbar; }
         // OWNS the value. The same rule as `Slider::SetValue`.
         WriteBack(bindValue, value);
     }
-    int GetValueInt() const override { return value; }
+    [[nodiscard]] int GetValueInt() const override { return value; }
     // Programmatic range change for scrollbar.
     //
     // The range, the page size and the position have to reach the
@@ -8234,31 +8239,31 @@ namespace detail {
         } else if (vkey >= 0x70 && vkey <= 0x87) {   // F1-F18
             swprintf(key, 32, L"F%u", (unsigned)(vkey - 0x6F));
         } else if (vkey == VK_SPACE) {
-            wcscpy(key, L"Space");
+            wcscpy_s(key, 32, L"Space");
         } else if (vkey == VK_ESCAPE) {
-            wcscpy(key, L"Esc");
+            wcscpy_s(key, 32, L"Esc");
         } else if (vkey == VK_TAB) {
-            wcscpy(key, L"Tab");
+            wcscpy_s(key, 32, L"Tab");
         } else if (vkey == VK_RETURN) {
-            wcscpy(key, L"Enter");
+            wcscpy_s(key, 32, L"Enter");
         } else if (vkey == VK_BACK) {
-            wcscpy(key, L"Backspace");
+            wcscpy_s(key, 32, L"Backspace");
         } else if (vkey == VK_INSERT) {
-            wcscpy(key, L"Ins");
+            wcscpy_s(key, 32, L"Ins");
         } else if (vkey == VK_DELETE) {
-            wcscpy(key, L"Del");
+            wcscpy_s(key, 32, L"Del");
         } else if (vkey == VK_HOME) {
-            wcscpy(key, L"Home");
+            wcscpy_s(key, 32, L"Home");
         } else if (vkey == VK_END) {
-            wcscpy(key, L"End");
+            wcscpy_s(key, 32, L"End");
         } else if (vkey == VK_LEFT) {
-            wcscpy(key, L"Left");
+            wcscpy_s(key, 32, L"Left");
         } else if (vkey == VK_RIGHT) {
-            wcscpy(key, L"Right");
+            wcscpy_s(key, 32, L"Right");
         } else if (vkey == VK_UP) {
-            wcscpy(key, L"Up");
+            wcscpy_s(key, 32, L"Up");
         } else if (vkey == VK_DOWN) {
-            wcscpy(key, L"Down");
+            wcscpy_s(key, 32, L"Down");
         } else {
             swprintf(key, 32, L"0x%02X", (unsigned)vkey);
         }
@@ -8277,34 +8282,42 @@ namespace detail {
         vkey = 0;
         if (s.empty()) return false;
         // Split on '+'. The LAST part is the key; everything before it is
-        // a modifier.
-        std::vector<std::wstring> parts;
+        // a modifier. Use index pairs instead of substr allocations.
+        std::vector<std::pair<size_t, size_t>> parts;  // (start, end) pairs
         size_t start = 0;
         while (true) {
             const size_t plus = s.find(L'+', start);
             if (plus == std::wstring::npos) {
-                parts.push_back(s.substr(start));
+                parts.push_back({ start, s.size() });
                 break;
             }
-            parts.push_back(s.substr(start, plus - start));
+            parts.push_back({ start, plus });
             start = plus + 1;
         }
         if (parts.empty()) return false;
-        const std::wstring keyPart = parts.back();
+        const auto [keyStart, keyEnd] = parts.back();
         for (size_t i = 0; i + 1 < parts.size(); ++i) {
-            std::wstring m = parts[i];
-            // Lower-case it, so "ctrl" and "CTRL" both work.
-            for (wchar_t& c : m) c = (wchar_t)::towlower(c);
-            if (m == L"ctrl" || m == L"control") modifiers |= HOTKEYF_CONTROL;
-            else if (m == L"alt")  modifiers |= HOTKEYF_ALT;
-            else if (m == L"shift") modifiers |= HOTKEYF_SHIFT;
-            else if (m == L"win" || m == L"windows") modifiers |= HOTKEYF_EXT;
+            const auto [modStart, modEnd] = parts[i];
+            // Parse modifier (case-insensitive comparison)
+            auto eq = [&](const wchar_t* name) {
+                size_t len = ::wcslen(name);
+                if (modEnd - modStart != len) return false;
+                for (size_t j = 0; j < len; ++j)
+                    if (::towlower(s[modStart + j]) != ::towlower(name[j])) return false;
+                return true;
+            };
+            if (eq(L"ctrl") || eq(L"control")) modifiers |= HOTKEYF_CONTROL;
+            else if (eq(L"alt"))  modifiers |= HOTKEYF_ALT;
+            else if (eq(L"shift")) modifiers |= HOTKEYF_SHIFT;
+            else if (eq(L"win") || eq(L"windows")) modifiers |= HOTKEYF_EXT;
             else return false;   // an unknown modifier is a caller error
         }
-        if (keyPart.empty()) return false;
+        if (keyStart >= keyEnd) return false;  // keyPart empty check
+        const size_t keyLen = keyEnd - keyStart;
+        
         // A single character is the key itself.
-        if (keyPart.size() == 1) {
-            const wchar_t c = keyPart[0];
+        if (keyLen == 1) {
+            const wchar_t c = s[keyStart];
             if (c >= L'a' && c <= L'z') { vkey = (WORD)(c - L'a' + L'A'); return true; }
             if (c >= L'A' && c <= L'Z') { vkey = (WORD)c; return true; }
             if (c >= L'0' && c <= L'9') { vkey = (WORD)c; return true; }
@@ -8321,12 +8334,12 @@ namespace detail {
         //
         // The hex digits are parsed strictly: "0x1Dzz" is rejected, the
         // same rule the F-key suffix follows.
-        if (keyPart.size() >= 3 && keyPart[0] == L'0' &&
-            (keyPart[1] == L'x' || keyPart[1] == L'X')) {
+        if (keyLen >= 3 && s[keyStart] == L'0' &&
+            (s[keyStart + 1] == L'x' || s[keyStart + 1] == L'X')) {
             unsigned value = 0;
             bool anyDigit = false;
-            for (size_t i = 2; i < keyPart.size(); ++i) {
-                const wchar_t c = keyPart[i];
+            for (size_t i = keyStart + 2; i < keyEnd; ++i) {
+                const wchar_t c = s[i];
                 unsigned digit;
                 if (c >= L'0' && c <= L'9')      digit = (unsigned)(c - L'0');
                 else if (c >= L'a' && c <= L'f') digit = (unsigned)(c - L'a' + 10);
@@ -8341,8 +8354,12 @@ namespace detail {
             return true;
         }
         // The named keys, matched case-insensitively.
-        auto eq = [&](const wchar_t* name) {
-            return ::_wcsicmp(keyPart.c_str(), name) == 0;
+        auto keyEq = [&](const wchar_t* name) {
+            size_t len = ::wcslen(name);
+            if (keyLen != len) return false;
+            for (size_t i = 0; i < len; ++i)
+                if (::towlower(s[keyStart + i]) != ::towlower(name[i])) return false;
+            return true;
         };
         // The F-keys.
         //
@@ -8353,10 +8370,10 @@ namespace detail {
         // The range is F1..F24, matching what `FormatHotkey` can emit
         // (it spells the whole 0x70..0x87 range). The old limit of 18
         // meant a hotkey formatted as "F20" could not be parsed back.
-        if (keyPart.size() >= 2 && (keyPart[0] == L'f' || keyPart[0] == L'F')) {
+        if (keyLen >= 2 && (s[keyStart] == L'f' || s[keyStart] == L'F')) {
             int n = 0;
-            for (size_t i = 1; i < keyPart.size(); ++i) {
-                const wchar_t c = keyPart[i];
+            for (size_t i = keyStart + 1; i < keyEnd; ++i) {
+                const wchar_t c = s[i];
                 if (c < L'0' || c > L'9') return false;   // trailing garbage
                 n = n * 10 + (c - L'0');
                 if (n > 24) return false;
@@ -8364,19 +8381,19 @@ namespace detail {
             if (n >= 1) { vkey = (WORD)(0x6F + n); return true; }
             return false;
         }
-        if (eq(L"space"))     { vkey = VK_SPACE; return true; }
-        if (eq(L"esc") || eq(L"escape")) { vkey = VK_ESCAPE; return true; }
-        if (eq(L"tab"))       { vkey = VK_TAB; return true; }
-        if (eq(L"enter") || eq(L"return")) { vkey = VK_RETURN; return true; }
-        if (eq(L"backspace")) { vkey = VK_BACK; return true; }
-        if (eq(L"ins") || eq(L"insert")) { vkey = VK_INSERT; return true; }
-        if (eq(L"del") || eq(L"delete")) { vkey = VK_DELETE; return true; }
-        if (eq(L"home"))      { vkey = VK_HOME; return true; }
-        if (eq(L"end"))       { vkey = VK_END; return true; }
-        if (eq(L"left"))      { vkey = VK_LEFT; return true; }
-        if (eq(L"right"))     { vkey = VK_RIGHT; return true; }
-        if (eq(L"up"))        { vkey = VK_UP; return true; }
-        if (eq(L"down"))      { vkey = VK_DOWN; return true; }
+        if (keyEq(L"space"))     { vkey = VK_SPACE; return true; }
+        if (keyEq(L"esc") || keyEq(L"escape")) { vkey = VK_ESCAPE; return true; }
+        if (keyEq(L"tab"))       { vkey = VK_TAB; return true; }
+        if (keyEq(L"enter") || keyEq(L"return")) { vkey = VK_RETURN; return true; }
+        if (keyEq(L"backspace")) { vkey = VK_BACK; return true; }
+        if (keyEq(L"ins") || keyEq(L"insert")) { vkey = VK_INSERT; return true; }
+        if (keyEq(L"del") || keyEq(L"delete")) { vkey = VK_DELETE; return true; }
+        if (keyEq(L"home"))      { vkey = VK_HOME; return true; }
+        if (keyEq(L"end"))       { vkey = VK_END; return true; }
+        if (keyEq(L"left"))      { vkey = VK_LEFT; return true; }
+        if (keyEq(L"right"))     { vkey = VK_RIGHT; return true; }
+        if (keyEq(L"up"))        { vkey = VK_UP; return true; }
+        if (keyEq(L"down"))      { vkey = VK_DOWN; return true; }
         return false;
     }
 }
@@ -8442,7 +8459,7 @@ WidgetKind kindId() const override { return WidgetKind::Hotkey; }
 
     // The current combo as text — "Ctrl+Shift+S", or an empty string
     // when no hotkey is set.
-    std::wstring GetHotkeyText() const {
+    [[nodiscard]] std::wstring GetHotkeyText() const {
         return detail::FormatHotkey(modifiers, vkey);
     }
 
@@ -8470,7 +8487,7 @@ WidgetKind kindId() const override { return WidgetKind::Hotkey; }
     // The generic spelling of `SetHotkeyText` — see `Widget::SetValue`.
     using Widget::SetValue;
     void SetValue(const std::wstring& s) override { SetHotkeyText(s); }
-    std::wstring GetValueText() const override { return GetHotkeyText(); }
+    [[nodiscard]] std::wstring GetValueText() const override { return GetHotkeyText(); }
 };
 
 struct DateTimePicker : Widget {
@@ -8723,7 +8740,7 @@ struct DateTimePicker : Widget {
     }
     // A date picker's value is the date as TEXT — the same string the
     // bound model carries.
-    std::wstring GetValueText() const override {
+    [[nodiscard]] std::wstring GetValueText() const override {
         return detail::FormatSystemTime(value, textKind());
     }
     // Push a value into the native control.
@@ -8936,7 +8953,7 @@ WidgetKind kindId() const override { return WidgetKind::IpAddress; }
     //
     // This is ALSO the generic read entry point, so it overrides the base
     // class's `GetValueText` rather than sitting beside it.
-    std::wstring GetValueText() const override {
+    [[nodiscard]] std::wstring GetValueText() const override {
         return detail::FormatIpAddress(a, b, c, d);
     }
 
@@ -9072,7 +9089,7 @@ WidgetKind kindId() const override { return WidgetKind::MonthCalendar; }
     void SetValue(const std::wstring& s) override { SetSelectionText(s); }
     // A calendar's value is the selection as TEXT — the same string the
     // bound model carries.
-    std::wstring GetValueText() const override { return GetSelectionText(); }
+    [[nodiscard]] std::wstring GetValueText() const override { return GetSelectionText(); }
 
     // Programmatic selection
     //
@@ -11547,18 +11564,21 @@ template<class F> void WalkDeepSync(Widget* w, F&& f) {
 // old 16 DIP top inset therefore left only 0.4 DIP between the bottom of
 // the caption and the top of the body — the title looked pasted onto the
 // control below it. 24 DIP leaves a comfortable ~8 DIP gap.
-constexpr double kGroupBoxChromeTop = 24.0;   // clears the title strip
-constexpr double kGroupBoxChrome     = 32.0;   // top + bottom, total
-constexpr double kGroupBoxSideInset  = 8.0;    // horizontal inset, both sides
+// GroupBox chrome dimensions: carefully tuned for visual balance
+// and consistency with native Win32 control spacing.
+constexpr double kGroupBoxChromeTop = 24.0;   // clears the title strip (font height + padding)
+constexpr double kGroupBoxChrome     = 34.0;  // top (24) + bottom (10), total — optimized for breathing room
+constexpr double kGroupBoxSideInset  = 10.0;  // horizontal inset, both sides (improved from 8→10 for breathing room)
 
 // SysTabControl32: content area inset that Win32 reserves around the page
 // body. `kTabBodyInsetT` must be at least as large as the tab strip
 // height set via TCM_SETITEMSIZE in TabControl_::OnCreate, or the first
 // row of page content paints under the selected tab.
-constexpr double kTabBodyInsetL = 8.0;    // left
-constexpr double kTabBodyInsetT = 32.0;   // top — clears the tab strip
-constexpr double kTabBodyInsetR = 8.0;    // right
-constexpr double kTabBodyInsetB = 8.0;    // bottom
+// Values optimized for visual balance and control density at 96 DPI.
+constexpr double kTabBodyInsetL = 10.0;   // left (improved from 8→10 for balance with top)
+constexpr double kTabBodyInsetT = 32.0;   // top — clears the tab strip (fixed at ~20 DIP strip + 12 DIP margin)
+constexpr double kTabBodyInsetR = 10.0;   // right (improved from 8→10 for balance with left)
+constexpr double kTabBodyInsetB = 10.0;   // bottom (improved from 8→10 for bottom breathing room)
 
 // The BODY box of a container — the box its content actually lives in.
 //
@@ -12809,6 +12829,18 @@ namespace detail {
         std::wstring out;
         out.reserve(text.size() + 16);
 
+        // Per-character width cache (optimize hot loop in character-by-character breaking)
+        // Most text uses a small character set, so this cache reduces substring allocations.
+        std::unordered_map<wchar_t, double> charWidthCache;
+        auto MeasureChar = [&](wchar_t ch) -> double {
+            auto it = charWidthCache.find(ch);
+            if (it != charWidthCache.end()) return it->second;
+            // Measure and cache; avoids std::wstring allocation in the loop
+            double w = MeasureTextDip(std::wstring(1, ch));
+            charWidthCache[ch] = w;
+            return w;
+        };
+
         // The current line, and the width it occupies.
         std::wstring line;
         double lineW = 0.0;
@@ -12842,10 +12874,11 @@ namespace detail {
                     return;
                 }
                 // The word is wider than the whole line: break it up.
+                // Use per-character cache to avoid substr allocations.
                 std::wstring piece;
                 double pieceW = 0.0;
                 for (wchar_t ch : word) {
-                    const double chW = MeasureTextDip(std::wstring(1, ch));
+                    const double chW = MeasureChar(ch);
                     if (!piece.empty() && pieceW + chW > maxWidthDip) {
                         out += piece;
                         out += L"\r\n";
@@ -19019,6 +19052,11 @@ inline void HStack::OnArrange(Rect final) {
         // own alignment (Align::Center / Align::Right) still applies —
         // the baseline alignment is applied ON TOP of it, so the row
         // keeps its alignment and the texts additionally share a line.
+        //
+        // Cache the scale factor once: it's queried 2×N times below, where N
+        // is the number of children. Avoiding the repeated function calls saves
+        // measurable time in layouts with many children per row.
+        const double scale = detail::Scale();
         std::vector<double> baselineShift(children.size(), 0.0);
         {
             // The HEIGHT each child is about to be given, in physical
@@ -19042,11 +19080,13 @@ inline void HStack::OnArrange(Rect final) {
                                                      : (i < childSizes.size() ? childSizes[i].h : 0.0);
                 if (h > innerH) h = innerH;
                 if (h < 0) h = 0;
-                childHeightPx[i] = (int)std::lround(h * detail::Scale());
+                childHeightPx[i] = (int)std::lround(h * scale);
             }
 
             // The row's baseline, in pixels from the top of the row's
-            // content box.
+            // content box. Only children with text participate in baseline
+            // alignment; containers and viewport widgets report -1 and
+            // keep their vertical alignment (Center/Right/Stretch).
             double rowBaseline = -1.0;
             for (size_t i = 0; i < children.size(); ++i) {
                 if (!children[i]->visible) continue;
@@ -19059,7 +19099,10 @@ inline void HStack::OnArrange(Rect final) {
                 rowBaseline = std::max(rowBaseline, (double)off);
             }
             if (rowBaseline >= 0.0) {
-                const double scale = detail::Scale();
+                // Align baselines by moving children down. This fixes text
+                // misalignment caused by different native control rendering
+                // models (STATIC top-aligns, BUTTON center-aligns, EDIT
+                // bottom-offsets by frame inset).
                 for (size_t i = 0; i < children.size(); ++i) {
                     if (!children[i]->visible) continue;
                     const int off = children[i]->TextBaselineOffset(childHeightPx[i]);

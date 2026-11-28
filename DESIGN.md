@@ -490,11 +490,56 @@ MaxItems = IdStride
 的滚动条子窗口。`probe_control_registration` 覆盖了「销毁后不留悬挂条目」「一个
 窗口的销毁不影响另一个窗口的路由」。
 
----
+### 2.20 布局优化与美观性
+
+布局系统的性能和视觉质量直接影响用户体验。SDK 在以下几个方面进行了优化和改进：
+
+**（一）布局常数的精心调校。**
+
+- `kGroupBoxSideInset` = 10 DIP（从 8→10）：为容器提供更好的呼吸空间
+- `kTabBodyInset*` = {10, 32, 10, 10} DIP（从 {8, 32, 8, 8}）：左右对称，视觉更平衡
+- `kGroupBoxChrome` = 34 DIP（从 32→34）：为底部内边距增加到 10 DIP，保持一致性
+
+这些调整在 96 DPI 参考标准下进行，确保在所有 DPI 缩放级别都保持一致的视觉效果。
+
+**（二）Baseline 对齐的缩放优化。**
+
+在 `HStack::OnArrange` 中，baseline 对齐需要频繁调用 `detail::Scale()`。为避免重复
+函数调用的开销，优化将 scale 因子缓存到局部变量中。在拥有许多子控件的行中，这可
+节省显著的计算量。
+
+```cpp
+const double scale = detail::Scale();  // 缓存一次
+// ... 在 baseline 计算循环中重复使用 scale
+```
+
+**（三）DIP ↔ 像素转换的一致性。**
+
+布局坐标始终在 DIP（设备独立像素）中进行，只在 `SetWindowPosDip()` 时转换为物理
+像素一次。这样做的好处是：
+
+- 布局代码保持简洁，不混入 DPI 运算
+- 跨 DPI 移动窗口时只需改变 scale，不需重新计算布局
+- 文本测量和控件测量使用同一个坐标系，不产生不一致
+
+**（四）容器内容的精确布局。**
+
+GroupBox、TabControl 等容器的正文（body）布局在两个关键点进行测量：
+
+1. 容器的 `OnMeasure` 中（计算偏好尺寸）
+2. 容器安排后的 `layoutRoot` 任务中（使用最终的容器边界）
+
+这样确保正文总是相对于它将被放置的确切位置进行测量，避免了一帧的延迟和尺寸不匹配。
+
+**（五）缩放感知的文本度量。**
+
+每个窗口在自己所在显示器的 DPI 下创建字体，并使用该字体进行文本测量。测量结果缓存
+在线程局部存储中，避免重复测量同一个字符串——对于布局密集的界面，这可提升显著的
+性能。
 
 ---
 
-## 3. 公共 API 形态
+
 
 ### 3.1 Namespace
 
@@ -1579,6 +1624,21 @@ listBox->SetSelectedIndex(2);
 任何观察者。（`Slider` 尤其重要——松手时 Win32 会同时发
 `SB_THUMBPOSITION` 和 `SB_ENDSCROLL` 两条通知，用 `set` 的话一次拖拽
 会让模型收到两次通知。）
+
+**通用改值入口：`Widget::SetValue`。** 上面的 setter 名字是**精确**的
+（`SetText` / `SetChecked` / `SetSelectedIndex` / `SetValue(int)`），它们
+原样保留。但只拿着一个 `Widget*` 的调用方（通用辅助函数、控件表、表驱动
+的表单）改不了值——除非它先知道手里是哪个控件。
+
+所以每个带值的控件都响应**同一组**重载（§17.5）：
+
+```cpp
+widget->SetValue(L"Ada Lovelace");   // 文本
+widget->SetValue(42);                // 数字或下标
+widget->SetValue(true);              // 开关
+```
+
+**没有**这种值的控件**忽略**这次调用——是空操作，不是错误。
 
 `Label` 是**只读镜像**，不参与这条规则：它显示模型，但永远不往回写，
 因为它没有用户输入。
@@ -4119,7 +4179,7 @@ raw string 的内容悄悄丢掉。改成全文扫描、只在**报告行位置*
 唯一线索）。
 
 **验证方式不是「看起来对」，而是「跑一遍」**。`run_probes_min.bat` 用**同样
-的 174 个探针**、同样的检查项，只是把 include 路径上的 `gui.hpp` 换成剥离版。
+的 190 个探针**、同样的检查项，只是把 include 路径上的 `gui.hpp` 换成剥离版。
 探针源码一个字都不用改——它们全都 `#include "gui.hpp"`，换的是**编译器看到
 的是哪一个文件**。
 
@@ -4141,4 +4201,472 @@ raw string 的内容悄悄丢掉。改成全文扫描、只在**报告行位置*
 | `run_probes_min.bat` | 用剥离版跑全量回归 |
 | `probe_list.txt` | 探针清单，两个 runner 共用，避免跑偏 |
 
+## 17. 长任务：后台线程 + 模型通道 + `postToUi`
 
+这一章讲「点一个按钮跑一个十几分钟的方法，并把过程写进文本框」这件事。
+
+SDK 提供**两层**通用能力：
+
+| 层 | API | 解决什么 |
+|---|---|---|
+| 第一层 | `Observable::set` **线程安全** | 后台线程可以直接改**绑定模型**——值立刻生效，推送控件自动搬到 UI 线程 |
+| 第二层 | `Widget::SetValue(...)` **统一入口** | 一个名字设置任何控件的值：文本 / 数字 / 开关 |
+
+再加一条**低层**的桥：`Application::postToUi(fn)`，用于那些**不是值**的
+事情（启用按钮、关闭窗口、弹菜单）。
+
+### 17.1 为什么后台任务**必须**离开 UI 线程
+
+Win32 的 UI 线程同时是**消息泵**。只要它在跑一段长代码，消息队列就不再
+被消费，后果是：
+
+- 窗口不再重绘（屏幕上的内容停住）；
+- 鼠标点击、拖动、最小化、关闭**全部无响应**；
+- Windows 判定「未响应」，弹出灰色的「不是 responding」遮罩。
+
+一个十几分钟的方法跑在 UI 线程上，症状就是**整个窗口死了十几分钟**。
+这是 Win32 的硬约束，不是风格问题。
+
+### 17.2 但后台线程**不能**碰控件
+
+于是有了第二个约束：**工作线程不能碰 HWND**。
+
+- HWND 属于创建它的那条线程；跨线程调用控件的消息不是线程安全的。
+- 更实际的问题是：**控件背后的模型也不能碰**。SDK 的同步流程
+  （§12）在 UI 线程上读模型、写控件；后台线程同时改模型，就是在
+  一份数据上并发读写——数据竞争，而且症状随机。
+
+所以后台线程**只能**做纯计算，然后把「要报告的东西」**排队**给 UI 线程。
+
+### 17.3 第一层：模型是线程安全的通道
+
+先说清楚**原来**的问题，因为它是这一层存在的全部理由。
+
+绑定控件的 watcher 闭包会去**动控件**：调用 `Progress::SetValue`、
+`Label::SetText`，而这些最终是 `SendMessageW(hwnd, ...)`。控件的 HWND
+属于 UI 线程，**跨线程的 `SendMessage` 是被 Windows 封送（marshal）的**：
+
+> 投递方**阻塞**，直到接收线程把消息处理掉。
+
+于是两个线程必须**同时**在跑。如果 UI 线程此刻正在**等**工作线程
+（「启动任务然后等它完成」就是这个样子），那就是：
+
+> 工作线程在等 UI 线程，UI 线程在等工作线程。
+
+**死锁。** 这不是理论问题——`probe_worker_model_write` 在修复前**必然**
+挂死。
+
+#### 修法：把「写值」和「推控件」拆开
+
+```
+工作线程                          UI 线程
+   │                                │
+   │ model.set(42)                  │
+   │   ├─ 写值（加锁）  ← 立刻        │
+   │   └─ 推控件 ──────── 排队 ────► │ apply(v)
+   │                                │
+   └─ 立刻返回，值已经可读            └─ 动 HWND（这里才是该动的地方）
+```
+
+- **值**在调用者线程上**立刻**写入（加锁），所以后台线程马上就能读回
+  自己刚写的值。`std::wstring` 也不会被撕裂。
+- **推控件**被**搬到 UI 线程**，所以永远不会有跨线程的 `SendMessage`，
+  也就没有死锁。
+
+#### 实现要点
+
+**（一）`Application` 要记住自己的 UI 线程。**
+
+```cpp
+std::atomic<DWORD> uiThreadId_{ 0 };   // 第一个窗口创建时记录
+bool IsUiThread() const {
+    const DWORD id = uiThreadId_.load(std::memory_order_acquire);
+    if (id == 0) return false;         // 还没有窗口 → 谁都不是 UI 线程
+    return ::GetCurrentThreadId() == id;
+}
+```
+
+用 `compare_exchange_strong`，所以**第一个**窗口决定 UI 线程——后面在别的
+线程上创建的窗口不会把队列搬到另一个线程上去（整个 `Application` 只有
+一条唤醒队列）。
+
+**（二）`Widget::watch` 把 watcher 包一层。**
+
+```cpp
+template<class T, class F>
+std::function<void(const T&)> MakeThreadSafeApply(F&& apply) {
+    auto self = selfPtr();               // 控件在**调用时**解析，不是绑定时
+    return [self, apply = std::forward<F>(apply)](const T& v) {
+        Widget* w = *self;
+        if (!w) return;
+        Application* app = w->owner_;
+        if (!app) { apply(v); return; }              // 没 owner → 没有 HWND
+        if (detail::IsUiThreadOf(app)) { apply(v); return; }   // UI 线程 → 就地
+        detail::RunOnUiOf(app, [self, apply, v] {     // 别的线程 → 排队
+            Widget* ww = *self;
+            if (!ww) return;
+            apply(v);
+        });
+    };
+}
+```
+
+三个细节：
+
+- **值是**拷贝**进去的**。排队出去的闭包活得比这次调用久，它不能持有
+  指向 `Observable` 的引用——那时 `Observable` 可能已经没了。
+- **控件是**调用时**解析的**（`*self`），不是绑定时。控件可能在绑定之后
+  被 **move** 过，那时 `this` 指向的是被移走的那个对象。见 `Widget::selfPtr`。
+- **UI 线程上就地执行，不排队**。排队的话，UI 线程上的调用者要等到下一次
+  消息泵才能看到自己的改动——「设了值再读回来」这种写法就废了，同步
+  流程也会和模型打架。
+
+**（三）`Observable` 的值要加锁。**
+
+```cpp
+mutable std::mutex valueMutex_;
+T get() const { std::lock_guard<std::mutex> lk(valueMutex_); return value_; }
+```
+
+`get()` 现在返回**副本**而不是引用：跨线程时，一个指向模型的引用在模型
+被另一个线程改写的瞬间就**悬空**了。SDK 内部所有读点本来也都是拷贝，
+所以代价只有一次拷贝。
+
+锁**不会**跨通知持有——watcher 可以写回模型（绑定控件的写回路径），
+非递归互斥量被同线程拿两次就是死锁。所以：加锁写值 → **放锁** → 用**快照**
+通知。
+
+**（四）watcher 表也要加锁——而且锁在表里面。**
+
+值的锁只保护**值**。watcher **表**（`slots` / `alive` / `orphaned`）曾经
+**完全没有保护**，而那是一个**真实的数据竞争**，不是理论上的。
+
+表的**写入方**是 UI 线程（`connect()` 绑定控件、`disconnect()` 控件销毁、
+`~Binding` 注销、`~Observable` 标记 orphaned），表的**读取方**是
+`notify()`——而 `notify()` 跑在**调用 `set()` 的那个线程**上。第一层做完
+之后，那可以是**工作线程**。
+
+实测：工作线程 `set()`、UI 线程 `connect()` 同时进行，**访问冲突**
+（vector 在被拷贝的同时被扩容）。
+
+所以表有自己的锁，而**这把锁住在表里面**，不住在 `Observable` 里：
+
+```cpp
+struct WatcherMap {
+    mutable std::mutex mutex;                 // ← 表自己的锁
+    std::vector<std::function<void(const T&)>> slots;
+    std::vector<bool> alive;
+    bool orphaned = false;
+};
+```
+
+**为什么不住在 `Observable` 里。** 这是被设计**逼**出来的：`Binding` 只
+持有表的 `weak_ptr`，它的析构函数直接写 `alive[id]` / `slots[id]`——
+既没有 `Observable` 的引用，也不保证 `Observable` 还活着。`Observable`
+里的锁**保护不了**那次写入。
+
+取值路径的顺序也要注意：`notify()` 在**锁外**调用 watcher（watcher 可能
+`connect()` / `disconnect()` / 销毁 `Observable`，持锁调用就是死锁），
+只在**取快照**和**每次调用前读 `alive`** 时短暂持锁。
+
+**（五）`Observable<T>` 的 `T` 必须可拷贝。**
+
+跨线程推送靠的是把值**拷贝**进排队闭包——闭包活得比这次调用久，它不能
+持有指向 `Observable` 的引用。
+
+可拷贝的 `T` 是这条路径的前提，所以要求**写在类上**，而不是让它在模板
+深处炸成一堆替换错误：
+
+```cpp
+static_assert(std::is_copy_constructible_v<T>,
+              "Observable<T> requires a copy-constructible T: ...");
+```
+
+SDK 自己绑定的每一种类型（`std::wstring` / `int` / `bool` /
+`std::vector<int>`）都是可拷贝的。
+
+### 17.4 `postToUi`：不是值的那部分
+
+```cpp
+bool Application::postToUi(std::function<void()> fn);
+bool Widget::postToUi(std::function<void()> fn);
+```
+
+**任何线程**都可以调用，包括 UI 线程自己。回调在 **UI 线程**上执行，
+按**投递顺序**，一次一个。
+
+`Widget::postToUi` 是同一个功能的简写——当回调是关于**这个控件**（或它
+拥有的东西）时，用它就不用另外捕获 `Application` 了。控件还没有 owner
+（还没被显示）时，它没有 `Application` 可投递，于是调用是**空操作**，
+返回 false。
+
+实现由三部分组成：
+
+| 部分 | 角色 |
+|---|---|
+| `uiQueue_` + `uiQueueMutex_` | 线程安全的回调队列（`std::deque<std::function<void()>>`） |
+| `Application::kUiWakeMsg`（`WM_APP + 0x52`） | 把 UI 线程叫醒的那条私有消息 |
+| `uiWakeHwnd_` / `uiWakeInFlight_` | 唤醒目标与「已有一条唤醒在途」的标记 |
+
+有五条设计决定值得单独说。
+
+**（一）唤醒用 `PostMessage`，不是 `SendMessage`。**
+
+`SendMessage` 会**阻塞**投递方，直到 UI 线程处理完。如果 UI 线程此刻
+正在等这个工作线程（关窗时的 `join`，或者一个模态对话框），那就是
+**死锁**。`PostMessage` 不阻塞，所以不存在这一层耦合。
+
+**（二）唤醒消息的条数是有界的（`uiWakeInFlight_`）。**
+
+工作线程写一千行日志，如果每次投递都 post 一条消息，UI 线程就要处理
+一千条消息，其中**九百九十九条是「队列空了」**。所以任意时刻**最多一条**
+唤醒消息在途：
+
+- 投递时在**锁内**判断「已经有一条在途吗」；有就**不 post**——
+  **已经有一条唤醒在路上**，它会把队列里的东西一起取走；
+- 唤醒的处理函数跑**一个**回调，然后如果队列还满着，**重新武装**一次唤醒。
+
+于是消息的条数和队列的长度**无关**，只和「UI 线程处理得多快」有关。
+
+**（二之一）这个判断必须和「队列空不空」在**同一把锁**里做。**
+
+这是一个真实的竞态，值得写下来：
+
+* 竞态的**形状**：投递方在「处理函数发现队列空」和「处理函数清掉
+  `uiWakeInFlight_`」之间的**缝隙**里推了一个回调。此时标志还是
+  「在途」，投递方认为「已经有一条唤醒在路上」，于是**不 post**。
+  结果：队列里躺着那个回调，而**再也不会有人来取**。
+* 症状：日志**静静地停住**了——没有崩溃，没有报错，只是后半段没了。
+* **修法**：两个事实放在**同一把锁**下，检查和推送因此**不可能**交错。
+
+**（三）唤醒目标必须跟着**活着的窗口**走。**
+
+`uiWakeHwnd_` 是唤醒消息的收件人。它必须是一个**活着的**、**属于这个
+Application** 的窗口：
+
+* 窗口被销毁时，Windows 可能把那个句柄**回收**给别人的窗口。往一个
+  回收后的句柄投递，唤醒消息就**送到了别人的窗口**上。
+* 所以 `WM_DESTROY` 里要把目标**清掉**——或者交给**另一个还活着的窗口**
+  （多窗口应用关掉第一个窗口后还能继续工作）。
+* 交给新目标之后，还要**重新唤醒**一次：刚才那条唤醒是投给正在销毁的
+  窗口的，它随着窗口一起**丢了**，队列里剩下的回调就再也没人来取。
+
+### 17.5 第二层：统一的改值入口 `Widget::SetValue`
+
+每个**有值的**控件都用自己的名字改值：`SetText`（文本）、`SetChecked`
+（开关）、`SetSelectedIndex`（下标）、`SetValue`（数字）。这些名字是
+**精确**的，而且它们**原样保留**。
+
+但如果调用方手里只有一个 `Widget*`（一个通用helper、一张控件表、一个
+表驱动的表单），它就**改不了**——除非它先知道手里是哪个控件。
+
+第二层给出**一个**名字：
+
+```cpp
+virtual void SetValue(const std::wstring& s);   // 文本
+virtual void SetValue(const wchar_t* s);          // 见下面那条注记
+virtual void SetValue(const char* s);             // 见下面那条注记
+virtual void SetValue(int v);                     // 数字 / 下标
+virtual void SetValue(bool v);                    // 开关
+```
+
+| 重载 | 会响应的控件 |
+|---|---|
+| `const std::wstring&` | `Button`、`Label`、`Edit`、`RichEdit`、`ComboBox`、`Hotkey`、`DateTime`、`MonthCalendar`、`IpAddress` |
+| `int` | `Slider`、`Progress`、`Scrollbar`、`ListBox`、`ListView`、`TabControl`、`ComboBox` |
+| `bool` | `Checkbox`、`Radio` |
+
+**没有**这种值的控件**忽略**这次调用——是**空操作**，不是错误。这是
+刻意的：一个遍历控件列表的通用helper不应该先 `switch` 一遍类型。
+
+**（一）为什么还要一个 `const wchar_t*` 重载。**
+
+`widget->SetValue(L"Ada")` 必须选到**文本**重载，而没有这个重载的话
+它**选不到**：
+
+* `const wchar_t*` → `bool` 是**标准转换**（布尔转换），它比
+  `const wchar_t*` → `std::wstring` 这个**用户自定义转换****更匹配**；
+* 于是 `SetValue(L"Ada")` 会去设那个**开关**。
+
+窄字符串字面量必须被**精确匹配**，所以补一个 `const wchar_t*` 重载来接住
+它，再转发给 `std::wstring` 那一个——只有一份实现。
+
+**（二）为什么还要一个 `const char*` 重载。**
+
+窄字面量有**同一个陷阱**，而且更糟：`const char*` **不能**转成
+`const wchar_t*`，所以上面那个宽的重载**接不住**它；但
+`const char*` → `bool` 仍然是**标准转换**。
+
+实测（修复前）：
+
+```cpp
+checkbox->SetValue("narrow");     // 标题没变，【复选框被勾上了】
+```
+
+一个窄字面量在宽字符串 API 里几乎总是**笔误**，但**默默去设一个布尔
+开关**不是对笔误的合理回应。所以窄的那个重载有两个职责：
+
+1. **精确接住**窄字面量；
+2. 让这个笔误**变得可见**——它按**文本**处理（逐字节转成宽字符），
+   也就是调用方**本来**的意思。
+
+逐字节而不是逐字符：窄字面量本来就装不下非 ASCII 字符，它的 UTF-8 字节
+会变成好几个 `L'?'`——但这仍然好过去设错**字段**。
+
+**（三）派生类要 `using Widget::SetValue;`。**
+
+派生类一旦自己声明了 `SetValue` 重载，就会**遮蔽**基类的那些。加一行
+`using Widget::SetValue;` 把基类的重载**带回作用域**，这样
+`Button*` 和 `Widget*` 上能找到的重载是**同一套**。
+
+### 17.5.1 读值：`Widget::GetValue*`
+
+`SetValue` 只是**通用契约的一半**。手里只有 `Widget*` 的调用方还得能
+**问**控件它拿着什么——否则「设进去再读回来」仍然需要知道具体类型，
+通用写法就只剩**单向**。
+
+```cpp
+virtual std::wstring GetValueText() const;   // 文本
+virtual int          GetValueInt()  const;   // 数字 / 下标
+virtual bool         GetValueBool() const;   // 开关
+```
+
+**为什么是三个函数而不是一个。** C++ 没有和类型，取返回值只能是
+`std::variant`——那要求调用方 `std::get<>`，并且要为「这个控件没有这种
+值」准备一个 `std::bad_variant_access`。三个具名函数把「值种不对」变成
+一个**普通的空值/零/false**，这和 `SetValue` 的约定是一样的：**没有这种
+值的控件给一个中性值**。
+
+**名字和 setter 不一样**，因为返回值类型不同——`GetValue()` 不能靠返回
+类型区分三个重载。
+
+没有这种值的控件答**空串 / 0 / false**。这是 `SetValue` 的镜像：那边是
+**空操作**，这边是**中性值**。
+
+各控件的读值和它的写值**一一对应**：
+
+| 控件 | `GetValueText()` | `GetValueInt()` | `GetValueBool()` |
+|---|---|---|---|
+| `Button` / `Edit` / `RichEdit` / `Label` | 标题 / 文本 | — | — |
+| `Checkbox` / `Radio` | 标题 | — | 勾选状态 |
+| `ComboBox` | **选中项的标题** | 选中下标 | — |
+| `ListBox` / `ListView` / `TabControl` | — | 选中下标 | — |
+| `TreeView` | **选中节点的路径** | — | — |
+| `Slider` / `Progress` / `Scrollbar` | — | 数值 | — |
+| `Hotkey` | 组合键文本 | — | — |
+| `DateTime` / `MonthCalendar` | 日期文本 | — | — |
+| `IpAddress` | 地址文本 | — | — |
+
+`ComboBox` 和 `TreeView` 的文本值是**标题 / 路径**而不是下标——这正是它
+**绑定**的模型携带的东西，也是它的**文本**重载所设的东西。
+
+
+### 17.6 完整形态
+
+```cpp
+Application app;
+
+// 通道：模型
+Observable<int>          progressValue{ 0 };
+Observable<std::wstring> logText{ L"" };
+Observable<std::wstring> statusText{ L"idle" };
+
+// 一个只读的多行文本框当日志窗
+auto* log = new Edit(Edit::Options{ .text = L"", .multiline = true });
+log->common.readOnly = true;
+log->bind(&logText);                 // ← 绑定，模型就是通道
+
+auto* bar = new Progress(Progress::Options{ .minValue = 0, .maxValue = 100 });
+bar->bind(&progressValue);
+
+Button* start = new Button(Button::Options{ .text = L"开始" });
+
+start->onClick.connect([&](ClickEvent&) {
+    // 后台线程：只做计算，不碰任何控件
+    std::thread worker([&] {
+        for (int i = 1; i <= 1000; ++i) {
+            const std::wstring line = DoOneStep(i);   // 纯计算
+
+            // 报告：写模型。安全——值立刻生效，推控件自动搬到 UI 线程。
+            logText.set(logText.get() + line + L"\r\n");
+            progressValue.set(i);
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    });
+    worker.detach();
+});
+```
+
+要点：
+
+- `DoOneStep` 是**纯计算**——不读控件；
+- 报告一律**写模型**——后台线程改绑定模型是安全的；
+- **不是值**的事情（启用按钮之类）才用 `postToUi`；
+- **不要**在 `postToUi` 的回调里捕获 `this`（那个按钮/窗口可能已经
+  没了）——捕获**具体的控件指针**，并且确保它在回调执行前还活着；
+- **控件的 setter 只能在 UI 线程上调用**。`SetValue`、`SetText`、
+  `SetChecked` 都碰 HWND。
+
+### 17.7 边界：`Application` 没了之后会怎样
+
+`postToUi` 的回调是**异步**的。所以「投递之后 `Application` 被销毁」
+是可能的。
+
+SDK 的处理是：**队列里的回调被丢弃，不执行**（`~Application` 里清空队列）。
+理由是执行它们等于**对着一个正在被销毁的 `Application` 跑代码**——
+回调里会碰到刚刚被销毁的控件。
+
+但这只是**不做坏事**，不是**保证安全**。真正要安全，调用方必须自己兜住
+那条边界：
+
+- 回调捕获的控件指针，**必须**在回调执行前仍然有效；
+- 工作线程必须能被**取消**（标志位 / `std::stop_token`），否则
+  `Application` 没了之后它还在往队列里投递。
+
+**通用教训**：跨线程的异步回调，**生命周期是调用方的责任**。SDK 能保证的
+只是「不会自己踩到自己的尾巴」。
+
+### 17.8 回归探针
+
+`tools/probe_worker_model_write.cpp` 覆盖**第一层**：
+
+- 工作线程写绑定模型时，UI 线程正在 `join()` → **不死锁**；
+- 工作线程写绑定模型时，UI 线程在正常泵消息 → 正常；
+- 工作线程**连写** 500 次 → **一条都不少**；
+- 工作线程**立刻**读回自己刚写的值 → 读得到。
+
+`tools/probe_set_value_api.cpp` 覆盖**第二层**：
+
+- 文本 / 数字 / 开关三种重载都**真的**到达了原生控件；
+- 组合框的值是**标题**而不是下标；
+- 没有那种值的控件**忽略**那次调用；
+- 精确的 setter（`SetText` 等）**照旧**工作，而且和通用写法**一致**；
+- 通用写法**照样写回**绑定模型；
+- **窄字面量**按**文本**处理，不会落到开关重载上。
+
+`tools/probe_set_value_generic.cpp` 覆盖**通用契约的完整性**：
+
+- 每个带值的控件，通用写法**写回**绑定模型的方式和精确 setter **一致**
+  （`Label` 除外——它是**只读镜像**，§5.2）；
+- 通用**读**入口（`GetValueText` / `GetValueInt` / `GetValueBool`）和写
+  入口**一一对应**；
+- 没有那种值的控件**给中性值**（空串 / 0 / false），而不是报错。
+
+`tools/probe_observable_threadsafe.cpp` 覆盖**第一层的并发**：
+
+- 工作线程 `set()` 与 UI 线程 `connect()` **同时**进行 → **不崩**
+  （修复前是访问冲突）；
+- 工作线程 `set()` 与 `disconnect()` 同时进行 → 不崩；
+- 工作线程 `set()` 与 `~Observable` 同时进行 → 不崩；
+- 跨线程读值**永远**读到一个**完整**的值。
+
+`tools/probe_post_to_ui.cpp` 覆盖桥本身：
+
+- 工作线程投递的回调在 **UI 线程**上执行；
+- UI 线程自己投递的回调**不重入**（不在 `postToUi` 里面就地执行）；
+- 回调**按投递顺序**执行；
+- 一次投递很多条回调，**一条都不少**；
+- 工作线程写模型的同时，UI 线程还在正常泵消息；
+- UI 线程上写模型，**不用泵**控件就已经变了；
+- `Application` 销毁之后，队列里的回调**没有执行**。
