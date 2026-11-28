@@ -1,4 +1,4 @@
-// gui.hpp — header-only modern C++ Win32 GUI SDK.
+﻿// gui.hpp — header-only modern C++ Win32 GUI SDK.
 //
 // A single header containing both the public API and its implementation.
 //
@@ -121,6 +121,7 @@
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
+#include <deque>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -183,6 +184,21 @@ struct Rect  { double x = 0, y = 0, w = 0, h = 0;
 
 enum class Align { Left, Center, Right, Stretch };
 enum class StockIcon { None, Info, Warning, Error, App, Question, Search, Print, Undo, Redo, Cut, Copy, Paste, Delete };
+
+// Widget kind — a discriminant enum used for type dispatch instead of
+// string comparison. The correspondence between kind() and kindId() is:
+//   L"Group" => WidgetKind::GroupBox, L"Tab" => WidgetKind::TabControl, etc.
+//
+// This replaces ~35 wcscmp() sites in layout and creation hot paths.
+enum class WidgetKind : uint8_t {
+    Unknown = 0,
+    GroupBox, VStack, HStack, FlexGrid, Grid,
+    Button, Label, Edit, RichEdit, Checkbox, Radio,
+    ListBox, ComboBox, ListView, TreeView,
+    TabControl, ScrollView, Rebar, Pager,
+    Statusbar, Toolbar, MenuBar,
+    Hotkey, DateTimePicker, IpAddress, MonthCalendar, Progress, Slider, Scrollbar,
+};
 
 // ───────────────────── options & density ─────────────────────
 //
@@ -368,6 +384,33 @@ struct Window;        // fwd — Application::Win points back at the Window that
                       // created it, so its record can be removed on teardown
 
 namespace detail {
+    // ── UI-thread marshalling ────────────────────────────────────────────
+    //
+    // These are free functions rather than `Application` members because
+    // `Widget` is declared BEFORE `Application` — a widget cannot call a
+    // method of an incomplete type. The definitions live after
+    // `Application`, where the type is complete.
+    //
+    // `IsUiThreadOf` answers "is the calling thread the one that owns
+    // this Application's windows?" and `RunOnUiOf` runs a callback on
+    // that thread — in place if the caller is already on it, queued
+    // otherwise.
+    //
+    // WHY A WIDGET NEEDS THIS
+    //
+    // A bound widget's watcher pushes the model value into the widget's
+    // HWND. The HWND belongs to the UI thread, and a cross-thread
+    // SendMessage blocks the sender until the UI thread pumps. If the
+    // UI thread is waiting for that sender (a `join()`), the two wait
+    // for each other — a deadlock.
+    //
+    // So a model write from a worker thread has its PUSH moved to the UI
+    // thread, while the VALUE itself is set immediately on the worker's
+    // thread. That split is what makes `model.set(x)` safe from any
+    // thread.
+    bool IsUiThreadOf(const Application* app);
+    bool RunOnUiOf(Application* app, std::function<void()> fn);
+
     // DPI scale factor. User code specifies all sizes in 96-DPI DIPs
     // (e.g. win.size = {1280, 720}, tabs.fixedWidth = 1240). At runtime we
     // compute the actual DPI of the top-level HWND and store a scale factor
@@ -979,12 +1022,92 @@ namespace detail {
 // for the widget's lifetime (see Binding below). Use `silent_set()` if
 // the change came from a widget already being driven by this Observable
 // — otherwise the watcher fires and re-emits a redundant update.
-
+//
+// WHAT T MAY BE
+//
+// T has to be COPY-CONSTRUCTIBLE.
+//
+// The reason is the thread-safe push: a watcher that fires on a worker
+// thread has to hand the value to the UI thread, and the only safe way
+// to do that is to COPY it into the queued closure — a reference into
+// the Observable would dangle the moment the model was written again
+// or destroyed.
+//
+// A move-only T cannot be copied, so it cannot be carried across that
+// boundary. Rather than fail deep inside a template with a wall of
+// substitution errors, the requirement is stated HERE:
+//
+//     static_assert(std::is_copy_constructible_v<T>,
+//                   "Observable<T> requires a copy-constructible T: the "
+//                   "value is copied into the closure that marshals it "
+//                   "onto the UI thread.");
+//
+// Every type the SDK itself binds — `std::wstring`, `int`, `bool`,
+// `std::vector<int>` — is copy-constructible.
 template<class T>
 class Observable {
+    static_assert(std::is_copy_constructible_v<T>,
+                  "Observable<T> requires a copy-constructible T: the value "
+                  "is copied into the closure that marshals it onto the UI "
+                  "thread.");
+
     T value_{};
+
+    // Guards `value_`.
+    //
+    // A model is a shared piece of state, and the whole point of the
+    // first layer is that it may be written from a WORKER thread while
+    // the UI thread reads it (and pushes it into a widget). Without a
+    // lock that is a data race on the value itself — a torn read of a
+    // `std::wstring` is a crash, not a stale value.
+    //
+    // The lock is `mutable` so that `get()` — a const method — can take
+    // it.
+    //
+    // IT IS NOT HELD ACROSS A NOTIFICATION.
+    //
+    // `notify()` runs the watchers, and a watcher is free to write the
+    // model back (`set`), or to write ANOTHER model, or to destroy the
+    // model. Holding the value lock across that would deadlock on the
+    // re-entrant `set` and would let a watcher see a half-updated
+    // state. So the value is written under the lock, the lock is
+    // released, and the watchers are notified with a SNAPSHOT taken
+    // under the lock.
+    mutable std::mutex valueMutex_;
+    // The watcher TABLE's own lock.
+    //
+    // The value has `valueMutex_`, but the TABLE was left unguarded — and
+    // that is a data race, not a theoretical one. Measured: a worker
+    // thread calling `set()` while the UI thread called `connect()`
+    // crashed with an access violation (the vector was resized while it
+    // was being copied).
+    //
+    // The table is written by:
+    //
+    //   * `connect()`   — the UI thread binds a widget to a model;
+    //   * `disconnect()` — a widget dies and its Binding unbinds;
+    //   * `~Observable` — sets the orphaned flag;
+    //   * `~Binding`    — writes `alive[id]` / `slots[id]` directly.
+    //
+    // and it is read by `notify()`, which runs on whatever thread called
+    // `set()` — and after the first layer, that can be a WORKER.
+    //
+    // THE LOCK LIVES IN THE TABLE, NOT HERE.
+    //
+    // That is forced by the design: a `Binding` holds a `weak_ptr` to the
+    // table and writes `alive[id]` from its own destructor — without a
+    // reference to the Observable, and without any guarantee that the
+    // Observable is still alive. A lock in the Observable could not
+    // protect that write.
+    //
+    // It is NOT the value lock: the value lock is deliberately not held
+    // across a notification (a watcher may write the model back), and
+    // the table lock IS held across the snapshot — which is safe, because
+    // taking the snapshot runs no user code.
+    //
+    // The two locks are never held at the same time, so there is no
+    // ordering to get wrong and no deadlock to reason about.
 public:
-    // Watcher slot table. Stored as a parallel pair of vectors so that:
     //
     //   1. notify() can snapshot the watcher closures cheaply (one vector
     //      copy, not a whole unordered_map bucket rehash).
@@ -998,9 +1121,23 @@ public:
     // after the Observable died becomes a no-op instead of touching freed
     // memory.
     struct WatcherMap {
+        // The table's lock. See the note on `tableMutex_` above.
+        //
+        // It is `mutable` so that the const helpers (`orphaned()`, the
+        // `alive` read in the notify loop) can take it.
+        mutable std::mutex mutex;
         std::vector<std::function<void(const T&)>> slots;
         std::vector<bool> alive;
         bool orphaned = false;
+
+        // Is this table still usable?
+        //
+        // The flag is written by ~Observable and read by every path that
+        // touches the table, so the read has to be under the lock.
+        bool IsOrphaned() const {
+            std::lock_guard<std::mutex> lk(mutex);
+            return orphaned;
+        }
     };
     std::shared_ptr<WatcherMap> shared_ = std::make_shared<WatcherMap>();
 
@@ -1028,10 +1165,13 @@ public:
     //
     // Independent tables make the destruction of one Observable harmless to
     // every other, which is the property the weak_ptr design exists for.
-    Observable(const Observable& o) : value_(o.value_) {}
+    Observable(const Observable& o) : value_(o.get()) {}
     Observable& operator=(const Observable& o) {
         if (this != &o) {
-            value_ = o.value_;
+            {
+                std::lock_guard<std::mutex> lk(valueMutex_);
+                value_ = o.get();
+            }
             // A table of our own. The old table's watchers stay with it —
             // they were registered against that Observable, not against us.
             shared_ = std::make_shared<WatcherMap>();
@@ -1045,14 +1185,24 @@ public:
     // against the moved-from Observable keep working — they now belong to
     // the moved-to one. The moved-from Observable gets a fresh empty table
     // so it stays usable instead of dereferencing a null shared_ptr.
-    Observable(Observable&& o) : value_(std::move(o.value_)) {
+    Observable(Observable&& o) {
+        {
+            // The source's lock is taken for the move, so a concurrent
+            // write to the source cannot race this read.
+            std::lock_guard<std::mutex> lk(o.valueMutex_);
+            value_ = std::move(o.value_);
+        }
         shared_ = std::move(o.shared_);
         if (!shared_) shared_ = std::make_shared<WatcherMap>();
         o.shared_ = std::make_shared<WatcherMap>();
     }
     Observable& operator=(Observable&& o) {
         if (this != &o) {
-            value_ = std::move(o.value_);
+            {
+                std::lock_guard<std::mutex> lk(o.valueMutex_);
+                std::lock_guard<std::mutex> lk2(valueMutex_);
+                value_ = std::move(o.value_);
+            }
             shared_ = std::move(o.shared_);
             if (!shared_) shared_ = std::make_shared<WatcherMap>();
             o.shared_ = std::make_shared<WatcherMap>();
@@ -1080,11 +1230,34 @@ public:
             // the unbind's write stays in bounds. The closures are released
             // just as promptly anyway: the table dies with the last
             // shared_ptr, which is this Observable's.
+            std::lock_guard<std::mutex> lk(shared_->mutex);
             shared_->orphaned = true;
         }
     }
 
-    const T& get() const { return value_; }
+    // Read the value.
+    //
+    // Thread-safe: the value is copied out under the lock, so a worker
+    // that writes the model concurrently cannot tear the read.
+    //
+    // It returns a COPY rather than a reference on purpose. A reference
+    // into the model would dangle the moment the model is written from
+    // another thread — the very race this class now guards against. The
+    // copy is what makes "read the value on any thread" safe.
+    //
+    // The cost is one copy per read. For the types the SDK binds
+    // (`std::wstring`, `int`, `bool`) that is trivial, and every read
+    // site in the SDK already copied the value anyway.
+    T get() const {
+        std::lock_guard<std::mutex> lk(valueMutex_);
+        return value_;
+    }
+    // A reference to the value, WITHOUT the lock.
+    //
+    // This is the escape hatch for the rare caller that needs a
+    // reference — but it gives up the thread-safety guarantee, so it is
+    // only safe on a thread that is known to be the only writer. The
+    // SDK's own read sites use `get()`.
     T& ref() { return value_; }
 
     // Is this Observable still alive?
@@ -1102,18 +1275,62 @@ public:
     // matters: the whole point is to ask about an Observable that is
     // already dead.
     bool alive() const {
-        return shared_ && !shared_->orphaned;
+        return shared_ && !shared_->IsOrphaned();
     }
 
     // Always set and always notify watchers.
-    void set(const T& v) { value_ = v; notify(); }
-    void set(T&& v) { value_ = std::move(v); notify(); }
+    //
+    // The value is written under the lock and the watchers are notified
+    // AFTER the lock is released, with a snapshot of the value. A
+    // watcher may write the model back (that is the write-back path of
+    // a bound widget), so the lock cannot be held across the dispatch.
+    void set(const T& v) { setImpl(v); }
+    void set(T&& v) { setImpl(std::move(v)); }
     // Set and notify only if the value actually changed.
-    void set_if_different(const T& v) { if (value_ == v) return; value_ = v; notify(); }
-    void set_if_different(T&& v) { if (value_ == v) return; value_ = std::move(v); notify(); }
+    void set_if_different(const T& v) {
+        {
+            std::lock_guard<std::mutex> lk(valueMutex_);
+            if (value_ == v) return;
+            value_ = v;
+        }
+        notify();
+    }
+    void set_if_different(T&& v) {
+        {
+            std::lock_guard<std::mutex> lk(valueMutex_);
+            if (value_ == v) return;
+            value_ = std::move(v);
+        }
+        notify();
+    }
     // Update without notifying.
-    void silent_set(const T& v) { value_ = v; }
-    void silent_set(T&& v) { value_ = std::move(v); }
+    void silent_set(const T& v) {
+        std::lock_guard<std::mutex> lk(valueMutex_);
+        value_ = v;
+    }
+    void silent_set(T&& v) {
+        std::lock_guard<std::mutex> lk(valueMutex_);
+        value_ = std::move(v);
+    }
+
+    // Write the value under the lock, then notify.
+    //
+    // The lock is released BEFORE the notification, because a watcher is
+    // allowed to write the model back — and a non-recursive mutex taken
+    // twice on the same thread deadlocks.
+    //
+    // The value handed to the watchers is a SNAPSHOT taken under the
+    // lock. Without it a watcher could observe a value that a
+    // concurrent writer has already replaced, and two watchers could
+    // see DIFFERENT values for the same notification.
+    template<class U>
+    void setImpl(U&& v) {
+        {
+            std::lock_guard<std::mutex> lk(valueMutex_);
+            value_ = std::forward<U>(v);
+        }
+        notify();
+    }
 
     // Add a watcher and return its connection id. Used by Widget::watch so
     // the returned Binding knows which slot to clear on destruction.
@@ -1122,13 +1339,17 @@ public:
     // disconnect() bookkeeping aligned with the slots vector.
     template<class F>
     int connect(F&& w) {
+        std::lock_guard<std::mutex> lk(shared_->mutex);
         shared_->slots.push_back(std::forward<F>(w));
         shared_->alive.push_back(true);
         return (int)shared_->slots.size() - 1;
     }
     void disconnect(int id) {
-        if (shared_->orphaned) return;   // Observable already destroyed — no-op
         if (id < 0) return;
+        std::lock_guard<std::mutex> lk(shared_->mutex);
+        // The table may have been orphaned — the Observable is gone, so
+        // there is nothing to disconnect from.
+        if (shared_->orphaned) return;
         // Both vectors are indexed, so BOTH have to be in range. They are
         // kept the same length by connect(), but a defensive check on each
         // keeps a mismatch from turning into an out-of-bounds write.
@@ -1140,13 +1361,22 @@ public:
     // disconnects or re-enters notify() during its execution would otherwise
     // mutate the storage the loop is reading (UB on resize / clear).
     //
-    // Only `slots` is copied. `alive` is read through the shared_ptr, so a
-    // handler that disconnects itself during this same notify() is honoured
-    // immediately (its slot is skipped) — without paying for a second
-    // vector allocation on every set().
+    // BOTH `slots` and `alive` are copied, under the TABLE's lock.
     //
-    // TWO things have to be kept alive across the loop, and both used to
-    // dangle:
+    // The lock is essential, not just tidy: `notify()` runs on whatever
+    // thread called `set()`, and after the first layer that can be a
+    // WORKER — while the UI thread is binding a widget (`connect()`
+    // pushes onto `slots`, which RESIZES the vector). Copying the vector
+    // while it is being resized is undefined behaviour, and it crashed
+    // with an access violation when measured.
+    //
+    // `alive` is copied too, so the "a watcher that disconnects itself
+    // during this same notify() is honoured immediately" behaviour needs
+    // a different mechanism — see the loop below, which re-reads `alive`
+    // under the lock before each call.
+    //
+    // THREE things have to be kept alive across the loop, and all three
+    // used to dangle:
     //
     //   * The WatcherMap. A watcher is allowed to destroy the Observable it
     //     is watching — deleting the Observable releases its `shared_`, so
@@ -1161,10 +1391,20 @@ public:
     //     value is copied into a local first, so the reference stays valid
     //     for the whole dispatch.
     void notify() {
-        if (shared_->orphaned) return;
         // Keep the map alive for the duration of the dispatch.
         std::shared_ptr<WatcherMap> map = shared_;
-        std::vector<std::function<void(const T&)>> snap = map->slots;
+        if (map->IsOrphaned()) return;
+        // Snapshot the table under its lock.
+        //
+        // The lock is released before ANY watcher runs — a watcher may
+        // connect, disconnect, or destroy the Observable, and holding the
+        // table lock across that would deadlock on the re-entrant call.
+        std::vector<std::function<void(const T&)>> snap;
+        {
+            std::lock_guard<std::mutex> lk(map->mutex);
+            if (map->orphaned) return;
+            snap = map->slots;
+        }
         // Keep the value alive for the duration of the dispatch.
         //
         // The handlers are called with a reference to the Observable's own
@@ -1173,24 +1413,27 @@ public:
         // value into a local keeps the reference valid for the whole
         // dispatch.
         //
-        // A move-only T cannot be copied, so the copy is conditional — for
-        // those the value is passed by reference as before.
-        if constexpr (std::is_copy_constructible_v<T>) {
-            T v = value_;
-            for (size_t i = 0; i < snap.size(); ++i) {
-                // `alive` is range-checked before every access: a watcher
-                // is allowed to disconnect itself (or another slot) during
-                // this same notify(), and the slot table is only guaranteed
-                // to be in range for the indices that existed when the
-                // snapshot was taken.
+        // The snapshot is taken UNDER THE VALUE LOCK, so it is a value that
+        // really was the model's value at some point — and every watcher in
+        // this dispatch sees the SAME one.
+        T v;
+        {
+            std::lock_guard<std::mutex> lk(valueMutex_);
+            v = value_;
+        }
+        for (size_t i = 0; i < snap.size(); ++i) {
+            // `alive` is re-read under the lock before every call: a
+            // watcher is allowed to disconnect itself (or another slot)
+            // during this same notify(), and the slot table is only
+            // guaranteed to be in range for the indices that existed when
+            // the snapshot was taken.
+            bool live = false;
+            {
+                std::lock_guard<std::mutex> lk(map->mutex);
                 if (i >= map->alive.size()) break;
-                if (map->alive[i] && snap[i]) snap[i](v);
+                live = map->alive[i] && (bool)snap[i];
             }
-        } else {
-            for (size_t i = 0; i < snap.size(); ++i) {
-                if (i >= map->alive.size()) break;
-                if (map->alive[i] && snap[i]) snap[i](value_);
-            }
+            if (live) snap[i](v);
         }
     }
 };
@@ -1705,6 +1948,154 @@ struct Widget {
     // Stop one of this widget's timers.
     bool StopTimer(UINT_PTR id);
 
+    // Queue `fn` to run on the UI thread — the widget's shorthand for
+    // `Application::postToUi`.
+    //
+    // Use it when the callback is about THIS widget (or something it
+    // owns), so the caller does not have to capture the Application
+    // separately. The callback runs on the thread that owns the windows,
+    // so it may touch the widget.
+    //
+    // Safe to call from ANY thread. A widget that has no owner yet (it
+    // has not been shown) has no Application to post to, and the call is
+    // a no-op that returns false.
+    bool postToUi(std::function<void()> fn);
+
+    // ── the unified value entry point ───────────────────────────────────
+    //
+    // Every widget that HAS a value exposes it through the same name,
+    // so a caller that holds a `Widget*` does not have to know which
+    // widget it is in order to set it:
+    //
+    //     widget->SetValue(L"Ada Lovelace");
+    //     widget->SetValue(42);
+    //     widget->SetValue(true);
+    //
+    // The three overloads correspond to the three kinds of value the SDK
+    // binds:
+    //
+    //   * `const std::wstring&` — TEXT. Button, Label, Edit, RichEdit,
+    //     ComboBox, Hotkey, DateTime, MonthCalendar, IpAddress.
+    //   * `int` — a NUMBER or an INDEX. Slider, Progress, Scrollbar,
+    //     ListBox, ListView, TabControl.
+    //   * `bool` — a FLAG. Checkbox, Radio.
+    //
+    // A widget that has no value of the requested kind IGNORES the call.
+    // That is deliberate: a generic helper that walks a list of widgets
+    // and sets a value should not have to switch on the widget's type
+    // first, and "this widget cannot hold that kind of value" is not an
+    // error — it is a no-op.
+    //
+    // THE WIDGET-SPECIFIC SETTERS ARE STILL THERE
+    //
+    // `SetText`, `SetChecked`, `SetSelectedIndex` and `SetValue` (the
+    // widget's own `int` setter) all keep working exactly as before.
+    // They are the precise names, and code that knows what it is talking
+    // about should keep using them. This is the GENERIC spelling.
+    //
+    // Note that a widget's OWN `SetValue(int)` shadows the base one for
+    // code that holds the DERIVED type — which is the intent: the
+    // derived setter is the exact one, and the base overloads are the
+    // generic escape hatch.
+    //
+    // THREAD SAFETY
+    //
+    // These run on the calling thread and touch the widget's HWND, so
+    // they belong to the UI thread. Calling one from a worker is a
+    // cross-thread SendMessage — which blocks the worker, and deadlocks
+    // if the UI thread is waiting for that worker.
+    //
+    // For "change a value from a worker thread", set the MODEL instead:
+    // `Observable::set` is thread-safe and its push into the widget is
+    // marshalled onto the UI thread automatically.
+    //
+    // WHY THERE IS A `const wchar_t*` OVERLOAD TOO
+    //
+    // `widget->SetValue(L"Ada")` has to pick the TEXT overload, and it
+    // would NOT without this one:
+    //
+    //   * `const wchar_t*` -> `bool` is a STANDARD conversion (the
+    //     boolean conversion), and it is a BETTER match than the
+    //     user-defined conversion `const wchar_t*` -> `std::wstring`.
+    //   * So `SetValue(L"Ada")` would silently set the FLAG.
+    //
+    // A narrow string literal has to be matched exactly, so the
+    // `const wchar_t*` overload exists to catch it — and it forwards to
+    // the `std::wstring` one, so there is only one implementation.
+    //
+    // AND WHY THERE IS A `const char*` OVERLOAD
+    //
+    // The narrow literal has the SAME trap, and it is worse: `const
+    // char*` does not convert to `const wchar_t*` at all, so the wide
+    // overload cannot catch it — but `const char*` -> `bool` is still a
+    // STANDARD conversion, so `SetValue("Ada")` picked the FLAG
+    // overload. Measured: `checkbox->SetValue("Ada")` left the caption
+    // alone and CHECKED THE BOX.
+    //
+    // A narrow literal is almost always a mistake in a wide-string API —
+    // but silently setting a boolean is not an acceptable answer to a
+    // mistake. So the narrow overload exists to (a) catch the literal
+    // exactly, and (b) make the mistake VISIBLE: it converts the narrow
+    // text to wide and applies it as TEXT, which is what the caller
+    // meant.
+    //
+    // The conversion is per-byte, not per-character: a narrow literal
+    // cannot hold a non-ASCII character in the first place, and the
+    // UTF-8 bytes of one become several L'?' — but that is still better
+    // than setting the wrong FIELD.
+    virtual void SetValue(const std::wstring& s) { (void)s; }   // text
+    virtual void SetValue(const wchar_t* s) {
+        if (s) SetValue(std::wstring(s));
+    }
+    virtual void SetValue(const char* s) {
+        if (!s) return;
+        // Narrow -> wide, byte by byte. The bytes of a narrow literal
+        // are not necessarily ASCII, but the alternative — setting the
+        // FLAG — is a silent, wrong-field write.
+        std::wstring wide;
+        wide.reserve(std::char_traits<char>::length(s));
+        for (const char* p = s; *p; ++p)
+            wide.push_back((wchar_t)(unsigned char)(*p));
+        SetValue(wide);
+    }
+    virtual void SetValue(int v)          { (void)v; }        // number / index
+    virtual void SetValue(bool v)         { (void)v; }        // flag
+
+    // ── the unified value READ entry point ─────────────────────────────
+    //
+    // The mirror of `SetValue`: a caller that holds a `Widget*` can ask
+    // the widget what it holds, without knowing which widget it is.
+    //
+    //     std::wstring caption = widget->GetValueText();
+    //     int          index   = widget->GetValueInt();
+    //     bool         flag    = widget->GetValueBool();
+    //
+    // WHY THREE FUNCTIONS AND NOT ONE
+    //
+    // C++ has no sum type, and a single `std::variant` return would force
+    // the caller to `std::get<>` and handle a `std::bad_variant_access`
+    // for a widget that has no such value. Three named functions make
+    // the "wrong kind" case an ordinary empty/false/zero answer, which
+    // is the same contract `SetValue` has: "a widget that has no value
+    // of this kind answers with a neutral value".
+    //
+    // The NAMES differ from the setter's because the return TYPE differs
+    // — `GetValue()` cannot have three overloads distinguished only by
+    // return type.
+    //
+    // A widget that has no value of the requested kind answers with a
+    // neutral value: an empty string, 0, or false. That mirrors
+    // `SetValue`, where such a call is a no-op.
+    //
+    // These read the widget's OWN fields, not the native control, so
+    // they are cheap and do not need the UI thread — EXCEPT that a field
+    // read is still a read of state the UI thread may be writing, so
+    // the same thread rule applies as for `SetValue`: call them on the
+    // UI thread.
+    virtual std::wstring GetValueText() const { return std::wstring(); }
+    virtual int          GetValueInt()  const { return 0; }
+    virtual bool         GetValueBool() const { return false; }
+
     // When true, this widget's fixedWidth/fixedHeight are treated as
     // PHYSICAL pixels and do NOT participate in user-DIP scaling.
     // Default false keeps the usual user-DIP semantics.
@@ -2114,29 +2505,95 @@ struct Widget {
         // reason: the value has to stay valid for the duration of the
         // call even if the callback destroys the Observable that holds it.
         //
-        // A move-only T cannot be copied, so it is passed by reference —
-        // that is the caller's own value, and the caller is the one who
-        // destroyed it.
-        if constexpr (std::is_copy_constructible_v<T>) {
+        // T is always copy-constructible — `Observable<T>` says so in a
+        // static_assert — so there is only ONE path here. The old
+        // `is_copy_constructible` branch was dead code: both halves
+        // called `MakeThreadSafeApply`, which captures the value BY COPY
+        // and so could not compile for a move-only T anyway.
+        {
             T current = obs->get();
-            int id = obs->connect(std::forward<F>(apply));
+            int id = obs->connect(MakeThreadSafeApply<T>(std::forward<F>(apply)));
             // Apply the current value so the widget starts in sync. The
             // closure that was just stored is invoked directly — keeping a
             // second copy of the caller's lambda just for this one call
             // would duplicate the caller's captured state.
-            if (id >= 0 && id < (int)map->slots.size() && map->slots[id]) {
-                map->slots[id](current);
+            //
+            // The slot is READ under the table's lock: a worker thread may
+            // be notifying at the same time, and the vectors can be
+            // resized by a concurrent `connect()`.
+            std::function<void(const T&)> first;
+            {
+                std::lock_guard<std::mutex> lk(map->mutex);
+                if (id >= 0 && id < (int)map->slots.size()) first = map->slots[id];
             }
-            binds_.push_back(MakeBinding<T>(map, id));
-            return *this;
-        } else {
-            int id = obs->connect(std::forward<F>(apply));
-            if (id >= 0 && id < (int)map->slots.size() && map->slots[id]) {
-                map->slots[id](obs->get());
-            }
+            if (first) first(current);
             binds_.push_back(MakeBinding<T>(map, id));
             return *this;
         }
+    }
+
+    // Wrap an `apply` closure so that it runs ON THE UI THREAD, whatever
+    // thread triggered the model change.
+    //
+    // WHY
+    //
+    // A bound widget's `apply` reaches into the widget's HWND — a
+    // `SendMessage(PBM_SETPOS)`, a `SetWindowTextW`. Those belong to the
+    // UI thread. Applying them from a worker thread is not merely
+    // "racy": a cross-thread `SendMessage` is MARSHALLED by Windows, so
+    // the worker BLOCKS until the UI thread pumps the message. If the UI
+    // thread is at that moment waiting for the worker — the `join()` in
+    // "start a job and wait for it" — the two wait for each other and the
+    // application deadlocks. Measured: a worker that did `model.set(42)`
+    // while the UI thread joined it never finished.
+    //
+    // So the model write itself stays on the caller's thread (the value
+    // is the caller's to set), but the PUSH to the widget is moved to the
+    // UI thread. That split is what makes `model.set(x)` safe from any
+    // thread: the value is set immediately and visibly, and the widget
+    // catches up on the UI thread.
+    //
+    // WHY NOT "always queue"
+    //
+    // On the UI thread the apply runs IN PLACE. Queueing it would mean a
+    // caller on the UI thread would not see its own change land until the
+    // next message pump — which would break every "set a value, then read
+    // it back" pattern, and would make the sync pass fight the model.
+    //
+    // WHY THE VALUE IS COPIED
+    //
+    // The queued closure outlives the call, so it cannot hold a reference
+    // into the Observable — the Observable may be gone by then. The value
+    // is copied into the closure, which is what the apply receives.
+    //
+    // T is always copy-constructible — `Observable<T>` says so in a
+    // static_assert — so the copy is always possible.
+    template<class T, class F>
+    std::function<void(const T&)> MakeThreadSafeApply(F&& apply) {
+        // The widget is resolved at CALL time, not at bind time: the
+        // widget may have been MOVED since the binding was made, and the
+        // raw `this` would then name the moved-from object. See
+        // `Widget::selfPtr`.
+        auto self = selfPtr();
+        return [self, apply = std::forward<F>(apply)](const T& v) {
+            Widget* w = *self;
+            if (!w) return;
+            Application* app = w->owner_;
+            // No Application (a widget that was never shown) — there is no
+            // HWND to touch, so applying in place is safe.
+            if (!app) { apply(v); return; }
+            if (detail::IsUiThreadOf(app)) { apply(v); return; }
+            // Another thread. Queue the push.
+            //
+            // The value is COPIED into the queued closure: the Observable
+            // may be destroyed before the UI thread runs this, and the
+            // apply reads the value it is given, not the Observable.
+            detail::RunOnUiOf(app, [self, apply, v] {
+                Widget* ww = *self;
+                if (!ww) return;
+                apply(v);
+            });
+        };
     }
 
     // Builds the Binding that removes a watcher slot when the widget dies.
@@ -2159,6 +2616,14 @@ struct Widget {
         b.unbind = [weak, id] {
             if (auto sp = weak.lock()) {
                 if (id < 0) return;
+                // The table's OWN lock, not the Observable's value lock.
+                //
+                // This runs from ~Binding, which fires when a widget dies
+                // — on whatever thread destroys it. Meanwhile a worker
+                // thread may be inside `notify()`, copying the very
+                // vectors this writes to. The write has to be under the
+                // same lock the copy takes.
+                std::lock_guard<std::mutex> lk(sp->mutex);
                 if (id < (int)sp->alive.size()) sp->alive[id] = false;
                 if (id < (int)sp->slots.size()) sp->slots[id] = nullptr;
             }
@@ -2271,6 +2736,7 @@ struct Widget {
 
     // Virtual hooks
     virtual const wchar_t* kind() const = 0;
+    virtual WidgetKind kindId() const { return WidgetKind::Unknown; }
     virtual Size OnMeasure(Size available);   // returns desired size for this widget
     virtual void  OnArrange(Rect final);      // places children + stores bounds
     virtual void  OnCreate(HWND parent, HINSTANCE hInst);  // creates the HWND; default: no-op (container)
@@ -2589,6 +3055,7 @@ struct VStack : Widget {
     // sizes. See detail::ChildSizeCache.
     detail::ChildSizeCache childSizes_;
     const wchar_t* kind() const override { return L"VStack"; }
+    WidgetKind kindId() const override { return WidgetKind::VStack; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -2686,6 +3153,7 @@ struct HStack : Widget {
         const std::vector<Size>& sizes,
         double availW, double spacing);
     const wchar_t* kind() const override { return L"HStack"; }
+WidgetKind kindId() const override { return WidgetKind::HStack; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -2831,6 +3299,7 @@ struct Grid : Widget {
     }
 
     const wchar_t* kind() const override { return L"Grid"; }
+WidgetKind kindId() const override { return WidgetKind::Grid; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
 };
@@ -2858,6 +3327,7 @@ struct GroupBox_ : Widget {  // conflict with BS_GROUPBOX control; we name as Gr
     // body's windows survive the replacement as orphans, still on screen.
     detail::BodyWindowRecord bodyWindows_;
     const wchar_t* kind() const override { return L"GroupBox"; }
+WidgetKind kindId() const override { return WidgetKind::GroupBox; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -3019,6 +3489,7 @@ struct ScrollView_ : Widget {
     bool scrollableY() const { return !horizontal && contentH_ > pageH_; }
 
     const wchar_t* kind() const override { return L"ScrollView"; }
+WidgetKind kindId() const override { return WidgetKind::ScrollView; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -3092,6 +3563,7 @@ struct Button : Widget {
     Signal<ClickEvent> onClick;
     Observable<std::wstring>* bindText = nullptr;
     const wchar_t* kind() const override { return L"Button"; }
+WidgetKind kindId() const override { return WidgetKind::Button; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -3114,6 +3586,10 @@ struct Button : Widget {
             requestRelayout();
         }
     }
+    // The generic spelling of `SetText` — see `Widget::SetValue`.
+    using Widget::SetValue;
+    void SetValue(const std::wstring& s) override { SetText(s); }
+    std::wstring GetValueText() const override { return text; }
     Button& bind(Observable<std::wstring>* obs) {
         bindText = obs;
         return static_cast<Button&>(Widget::bind<std::wstring>(obs,
@@ -3211,6 +3687,10 @@ struct TextEditBase : Widget {
         // user's own typing.
         ::SetWindowTextW(hwnd, s.c_str());
     }
+    // The generic spelling of `SetText` — see `Widget::SetValue`.
+    using Widget::SetValue;
+    void SetValue(const std::wstring& s) override { SetText(s); }
+    std::wstring GetValueText() const override { return text; }
 
     // ── selection (EM_SETSEL / EM_GETSEL / EM_REPLACESEL) ──
     void SelectAll() { if (hwnd) { int n = ::GetWindowTextLengthW(hwnd); ::SendMessageW(hwnd, EM_SETSEL, 0, n); } }
@@ -3388,6 +3868,7 @@ struct Edit : TextEditBase {
     // pushes the limit even when the model says 0.
     int  limitApplied_ = -1;
     const wchar_t* kind() const override { return L"Edit"; }
+WidgetKind kindId() const override { return WidgetKind::Edit; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -3574,6 +4055,7 @@ struct Label : Widget {
     double wrapCacheScale_ = -1.0;
     bool wrapCacheValid_ = false;
     const wchar_t* kind() const override { return L"Label"; }
+WidgetKind kindId() const override { return WidgetKind::Label; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -3604,6 +4086,10 @@ struct Label : Widget {
         // were never drawn.
         requestRelayout();
     }
+    // The generic spelling of `SetText` — see `Widget::SetValue`.
+    using Widget::SetValue;
+    void SetValue(const std::wstring& s) override { SetText(s); }
+    std::wstring GetValueText() const override { return text; }
     Label& bind(Observable<std::wstring>* obs) {
         bindText = obs;
         return static_cast<Label&>(Widget::bind<std::wstring>(obs,
@@ -3748,6 +4234,7 @@ struct Checkbox : Widget {
     Signal<ChangeEvent> onChange;
     Observable<bool>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"Checkbox"; }
+WidgetKind kindId() const override { return WidgetKind::Checkbox; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -3791,6 +4278,12 @@ struct Checkbox : Widget {
         ::SendMessageW(hwnd, BM_SETCHECK, v, 0);
     }
     void SetText(const std::wstring& s) { SetCaptionText(text, s); }
+    // The generic spellings — see `Widget::SetValue`.
+    using Widget::SetValue;
+    void SetValue(bool v) override { SetChecked(v); }
+    void SetValue(const std::wstring& s) override { SetText(s); }
+    std::wstring GetValueText() const override { return text; }
+    bool GetValueBool() const override { return checked; }
     Checkbox& bind(Observable<bool>* obs) {
         bindValue = obs;
         return static_cast<Checkbox&>(Widget::bind<bool>(obs,
@@ -3832,6 +4325,7 @@ struct Radio : Widget {
     Signal<ChangeEvent> onChange;
     Observable<bool>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"Radio"; }
+WidgetKind kindId() const override { return WidgetKind::Radio; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -3893,6 +4387,12 @@ struct Radio : Widget {
         WriteBack(bindValue, v);
     }
     void SetText(const std::wstring& s) { SetCaptionText(text, s); }
+    // The generic spellings — see `Widget::SetValue`.
+    using Widget::SetValue;
+    void SetValue(bool v) override { SetChecked(v); }
+    void SetValue(const std::wstring& s) override { SetText(s); }
+    std::wstring GetValueText() const override { return text; }
+    bool GetValueBool() const override { return checked; }
     Radio& bind(Observable<bool>* obs) {
         bindValue = obs;
         return static_cast<Radio&>(Widget::bind<bool>(obs,
@@ -3972,6 +4472,7 @@ struct ComboBox_ : Widget {
     Signal<SelectEvent> onSelect;
     Observable<std::wstring>* bindText = nullptr;
     const wchar_t* kind() const override { return L"ComboBox"; }
+WidgetKind kindId() const override { return WidgetKind::ComboBox; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -4480,6 +4981,29 @@ struct ComboBox_ : Widget {
         selectedIndex = -1;
         if (hwnd) ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)-1, 0);
     }
+    // The generic spellings — see `Widget::SetValue`.
+    //
+    // The TEXT overload selects the item with that caption, which is what
+    // a combo box's value IS — a caption, not an index. The item has to
+    // exist; a caption that names nothing leaves the selection alone,
+    // because the combo cannot show a value it does not have.
+    using Widget::SetValue;
+    void SetValue(const std::wstring& s) override {
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i] != s) continue;
+            SetSelectedIndex((int)i);
+            return;
+        }
+    }
+    void SetValue(int v) override { SetSelectedIndex(v); }
+    // The combo's value is the SELECTED ITEM'S CAPTION — that is what the
+    // bound model carries, and what the TEXT overload sets.
+    std::wstring GetValueText() const override {
+        if (selectedIndex < 0 || selectedIndex >= (int)items.size())
+            return std::wstring();
+        return items[(size_t)selectedIndex];
+    }
+    int GetValueInt() const override { return selectedIndex; }
 };
 using ComboBox = ComboBox_;
 
@@ -4540,6 +5064,7 @@ struct ListBox_ : Widget {
     // highlight") and the selected set ("what is ticked").
     Observable<std::vector<int>>* bindSelection = nullptr;
     const wchar_t* kind() const override { return L"ListBox"; }
+WidgetKind kindId() const override { return WidgetKind::ListBox; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -4649,6 +5174,10 @@ struct ListBox_ : Widget {
     int GetSelectedIndex() const {
         return hwnd ? (int)::SendMessageW(hwnd, LB_GETCURSEL, 0, 0) : selectedIndex;
     }
+    // The generic spelling of `SetSelectedIndex` — see `Widget::SetValue`.
+    using Widget::SetValue;
+    void SetValue(int v) override { SetSelectedIndex(v); }
+    int GetValueInt() const override { return selectedIndex; }
 
     // ── multi-selection ─────────────────────────────────────────────────
     //
@@ -5316,6 +5845,7 @@ struct ListView_ : Widget {
     // that every value-bearing widget has the same shape.
     Observable<int>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"ListView"; }
+WidgetKind kindId() const override { return WidgetKind::ListView; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -5769,6 +6299,10 @@ struct ListView_ : Widget {
     int GetSelectedCount() const {
         return hwnd ? (int)::SendMessageW(hwnd, LVM_GETSELECTEDCOUNT, 0, 0) : 0;
     }
+    // The generic spelling of `SetSelectedIndex` — see `Widget::SetValue`.
+    using Widget::SetValue;
+    void SetValue(int v) override { SetSelectedIndex(v); }
+    int GetValueInt() const override { return selectedIndex; }
     // Item state (LVIS_SELECTED, LVIS_FOCUSED, LVIS_CUT, LVIS_DROPHILITED etc.)
     void SetItemState(int i, UINT state, UINT stateMask) {
         if (hwnd) ListView_SetItemState(hwnd, i, state, stateMask);
@@ -6297,6 +6831,7 @@ struct TreeView_ : Widget {
     // that every value-bearing widget has the same shape.
     Observable<std::wstring>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"TreeView"; }
+WidgetKind kindId() const override { return WidgetKind::TreeView; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -6324,6 +6859,16 @@ struct TreeView_ : Widget {
     // Select the node at `path`, or clear the selection when the path
     // names no node.
     void SelectPath(const std::wstring& path);
+
+    // The generic spelling — see `Widget::SetValue`.
+    //
+    // A tree view's value is the PATH of the selected node, so the text
+    // overload selects by path.
+    using Widget::SetValue;
+    void SetValue(const std::wstring& path) override { SelectPath(path); }
+    // A tree's value is the PATH of the selected node — the same string
+    // the bound model carries.
+    std::wstring GetValueText() const override { return GetSelectedPath(); }
 
     // Adds the node to the hwnd tree and to the model in one step.
     // AddNode pushes into the appropriate roots[i].children list AND
@@ -6696,6 +7241,7 @@ struct TabControl_ : Widget {
     // that every value-bearing widget has the same shape.
     Observable<int>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"TabControl"; }
+WidgetKind kindId() const override { return WidgetKind::TabControl; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -6834,6 +7380,10 @@ struct TabControl_ : Widget {
     int GetSelectedIndex() const {
         return hwnd ? (int)::SendMessageW(hwnd, TCM_GETCURSEL, 0, 0) : selectedIndex;
     }
+    // The generic spelling of `SetSelectedIndex` — see `Widget::SetValue`.
+    using Widget::SetValue;
+    void SetValue(int v) override { SetSelectedIndex(v); }
+    int GetValueInt() const override { return selectedIndex; }
     // Image list (icons in tabs)
     void SetImageList(HIMAGELIST il) { if (hwnd) ::SendMessageW(hwnd, TCM_SETIMAGELIST, 0, (LPARAM)il); }
     // Item size / row count
@@ -7002,13 +7552,15 @@ struct Slider : Widget {
     Signal<ChangeEvent> onChange;
     Observable<int>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"Slider"; }
+WidgetKind kindId() const override { return WidgetKind::Slider; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
 
-    void SetValue(int v) {
+    using Widget::SetValue;
+    void SetValue(int v) override {
         // Clamp to the range BEFORE storing it.
         //
         // TBM_SETPOS clamps the thumb itself, so without this the model
@@ -7028,6 +7580,7 @@ struct Slider : Widget {
         // not move the value does not fire the watchers.
         WriteBack(bindValue, value);
     }
+    int GetValueInt() const override { return value; }
     void SetRange(int mn, int mx) {
         detail::ApplyRange(minValue, maxValue, value, mn, mx);
         if (hwnd) {
@@ -7135,13 +7688,15 @@ struct Progress : Widget {
     // that every value-bearing widget has the same shape.
     Observable<int>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"Progress"; }
+WidgetKind kindId() const override { return WidgetKind::Progress; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
 
-    void SetValue(int v) {
+    using Widget::SetValue;
+    void SetValue(int v) override {
         // Clamp to the range BEFORE storing it — PBM_SETPOS clamps the
         // bar itself, so an unclamped model value would disagree with
         // what the control actually shows.
@@ -7159,6 +7714,7 @@ struct Progress : Widget {
         // not move the value does not fire the watchers.
         WriteBack(bindValue, value);
     }
+    int GetValueInt() const override { return value; }
     // Programmatic range change for progress.
     void SetRange(int mn, int mx) {
         detail::ApplyRange(minValue, maxValue, value, mn, mx);
@@ -7280,13 +7836,15 @@ struct Scrollbar_ : Widget {
     // user moves the thumb, and the widget follows the model.
     Observable<int>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"Scrollbar"; }
+WidgetKind kindId() const override { return WidgetKind::Scrollbar; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
 
-    void SetValue(int v) {
+    using Widget::SetValue;
+    void SetValue(int v) override {
         // Clamp to the range BEFORE storing it.
         //
         // SetScrollPos clamps the position to the scrollbar's own range
@@ -7299,6 +7857,7 @@ struct Scrollbar_ : Widget {
         // OWNS the value. The same rule as `Slider::SetValue`.
         WriteBack(bindValue, value);
     }
+    int GetValueInt() const override { return value; }
     // Programmatic range change for scrollbar.
     //
     // The range, the page size and the position have to reach the
@@ -7850,6 +8409,7 @@ struct Hotkey : Widget {
     // that every value-bearing widget has the same shape.
     Observable<std::wstring>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"Hotkey"; }
+WidgetKind kindId() const override { return WidgetKind::Hotkey; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -7894,6 +8454,10 @@ struct Hotkey : Widget {
         // OWNS the combo. The same rule as `Slider::SetValue`.
         WriteBack(bindValue, GetHotkeyText());
     }
+    // The generic spelling of `SetHotkeyText` — see `Widget::SetValue`.
+    using Widget::SetValue;
+    void SetValue(const std::wstring& s) override { SetHotkeyText(s); }
+    std::wstring GetValueText() const override { return GetHotkeyText(); }
 };
 
 struct DateTimePicker : Widget {
@@ -8107,6 +8671,11 @@ struct DateTimePicker : Widget {
     //
     // So for a time-only control `SetValue` always sets a CLOCK — use
     // `Clear()` to clear it, the same way a date picker is cleared.
+    //
+    // The base class's generic `SetValue` overloads are brought into
+    // scope with `using`, so this one does not hide them — a caller who
+    // holds a `Widget*` can still set the date by its TEXT form.
+    using Widget::SetValue;
     void  SetValue(const SYSTEMTIME& v) {
         value = v;
         if (kind_ == Kind::Time) {
@@ -8130,6 +8699,19 @@ struct DateTimePicker : Widget {
         // OWNS the date, so a change made in code has to reach it.
         // The same rule as `Slider::SetValue`.
         WriteBackDate();
+    }
+    // The generic spelling — see `Widget::SetValue`.
+    //
+    // A date picker's value is the date as TEXT — "2026-10-30" — which
+    // is also the form its model binds. The text is parsed with the
+    // control's own format, so a time-only control reads "15:04".
+    void SetValue(const std::wstring& s) override {
+        SetValue(detail::ParseSystemTime(s, textKind()));
+    }
+    // A date picker's value is the date as TEXT — the same string the
+    // bound model carries.
+    std::wstring GetValueText() const override {
+        return detail::FormatSystemTime(value, textKind());
     }
     // Push a value into the native control.
     //
@@ -8319,6 +8901,7 @@ struct IpAddress_ : Widget {
     // that every value-bearing widget has the same shape.
     Observable<std::wstring>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"IpAddress"; }
+WidgetKind kindId() const override { return WidgetKind::IpAddress; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -8337,7 +8920,10 @@ struct IpAddress_ : Widget {
     }
 
     // The current address as text — "192.168.0.1".
-    std::wstring GetValueText() const {
+    //
+    // This is ALSO the generic read entry point, so it overrides the base
+    // class's `GetValueText` rather than sitting beside it.
+    std::wstring GetValueText() const override {
         return detail::FormatIpAddress(a, b, c, d);
     }
 
@@ -8348,6 +8934,9 @@ struct IpAddress_ : Widget {
         if (!detail::ParseIpAddress(s, na, nb, nc, nd)) return;
         SetValue(na, nb, nc, nd);
     }
+    // The generic spelling of `SetValueText` — see `Widget::SetValue`.
+    using Widget::SetValue;
+    void SetValue(const std::wstring& s) override { SetValueText(s); }
 
     ~IpAddress_() override;
 };
@@ -8418,6 +9007,7 @@ struct MonthCalendar_ : Widget {
     // that every value-bearing widget has the same shape.
     Observable<std::wstring>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"MonthCalendar"; }
+WidgetKind kindId() const override { return WidgetKind::MonthCalendar; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -8463,6 +9053,13 @@ struct MonthCalendar_ : Widget {
 
     // Select the date (or range) named by `s`.
     void SetSelectionText(const std::wstring& s);
+
+    // The generic spelling of `SetSelectionText` — see `Widget::SetValue`.
+    using Widget::SetValue;
+    void SetValue(const std::wstring& s) override { SetSelectionText(s); }
+    // A calendar's value is the selection as TEXT — the same string the
+    // bound model carries.
+    std::wstring GetValueText() const override { return GetSelectionText(); }
 
     // Programmatic selection
     //
@@ -8752,6 +9349,7 @@ struct Toolbar_ : Widget {
     int buttonPx = 0;
 
     const wchar_t* kind() const override { return L"Toolbar"; }
+WidgetKind kindId() const override { return WidgetKind::Toolbar; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -8984,6 +9582,7 @@ struct Statusbar_ : Widget {
     // width is what the auto-sized parts are resolved against.
     int partsWidthApplied_ = -1;
     const wchar_t* kind() const override { return L"Statusbar"; }
+WidgetKind kindId() const override { return WidgetKind::Statusbar; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -9253,6 +9852,7 @@ struct Rebar_ : Widget {
     // the sync pass cannot collapse it to (0,0,1x1). See the definition.
     void SyncBandChildBounds();
     const wchar_t* kind() const override { return L"Rebar"; }
+WidgetKind kindId() const override { return WidgetKind::Rebar; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -9329,6 +9929,7 @@ struct Pager_ : Widget {
     // a body" but not for "swappable pages inside a fixed area" where you
     // want a particular visible height.
     const wchar_t* kind() const override { return L"Pager"; }
+WidgetKind kindId() const override { return WidgetKind::Pager; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -9482,6 +10083,7 @@ struct RichEdit_ : TextEditBase {
     mutable bool runsApplied_ = false;
     mutable size_t runsAppliedForTextLen_ = 0;
     const wchar_t* kind() const override { return L"RichEdit"; }
+WidgetKind kindId() const override { return WidgetKind::RichEdit; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -9618,6 +10220,7 @@ struct MenuBar_ : Widget {    struct Options {
     // Build the native menu from the model and install it on the window.
     void RebuildMenu();
     const wchar_t* kind() const override { return L"MenuBar"; }
+WidgetKind kindId() const override { return WidgetKind::MenuBar; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -9941,6 +10544,72 @@ struct Application {
     std::unordered_map<UINT_PTR, TimerEntry> timers;
     // The next timer id. It starts at 1 and is never reused.
     UINT_PTR nextTimerId = 1;
+
+    // ── posting work to the UI thread ──────────────────────────────────
+    //
+    // A worker thread must not touch a HWND. But it very often wants to
+    // REPORT something — a log line, a progress value — and the report
+    // has to end up ON SCREEN, which means it has to be handled by the
+    // thread that owns the windows.
+    //
+    // `postToUi` is the bridge. The worker queues a callback and the UI
+    // thread runs it, in order, one at a time.
+    //
+    // The queue is protected by a mutex because the producer is usually a
+    // worker thread and the consumer is the UI thread. `PostMessage` (not
+    // `SendMessage`) is what wakes the UI thread: a SendMessage from a
+    // worker BLOCKS that worker until the UI thread processes it, and the
+    // UI thread might be waiting for the worker — a deadlock.
+    //
+    // The callback is stored as a `std::function`, and the queue is a
+    // `std::deque` of them.
+    struct UiCallback {
+        std::function<void()> fn;
+    };
+    std::mutex uiQueueMutex_;
+    std::deque<UiCallback> uiQueue_;
+
+    // The window the wake-up message is posted to.
+    //
+    // Null means "no window yet" — the callback stays queued and the
+    // UI thread wakes the queue itself when a window appears.
+    //
+    // The handle is cleared when the window is destroyed, so a worker
+    // that posts after the window is gone does not deliver the wake-up
+    // to a handle the OS has since recycled to somebody else.
+    HWND uiWakeHwnd_ = nullptr;
+
+    // True while a wake-up message is IN FLIGHT — posted, not yet handled.
+    //
+    // This is what keeps the message count bounded. Without it, a worker
+    // that posts a thousand log lines would post a thousand wake-up
+    // messages, and the UI thread would spend its time discarding
+    // hundreds of "the queue was empty" wake-ups.
+    //
+    // With it, exactly ONE wake-up is outstanding at a time. The handler
+    // runs one callback and re-arms the wake-up if the queue is still
+    // full — so the queue drains at the UI thread's pace, one callback
+    // per message, and the window stays responsive in between.
+    //
+    // IT IS GUARDED BY `uiQueueMutex_`, not by an atomic. The decision
+    // "is a wake-up already on its way?" has to be made ATOMICALLY WITH
+    // "is the queue empty?" — otherwise a worker that pushes a callback
+    // in the gap between the handler's emptiness check and its "the
+    // wake-up is spent" flag clear sees the flag set, decides that a
+    // wake-up is already coming, and posts nothing. Nobody ever wakes
+    // the queue again, and the log silently stops.
+    //
+    // Both facts live under the same lock, so the check and the push
+    // cannot be interleaved.
+    bool uiWakeInFlight_ = false;
+
+    // The message that wakes the UI thread up.
+    //
+    // A private message id, so it cannot collide with anything the SDK
+    // or the app already handles. It sits next to
+    // detail::kWidgetEventMsg.
+    static constexpr UINT kUiWakeMsg = WM_APP + 0x52;
+
     // The native accelerator table, built from `accelerators`.
     //
     // It is rebuilt whenever the model changes, and destroyed with the
@@ -9948,6 +10617,110 @@ struct Application {
     // accelerator before the key reaches the focused control.
     HACCEL accelTable_ = nullptr;
 
+    // The id of the thread that owns the windows.
+    //
+    // This is the UI thread. It is recorded when the FIRST window is
+    // created, and it is what lets the SDK tell "the caller is already on
+    // the UI thread" from "the caller is a worker thread".
+    //
+    // The distinction decides WHERE a change to a bound model is applied:
+    // a change made ON the UI thread is applied immediately, and a change
+    // made on another thread has to be QUEUED — because applying it here
+    // would mean touching a HWND that belongs to the UI thread, and a
+    // cross-thread SendMessage blocks the sender until the UI thread
+    // pumps. If the UI thread is at that moment waiting for the sender
+    // (a `join()` on a worker), the two wait for each other and the
+    // application deadlocks.
+    //
+    // Zero means "no window yet" — nothing has been created, so there is
+    // no UI thread to speak of. Every thread is then treated as "not the
+    // UI thread", which is the safe answer: the work is queued and runs
+    // as soon as a window appears.
+    std::atomic<DWORD> uiThreadId_{ 0 };
+
+public:
+    // Is the CALLING thread the one that owns the windows?
+    //
+    // False means "this thread may not touch a HWND" — the caller is a
+    // worker thread, and anything it does to a widget has to be queued
+    // for the UI thread instead.
+    bool IsUiThread() const {
+        const DWORD id = uiThreadId_.load(std::memory_order_acquire);
+        // With no window there is no UI thread, so no thread is it.
+        if (id == 0) return false;
+        return ::GetCurrentThreadId() == id;
+    }
+
+    // Run `fn` ON the UI thread, and return.
+    //
+    // This is the one entry point for "change something that belongs to a
+    // widget", from wherever the caller happens to be:
+    //
+    //   * called on the UI thread — `fn` runs RIGHT NOW, in the caller's
+    //     own stack. The caller sees the change immediately, which is what
+    //     makes the ordinary case ordinary.
+    //
+    //   * called on another thread — `fn` is QUEUED and the UI thread
+    //     runs it on its next message pump. The caller returns
+    //     immediately; the change lands a moment later.
+    //
+    // The difference from `postToUi` is exactly that "runs right now"
+    // case: `postToUi` ALWAYS queues, even on the UI thread, so a
+    // caller on the UI thread would see its own change land one message
+    // later. That is the right behaviour for a callback (it must not
+    // run re-entrantly) and the wrong behaviour for a value assignment
+    // (the caller expects to see its own model updated when the call
+    // returns).
+    //
+    // So: `postToUi` for callbacks, `runOnUi` for state changes.
+    //
+    // Returns true if `fn` ran (or will run); false if it could not be
+    // queued.
+    bool runOnUi(std::function<void()> fn) {
+        if (!fn) return false;
+        if (IsUiThread()) {
+            fn();
+            return true;
+        }
+        return postToUi(std::move(fn));
+    }
+
+public:
+    // Queue `fn` to run on the UI thread.
+    //
+    // Safe to call from ANY thread, including the UI thread itself — a
+    // call from the UI thread is queued and runs on the next message
+    // pump, not re-entrantly. (Re-entrancy would be a trap: the callback
+    // would run inside the caller's own stack, so a callback that
+    // touched the same state the caller was in the middle of updating
+    // would see it half-updated.)
+    //
+    // The callback runs on the thread that owns the windows, so it MAY
+    // touch HWNDs. That is the whole point of the bridge.
+    //
+    // If the Application has no window yet, the callback is QUEUED and
+    // runs as soon as one appears — so a worker that starts before the
+    // UI is up does not lose its output.
+    //
+    // Returns false only if the callback could not be queued at all (an
+    // empty function). It does NOT report whether the callback ever ran.
+    bool postToUi(std::function<void()> fn);
+    // Run the queued callbacks — ONE per wake-up.
+    //
+    // One at a time, deliberately: the wake-up message is posted once
+    // per queued callback, so draining the whole queue in one go would
+    // make a single expensive callback hold up every other message the
+    // window has waiting (a click, a paint, a close).
+    void drainUiQueue();
+    // Wake the UI thread if there is anything queued for it.
+    //
+    // `postToUi` posts the wake-up itself, but only when a window
+    // exists. This is for the other case: a window APPEARING while
+    // callbacks are already queued (a worker that started before the UI
+    // was up).
+    void wakeUiQueue();
+
+public:
     void RequestLayout(Widget* root);
     void RequestSync(Widget* root);
     void registerHWND(Widget* w, HWND h);
@@ -10621,22 +11394,36 @@ template<class F> void WalkDeep(Widget* w, F&& f) {
     if (!w) return;
     f(*w);
     for (auto& c : w->children) WalkDeep(c.get(), std::forward<F>(f));
-    if (wcscmp(w->kind(), L"TabControl") == 0) {
-        auto* tc = static_cast<TabControl_*>(w);
-        for (auto& tp : tc->tabs) if (tp.body) WalkDeep(tp.body.get(), std::forward<F>(f));
-    } else if (wcscmp(w->kind(), L"GroupBox") == 0) {
-        auto* gb = static_cast<GroupBox_*>(w);
-        if (gb->body) WalkDeep(gb->body.get(), std::forward<F>(f));
-    } else if (wcscmp(w->kind(), L"ScrollView") == 0) {
-        auto* sv = static_cast<ScrollView_*>(w);
-        if (sv->body) WalkDeep(sv->body.get(), std::forward<F>(f));
-    } else if (wcscmp(w->kind(), L"Rebar") == 0) {
-        auto* rb = static_cast<Rebar_*>(w);
-          // RebarBand.child is the per-band widget.
-        for (auto& band : rb->bands) if (band.child) WalkDeep(band.child.get(), std::forward<F>(f));
-    } else if (wcscmp(w->kind(), L"Pager") == 0) {
-        auto* pg = static_cast<Pager_*>(w);
-        if (pg->content) WalkDeep(pg->content.get(), std::forward<F>(f));
+    // Deep walk with container body dispatch via kindId() instead of wcscmp
+    switch (w->kindId()) {
+        case WidgetKind::TabControl: {
+            auto* tc = static_cast<TabControl_*>(w);
+            for (auto& tp : tc->tabs) if (tp.body) WalkDeep(tp.body.get(), std::forward<F>(f));
+            break;
+        }
+        case WidgetKind::GroupBox: {
+            auto* gb = static_cast<GroupBox_*>(w);
+            if (gb->body) WalkDeep(gb->body.get(), std::forward<F>(f));
+            break;
+        }
+        case WidgetKind::ScrollView: {
+            auto* sv = static_cast<ScrollView_*>(w);
+            if (sv->body) WalkDeep(sv->body.get(), std::forward<F>(f));
+            break;
+        }
+        case WidgetKind::Rebar: {
+            auto* rb = static_cast<Rebar_*>(w);
+            // RebarBand.child is the per-band widget.
+            for (auto& band : rb->bands) if (band.child) WalkDeep(band.child.get(), std::forward<F>(f));
+            break;
+        }
+        case WidgetKind::Pager: {
+            auto* pg = static_cast<Pager_*>(w);
+            if (pg->content) WalkDeep(pg->content.get(), std::forward<F>(f));
+            break;
+        }
+        default:
+            break;
     }
 }
 
@@ -10700,21 +11487,36 @@ template<class F> void WalkDeepSync(Widget* w, F&& f) {
     if (!w) return;
     f(*w);
     for (auto& c : w->children) WalkDeepSync(c.get(), std::forward<F>(f));
-    if (wcscmp(w->kind(), L"TabControl") == 0) {
-        auto* tc = static_cast<TabControl_*>(w);
-        for (auto& tp : tc->tabs) if (tp.body) WalkDeepSync(tp.body.get(), std::forward<F>(f));
-    } else if (wcscmp(w->kind(), L"GroupBox") == 0) {
-        auto* gb = static_cast<GroupBox_*>(w);
-        if (gb->body) WalkDeepSync(gb->body.get(), std::forward<F>(f));
-    } else if (wcscmp(w->kind(), L"ScrollView") == 0) {
-        // Deliberately NOT descending into body — see above. The ScrollView's
-        // own OnSync syncs it.
-    } else if (wcscmp(w->kind(), L"Rebar") == 0) {
-        auto* rb = static_cast<Rebar_*>(w);
-        for (auto& band : rb->bands) if (band.child) WalkDeepSync(band.child.get(), std::forward<F>(f));
-    } else if (wcscmp(w->kind(), L"Pager") == 0) {
-        auto* pg = static_cast<Pager_*>(w);
-        if (pg->content) WalkDeepSync(pg->content.get(), std::forward<F>(f));
+    
+    // Deep walk with container body dispatch via kindId() instead of wcscmp
+    switch (w->kindId()) {
+        case WidgetKind::TabControl: {
+            auto* tc = static_cast<TabControl_*>(w);
+            for (auto& tp : tc->tabs) if (tp.body) WalkDeepSync(tp.body.get(), std::forward<F>(f));
+            break;
+        }
+        case WidgetKind::GroupBox: {
+            auto* gb = static_cast<GroupBox_*>(w);
+            if (gb->body) WalkDeepSync(gb->body.get(), std::forward<F>(f));
+            break;
+        }
+        case WidgetKind::ScrollView: {
+            // Deliberately NOT descending into body — see above. The ScrollView's
+            // own OnSync syncs it.
+            break;
+        }
+        case WidgetKind::Rebar: {
+            auto* rb = static_cast<Rebar_*>(w);
+            for (auto& band : rb->bands) if (band.child) WalkDeepSync(band.child.get(), std::forward<F>(f));
+            break;
+        }
+        case WidgetKind::Pager: {
+            auto* pg = static_cast<Pager_*>(w);
+            if (pg->content) WalkDeepSync(pg->content.get(), std::forward<F>(f));
+            break;
+        }
+        default:
+            break;
     }
 }
 
@@ -11557,6 +12359,57 @@ namespace detail {
         return tl.y - wr.top;
     }
 
+    // How tall the WINDOW's frame is — the difference between the
+    // window's height and its client area's height.
+    //
+    // This is a property of the window's STYLE, not of its size: a
+    // sunken border is 2 physical pixels on every side at every DPI. So
+    // it can be measured once and then used to derive the client height
+    // of a box the window is ABOUT TO BE GIVEN — which is what the
+    // layout engine has during a measure pass, when the live window
+    // still has its PREVIOUS size.
+    //
+    // The default is 4 (2 pixels on each side), the standard sunken
+    // frame, for the case where there is no window yet.
+    inline int ClientFrameHeight(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd)) return 4;
+        RECT wr{}, cr{};
+        if (!GetWindowRect(hwnd, &wr)) return 4;
+        if (!GetClientRect(hwnd, &cr)) return 4;
+        return (wr.bottom - wr.top) - (cr.bottom - cr.top);
+    }
+
+    // Is the loaded comctl32 the v6 one?
+    //
+    // The SDK's manifest declares a dependency on the v6 common controls,
+    // and without it the loader binds comctl32.dll to v5.81. The two
+    // versions draw a centred caption DIFFERENTLY (see
+    // `CentredBaselineOffset` below), so the SDK has to know which one it
+    // is talking to.
+    //
+    // The check is made on a v6-only EXPORT rather than on the manifest:
+    // the manifest is a build-time artefact, and an application that
+    // embeds the SDK may or may not carry it. The exports were picked by
+    // diffing the two DLLs that ship side by side in WinSxS - every name
+    // below is present in the v6 comctl32 and absent from the v5 one.
+    //
+    // The answer is CACHED: it cannot change while the process runs (the
+    // DLL is bound once, at load time), and it is asked on every layout
+    // pass.
+    inline bool ComCtl32IsV6() {
+        static const bool isV6 = []() {
+            HMODULE comctl = GetModuleHandleW(L"comctl32.dll");
+            if (!comctl) return false;
+            // TaskDialog is a v6-only export. GetWindowSubclass and
+            // LoadIconWithScaleDown are v6-only too; any one of them
+            // answers the question.
+            return GetProcAddress(comctl, "TaskDialog") != nullptr ||
+                   GetProcAddress(comctl, "GetWindowSubclass") != nullptr ||
+                   GetProcAddress(comctl, "LoadIconWithScaleDown") != nullptr;
+        }();
+        return isV6;
+    }
+
     // The baseline of a control that draws its text VERTICALLY CENTRED in
     // its box, measured from the top of the box, in physical pixels.
     //
@@ -11584,11 +12437,39 @@ namespace detail {
     // exists to remove. The band tracks the FONT, so the extra pixel
     // belongs to the line box rather than to any one control class - and
     // one rule therefore covers BUTTON, CHECKBOX, RADIO and COMBOBOX.
+    //
+    // THE ROUNDING DEPENDS ON THE COMCTL32 VERSION
+    //
+    // The two common-controls versions centre the band differently, and
+    // the difference is ONE PIXEL on every box height whose remainder is
+    // odd:
+    //
+    //     v6   band start = (boxH - band + 1) / 2   -- rounded UP
+    //     v5   band start = (boxH - band)     / 2   -- rounded DOWN
+    //
+    // Measured (tools/probe_baseline_matrix.cpp), for a box height of 101
+    // and a band of 38:
+    //
+    //     v6   ink at 43..61, baseline 62   -> band start 32
+    //     v5   ink at 42..60, baseline 61   -> band start 31
+    //
+    // A row that mixed a themed button with a classic label was therefore
+    // a pixel apart, and the row-alignment probe
+    // (tools/probe_row_align_final.cpp) failed by exactly that pixel.
+    //
+    // The version is read from the loaded DLL rather than guessed, so the
+    // same binary is right in both.
     inline int CentredBaselineOffset(int boxHeightPx) {
         const TextMetricsCache& fm = FontMetrics();
         if (!fm.valid) return -1;
         const int band = fm.lineHeight + 1;
-        return (boxHeightPx - band) / 2 + fm.ascent;
+        const int slack = boxHeightPx - band;
+        if (slack < 0) return fm.ascent;
+        // The v6 class rounds the band start UP, the v5 class rounds it
+        // DOWN. `(slack + 1) / 2` is the round-up; `slack / 2` the
+        // round-down.
+        const int start = ComCtl32IsV6() ? (slack + 1) / 2 : slack / 2;
+        return start + fm.ascent;
     }
 
     // The per-thread measurement state.
@@ -13062,6 +13943,23 @@ inline Application::~Application() {
         else                  ::KillTimer(nullptr, kv.first);
     }
     timers.clear();
+
+    // The queued UI callbacks are DROPPED, not run.
+    //
+    // They were queued by workers that are (or may be) still running, and
+    // running them here would execute code against an Application that is
+    // halfway through being destroyed — the callback would touch widgets
+    // whose windows have just been destroyed.
+    //
+    // The worker that queued them has to notice that the Application is
+    // gone on its own; that is the caller's business (a cancellation
+    // flag), and the SDK cannot make it safe from the other side.
+    {
+        std::lock_guard<std::mutex> lk(uiQueueMutex_);
+        uiQueue_.clear();
+        uiWakeHwnd_ = nullptr;
+        uiWakeInFlight_ = false;
+    }
     // The native accelerator table is a real resource — it has to go
     // with the Application.
     if (accelTable_) {
@@ -14933,6 +15831,14 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
         }
         return 0;
     }
+    case Application::kUiWakeMsg: {
+        // A worker thread queued a callback for the UI thread.
+        //
+        // Exactly ONE callback runs per wake-up — see
+        // Application::drainUiQueue for why.
+        app->drainUiQueue();
+        return 0;
+    }
     case WM_DROPFILES: {
         // A drop delivered straight to the top-level window (no widget
         // subclass involved) — e.g. when the top-level window itself was
@@ -15035,6 +15941,44 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
         if (owningWin && owningWin->state && owningWin->state->hwnd == hWnd) {
             owningWin->state->hwnd = nullptr;
             owningWin->state->closing = true;
+        }
+        // If this window WAS the wake-up target for `postToUi`, hand the
+        // role to another window that is still alive.
+        //
+        // A stale handle would be posted to by a worker thread, and the OS
+        // may have already recycled that handle to an unrelated window —
+        // the wake-up would then be delivered to somebody else's window.
+        //
+        // Another window is picked when there is one, so a two-window
+        // application keeps working after its first window closes. With
+        // no window left, the target is cleared and the next worker post
+        // simply finds no target.
+        {
+            HWND next = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(app->uiQueueMutex_);
+                if (app->uiWakeHwnd_ == hWnd) {
+                    for (auto& other : app->windows) {
+                        if (other->hwnd && other->hwnd != hWnd && IsWindow(other->hwnd)) {
+                            next = other->hwnd;
+                            break;
+                        }
+                    }
+                    app->uiWakeHwnd_ = next;
+                    // The in-flight wake-up was posted to a window that is
+                    // being destroyed. The message is simply dropped, so
+                    // the flag has to be released or the queue would
+                    // stall.
+                    app->uiWakeInFlight_ = false;
+                }
+            }
+            // A wake-up that was on its way to the dead window is LOST —
+            // the message is dropped along with the window. If there are
+            // callbacks still queued, the new target has to be woken, or
+            // they would sit there until the next post.
+            //
+            // This runs on the UI thread, so reading `windows` is safe.
+            if (next) app->wakeUiQueue();
         }
         if (!anotherAlive && !app->shuttingDown && app->detaching == 0)
             PostQuitMessage(0);
@@ -15183,6 +16127,12 @@ inline bool Widget::StopTimer(UINT_PTR id) {
     return app->StopTimer(id);
 }
 
+inline bool Widget::postToUi(std::function<void()> fn) {
+    Application* app = owner_;
+    if (!app) return false;
+    return app->postToUi(std::move(fn));
+}
+
 // ── the accelerator table ──────────────────────────────────────────────
 //
 // The native table is a HACCEL: an array of ACCEL structures, built from
@@ -15192,7 +16142,7 @@ inline bool Widget::StopTimer(UINT_PTR id) {
 // changes, so the caller can change the shortcuts at runtime. The
 // previous table is destroyed — a HACCEL is a real GDI-ish resource and
 // the SDK must not leak one per rebuild.
-void Application::RebuildAccelerators() {
+inline void Application::RebuildAccelerators() {
     if (accelTable_) {
         ::DestroyAcceleratorTable(accelTable_);
         accelTable_ = nullptr;
@@ -15245,7 +16195,7 @@ void Application::RebuildAccelerators() {
 // The id has to reach the same handler a menu command would, so it is
 // sent as a WM_COMMAND to the window that owns the accelerator — the
 // same message the menu bar's dispatch uses, with the same id.
-void Application::DispatchAccelerator(UINT cmd, HWND target) {
+inline void Application::DispatchAccelerator(UINT cmd, HWND target) {
     if (!target) return;
     ::SendMessageW(target, WM_COMMAND, MAKEWPARAM(cmd, 0), 0);
 }
@@ -15265,7 +16215,7 @@ void Application::DispatchAccelerator(UINT cmd, HWND target) {
 // HWND delivers WM_TIMER to the thread's message queue, which the
 // message loop picks up. That is why the Run loop has to handle
 // WM_TIMER with a null hwnd.
-UINT_PTR Application::StartTimer(UINT intervalMs, std::function<void()> callback,
+inline UINT_PTR Application::StartTimer(UINT intervalMs, std::function<void()> callback,
                                   HWND hwnd, Widget* owner) {
     if (!callback) return 0;
     if (intervalMs == 0) intervalMs = 1;   // a zero period is not legal
@@ -15291,7 +16241,7 @@ UINT_PTR Application::StartTimer(UINT intervalMs, std::function<void()> callback
     return id;
 }
 
-bool Application::StopTimer(UINT_PTR id) {
+inline bool Application::StopTimer(UINT_PTR id) {
     auto it = timers.find(id);
     if (it == timers.end()) return false;
     // The native timer is killed before the entry is erased, so a WM_TIMER
@@ -15302,7 +16252,7 @@ bool Application::StopTimer(UINT_PTR id) {
     return true;
 }
 
-void Application::StopWidgetTimers(Widget* w) {
+inline void Application::StopWidgetTimers(Widget* w) {
     if (!w) return;
     // The map is walked by id so the erase is safe.
     for (auto it = timers.begin(); it != timers.end(); ) {
@@ -15313,6 +16263,174 @@ void Application::StopWidgetTimers(Widget* w) {
         } else {
             ++it;
         }
+    }
+}
+
+// ───────────────────── posting work to the UI thread ─────────────────────
+//
+// The bridge between a worker thread and the screen.
+//
+// A worker thread must not touch a HWND — the HWND belongs to the thread
+// that created it, and Win32 is not thread-safe about that. But a worker
+// very often wants to REPORT something, and the report has to be SEEN.
+//
+// So the worker queues a callback; the UI thread runs it.
+//
+// The two rules that make this work:
+//
+//   1. The queue is MUTEX-protected, because there are two threads on it:
+//      the producer (usually a worker) and the consumer (the UI thread).
+//
+//   2. The wake-up is a PostMessage, not a SendMessage. A SendMessage
+//      BLOCKS the worker until the UI thread has handled it — and if the
+//      UI thread is itself waiting for the worker (a join at shutdown, a
+//      modal dialog), that is a deadlock.
+//
+// The Application's own lifetime is the other hazard: a PostMessage is
+// ASYNCHRONOUS, so the callback can still be queued when the
+// Application goes away. The queue therefore holds callbacks that
+// capture nothing but the caller's own state — the caller's problem,
+// not the SDK's — and the Application CLEARS the queue on destruction so
+// no callback runs against a half-destroyed Application.
+namespace detail {
+
+// The UI-thread helpers, defined here because `Application` is complete
+// only from this point on.
+inline bool IsUiThreadOf(const Application* app) {
+    return app ? app->IsUiThread() : false;
+}
+
+inline bool RunOnUiOf(Application* app, std::function<void()> fn) {
+    if (!app || !fn) return false;
+    return app->runOnUi(std::move(fn));
+}
+
+} // namespace detail
+
+inline bool Application::postToUi(std::function<void()> fn) {
+    if (!fn) return false;
+
+    HWND target = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(uiQueueMutex_);
+        uiQueue_.push_back(UiCallback{ std::move(fn) });
+
+        // Wake the UI thread, unless a wake-up is already on its way.
+        //
+        // The in-flight flag keeps the message count bounded: one wake-up
+        // at a time, no matter how many callbacks are queued. The handler
+        // re-arms it if the queue is still full, so nothing is left
+        // behind.
+        //
+        // The decision is made UNDER THE LOCK, together with the push —
+        // see the note on `uiWakeInFlight_`.
+        if (uiWakeInFlight_) {
+            // A wake-up is already outstanding — it will pick this
+            // callback up when it runs.
+            return true;
+        }
+        target = uiWakeHwnd_;
+        if (!target || !::IsWindow(target)) {
+            // No window yet (or it is gone). The callback stays queued and
+            // the UI thread wakes the queue itself when a window appears
+            // — so a worker that starts before the UI is up does not lose
+            // its output. Nothing is in flight, so the flag stays clear.
+            return true;
+        }
+        uiWakeInFlight_ = true;
+    }
+    // The lock is released before posting, so a slow PostMessage cannot
+    // block a worker that is queueing more work.
+    if (!::PostMessageW(target, kUiWakeMsg, 0, 0)) {
+        // The post failed — the window died between the check and the
+        // post. The flag has to be released, or the queue would stall
+        // forever waiting for a wake-up that is never coming.
+        std::lock_guard<std::mutex> lk(uiQueueMutex_);
+        uiWakeInFlight_ = false;
+    }
+    return true;
+}
+
+inline void Application::drainUiQueue() {
+    // Take ONE callback and run it.
+    //
+    // One at a time, deliberately. A thousand queued log lines should not
+    // hold up a click, a paint or a close that the window has waiting.
+    // Running one per message lets the UI thread interleave them with
+    // everything else it has to do.
+    std::function<void()> fn;
+    HWND target = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(uiQueueMutex_);
+        if (uiQueue_.empty()) {
+            // Nothing to do — the wake-up is spent.
+            //
+            // Clearing the flag HERE, under the lock, and together with
+            // the emptiness check, is what closes the race: a worker that
+            // pushes a callback right after this block either sees the
+            // flag still set (and posts nothing, because the wake-up we
+            // are about to post is still coming) or sees it cleared (and
+            // posts its own). Either way the callback is picked up.
+            uiWakeInFlight_ = false;
+            return;
+        }
+        fn = std::move(uiQueue_.front().fn);
+        uiQueue_.pop_front();
+
+        // Re-arm the wake-up if more work is waiting.
+        //
+        // The flag STAYS SET: the re-armed wake-up is the one that is
+        // already in flight. A worker that pushes during the callback's
+        // own run sees the flag set and posts nothing — the re-armed
+        // wake-up will pick its callback up.
+        if (!uiQueue_.empty()) {
+            target = uiWakeHwnd_;
+            if (target && ::IsWindow(target)) {
+                // Post below, outside the lock.
+            } else {
+                target = nullptr;
+                // No window to post to: the wake-up is spent. The
+                // callback stays queued and the UI thread wakes the queue
+                // when a window appears.
+                uiWakeInFlight_ = false;
+            }
+        } else {
+            // The queue is empty — the wake-up is spent.
+            uiWakeInFlight_ = false;
+        }
+    }
+
+    if (fn) fn();
+
+    if (target) {
+        // Post the re-armed wake-up. It is posted AFTER the callback ran,
+        // so the next batch of work gets its own turn.
+        if (!::PostMessageW(target, kUiWakeMsg, 0, 0)) {
+            std::lock_guard<std::mutex> lk(uiQueueMutex_);
+            uiWakeInFlight_ = false;
+        }
+    }
+}
+
+inline void Application::wakeUiQueue() {
+    HWND target = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(uiQueueMutex_);
+        // Is there anything to wake up for?
+        if (uiQueue_.empty()) return;
+        // Arm the wake-up and post it.
+        //
+        // If a wake-up was already in flight, it will drain the queue on
+        // its own — posting another one would just be a redundant
+        // message.
+        if (uiWakeInFlight_) return;
+        target = uiWakeHwnd_;
+        if (!target || !::IsWindow(target)) return;
+        uiWakeInFlight_ = true;
+    }
+    if (!::PostMessageW(target, kUiWakeMsg, 0, 0)) {
+        std::lock_guard<std::mutex> lk(uiQueueMutex_);
+        uiWakeInFlight_ = false;
     }
 }
 
@@ -15973,6 +17091,45 @@ inline int Window::showImpl(Application& app, HWND owner, bool modal) {
     app.windows.back()->hwnd = h;
     app.windows.back()->state = state_;
 
+    // The thread that owns the windows, if it is known yet.
+    //
+    // `compare_exchange_strong` only writes when the slot is still empty,
+    // so the FIRST window wins and a later window on another thread does
+    // not move the queue to a different thread.
+    DWORD expectedUiThread = 0;
+
+    // Publish the window as the wake-up target for `postToUi`.
+    //
+    // A worker thread that posts a callback needs a window to post the
+    // wake-up message to. The FIRST window that appears becomes that
+    // target; later windows do not replace it, so a worker never has its
+    // wake-up delivered to a window that is not on screen yet.
+    {
+        std::lock_guard<std::mutex> lk(app.uiQueueMutex_);
+        HWND current = app.uiWakeHwnd_;
+        if (!current || !::IsWindow(current)) {
+            app.uiWakeHwnd_ = h;
+        }
+    }
+
+    // Record the thread that owns the windows — the UI thread.
+    //
+    // This is what lets the SDK tell a worker's write to a bound model
+    // from the UI thread's own: the first has to be QUEUED (applying it
+    // here would be a cross-thread SendMessage on a HWND that belongs to
+    // this thread, which blocks the worker until this thread pumps — and
+    // deadlocks if this thread is waiting for the worker), the second is
+    // applied in place.
+    //
+    // The FIRST window decides. A second window created on another thread
+    // would be a different UI thread with its own message loop, and the
+    // SDK has one wake-up queue for the whole Application — so this
+    // records the thread that owns the queue, which is the thread that
+    // runs `Application::Run`.
+    app.uiThreadId_.compare_exchange_strong(
+        expectedUiThread, ::GetCurrentThreadId(),
+        std::memory_order_acq_rel, std::memory_order_acquire);
+
     // Hand the window the font it will lay its children out with.
     if (app.windows.back()->windowFont) {
         ::SendMessageW(h, WM_SETFONT, (WPARAM)app.windows.back()->windowFont, TRUE);
@@ -16022,6 +17179,19 @@ inline int Window::showImpl(Application& app, HWND owner, bool modal) {
     // NOT visible until we call ShowWindow.
     ShowWindow(h, (maximized && !modal) ? SW_SHOWMAXIMIZED : SW_SHOW);
     UpdateWindow(h);
+
+    // A window has just appeared — so any callbacks that were queued
+    // while there was NO window can now run.
+    //
+    // `postToUi` queues a callback and posts a wake-up only if a window
+    // exists. A worker that started before the UI was up therefore left
+    // its output sitting in the queue with nothing to wake it. Now that
+    // there IS a window, the queue has to be woken.
+    //
+    // The wake-up is posted (not sent) and one callback runs per
+    // message, so a queue of a thousand lines does not stall the window
+    // that was just created.
+    app.wakeUiQueue();
     return 0;
 }
 
@@ -16207,11 +17377,48 @@ inline int Label::TextBaselineOffset([[maybe_unused]] int boxHeightPx) const {
 //
 // A MULTI-LINE field has no single baseline — its text is a block — so
 // it opts out of the alignment.
-inline int Edit::TextBaselineOffset([[maybe_unused]] int boxHeightPx) const {
+//
+// THE BOX HEIGHT MATTERS
+//
+// The rule above is only right when the client area is TALL enough to
+// hold the whole line box. The EDIT class draws its text at the top of
+// the client area, but when the client area is SHORTER than the line
+// box the text is CLIPPED at the bottom — and a clipped glyph's ink
+// stops one row higher.
+//
+// Measured (tools/probe_baseline_matrix.cpp), sweeping the window height
+// with the 9pt Segoe UI at 96 DPI (ascent 30, line height 37):
+//
+//     client height   ink rows   baseline
+//     43 and up       12..30     33
+//     33 .. 42        11..29     32
+//     below 33        clipped    (the text does not fit at all)
+//
+// So a SHORT field draws its baseline one pixel HIGHER than a tall one,
+// and a row that mixed the two was a pixel apart — the very thing the
+// baseline alignment exists to remove.
+//
+// The threshold is the client height at which the line box still fits:
+// the EDIT's client area has to be at least `lineHeight + 1` tall, the
+// same band the centred classes use (see `CentredBaselineOffset`).
+// Below that the class clips, and the baseline moves up by one.
+//
+// The client height is derived from the box the widget is ABOUT TO BE
+// GIVEN, not from the live window: during a layout pass the live window
+// still has the PREVIOUS pass's size, and a widget that has not been
+// created yet has no window at all. The frame's height is a property of
+// the window's STYLE, so it is measured once and reused.
+inline int Edit::TextBaselineOffset(int boxHeightPx) const {
     if (multiline) return -1;
     const detail::TextMetricsCache& fm = detail::FontMetrics();
     if (!fm.valid) return -1;
-    return detail::ClientFrameInset(hwnd) + fm.ascent + 1;
+    const int inset = detail::ClientFrameInset(hwnd);
+    int base = inset + fm.ascent + 1;
+    if (boxHeightPx > 0) {
+        const int clientH = boxHeightPx - detail::ClientFrameHeight(hwnd);
+        if (clientH < fm.lineHeight + 1) base -= 1;
+    }
+    return base;
 }
 
 // A Button centres its caption in the box.
@@ -16519,6 +17726,62 @@ struct GridSizer {
     }
 };
 
+    // How much taller a row has to be for its children to share a
+    // BASELINE.
+    //
+    // The row's baseline is the DEEPEST one among its children — the
+    // tallest child's centred baseline. A child whose own baseline is
+    // higher than that has to be moved DOWN to reach it, and it can only
+    // move as far as the space below its own box allows. So a row that is
+    // exactly as tall as its tallest child has no room to spare, and the
+    // shorter children's texts end up above the row's baseline.
+    //
+    // Measured: a row of a Label (45 tall, baseline 30), an Edit (50
+    // tall, baseline 33) and a Button (55 tall, baseline 39). The row was
+    // 55 tall, so the Edit had 5 pixels of room and needed 6 — it was
+    // clamped, and the row's texts ended up 1 pixel apart.
+    //
+    // `heightsPx` are the children's heights in PHYSICAL PIXELS, and
+    // `offsetsPx` are their baselines (a negative offset means the child
+    // does not take part in the alignment).
+    //
+    // The result is the number of PIXELS the row has to grow by — 0 when
+    // the children already share a baseline, so a row that needs no
+    // adjustment is left exactly as it was.
+    //
+    // EVERYTHING HERE IS IN PIXELS. The alignment is a PIXEL alignment,
+    // and converting the heights through DIPs loses exactly the pixel that
+    // is being asked for: an Edit measured at 22 DIPs is 49.5 px at
+    // 225%, and the arrange pass rounds it to 50 — so the half pixel
+    // lost on the way in was the pixel the row was short of.
+    inline int BaselineRowExtraPx(const std::vector<int>& heightsPx,
+                                   const std::vector<int>& offsetsPx) {
+        double rowBaseline = -1.0;
+        for (int off : offsetsPx) {
+            if (off < 0) continue;
+            rowBaseline = std::max(rowBaseline, (double)off);
+        }
+        if (rowBaseline < 0.0) return 0;
+        double needed = 0.0;
+        for (size_t i = 0; i < heightsPx.size(); ++i) {
+            if (offsetsPx[i] < 0) continue;
+            const double shiftPx = rowBaseline - (double)offsetsPx[i];
+            if (shiftPx <= 0.0) continue;
+            const double want = (double)heightsPx[i] + shiftPx;
+            if (want > needed) needed = want;
+        }
+        if (needed <= 0.0) return 0;
+        // The row's current height, in pixels.
+        double have = 0.0;
+        for (int h : heightsPx) have = std::max(have, (double)h);
+        const double extra = needed - have;
+        // One pixel is enough: the alignment is a PIXEL alignment, and
+        // half a pixel of extra room would not move any control onto a
+        // whole pixel.
+        if (extra < 1.0) return 0;
+        return (int)std::ceil(extra);
+    }
+
     // Resolve which cells each grid child actually occupies.
     //
     // The measure pass and the arrange pass MUST agree on this, or the
@@ -16696,6 +17959,67 @@ inline Size Grid::OnMeasure(Size available) {
             }
     }
 
+    // A row has to be tall enough for the BASELINE it aligns its children
+    // on.
+    //
+    // The row's baseline is the DEEPEST one among its children — the
+    // tallest child's centred baseline. A child whose own baseline is
+    // higher than that has to be moved DOWN to reach it, and it can only
+    // move as far as the space below its own box allows. So a row that is
+    // exactly as tall as its tallest child has no room to spare, and the
+    // shorter children's texts end up above the row's baseline.
+    //
+    // Measured: a grid row of a Label (45 tall, baseline 30), an Edit (50
+    // tall, baseline 33) and a Button (55 tall, baseline 39). The row was
+    // 55 tall, so the Edit had 5 pixels of room and needed 6 — it was
+    // clamped, and the row's texts ended up 1 pixel apart.
+    //
+    // So the row's minimum is raised to what the alignment actually needs.
+    // The same rule the HStack applies to its single row — see
+    // `HStack::OnMeasure` — and the same helper both use.
+    //
+    // EVERYTHING HERE IS IN PHYSICAL PIXELS, because a pixel of extra
+    // room is the unit the alignment works in, and converting the
+    // children's heights through DIPs loses exactly the pixel that is
+    // being asked for.
+    {
+        const double scale = detail::Scale();
+        // The children in each row, with the heights they are about to be
+        // given (in pixels).
+        std::vector<std::vector<size_t>> rowChildren(nr);
+        std::vector<std::vector<int>> rowHeights(nr);
+        for (size_t pi = 0; pi < placements.size(); ++pi) {
+            const Placement& pl = placements[pi];
+            const int row = pl.row;
+            const int rowEnd = pl.row + pl.rowSpan - 1;
+            if (row < 0 || row >= nr) continue;
+            // A widget that spans several rows belongs to the row it
+            // STARTS in — the same rule the arrange pass uses.
+            const int spanRows = rowEnd - row + 1;
+            const Size* cs = nullptr;
+            for (size_t i = 0; i < children.size(); ++i)
+                if (children[i].get() == pl.widget) { cs = &childSizes[i]; break; }
+            if (!cs) continue;
+            const int hPx = (int)std::lround((cs->h / (double)spanRows) * scale);
+            rowChildren[row].push_back(pi);
+            rowHeights[row].push_back(hPx);
+        }
+        for (int r = 0; r < nr; ++r) {
+            if (rowChildren[r].empty()) continue;
+            std::vector<int> offsetsPx(rowChildren[r].size(), -1);
+            for (size_t k = 0; k < rowChildren[r].size(); ++k)
+                offsetsPx[k] = placements[rowChildren[r][k]].widget->TextBaselineOffset(rowHeights[r][k]);
+            const int extraPx = detail::BaselineRowExtraPx(rowHeights[r], offsetsPx);
+            if (extraPx <= 0) continue;
+            // The row's current height, in pixels.
+            double havePx = 0.0;
+            for (int c = 0; c < nc; ++c) havePx = std::max(havePx, rowMin[r][c] * scale);
+            const double newDip = (havePx + extraPx) / scale;
+            for (int c = 0; c < nc; ++c)
+                rowMin[r][c] = std::max(rowMin[r][c], newDip);
+        }
+    }
+
     // The tracks are sized against the SAME content box the children were
     // measured against — the grid's own (pinned, if any) box minus the
     // padding. They used to be resolved against the OFFERED box, so a
@@ -16792,6 +18116,53 @@ inline void Grid::OnArrange(Rect final) {
                 colMin[c][r] = std::max(colMin[c][r], cs->w / (double)csp);
                 rowMin[r][c] = std::max(rowMin[r][c], cs->h / (double)rsp);
             }
+    }
+
+    // A row has to be tall enough for the BASELINE it aligns its children
+    // on — see `detail::BaselineRowExtraPx` for why, and for the
+    // measurement that establishes it.
+    //
+    // The growth is applied HERE, in the arrange pass, because that is
+    // where the row heights are decided: the track sizer runs on the row
+    // minimums, so raising a minimum here is what makes the row taller.
+    // The measure pass raises the same minimums, so the grid's PREFERRED
+    // height accounts for the extra room too — the two passes agree.
+    {
+        const double scale = detail::Scale();
+        // The children in each row, with the heights they are about to be
+        // given (in pixels).
+        std::vector<std::vector<size_t>> rowChildren(nr);
+        std::vector<std::vector<int>> rowHeights(nr);
+        for (size_t pi = 0; pi < placements.size(); ++pi) {
+            const Placement& pl = placements[pi];
+            const int row = pl.row;
+            const int rowEnd = pl.row + pl.rowSpan - 1;
+            if (row < 0 || row >= nr) continue;
+            // A widget that spans several rows belongs to the row it
+            // STARTS in — the same rule the baseline pass below uses.
+            const int spanRows = rowEnd - row + 1;
+            const Size* cs = nullptr;
+            for (size_t i = 0; i < children.size(); ++i)
+                if (children[i].get() == pl.widget) { cs = &childSizes[i]; break; }
+            if (!cs) continue;
+            const int hPx = (int)std::lround((cs->h / (double)spanRows) * scale);
+            rowChildren[row].push_back(pi);
+            rowHeights[row].push_back(hPx);
+        }
+        for (int r = 0; r < nr; ++r) {
+            if (rowChildren[r].empty()) continue;
+            std::vector<int> offsetsPx(rowChildren[r].size(), -1);
+            for (size_t k = 0; k < rowChildren[r].size(); ++k)
+                offsetsPx[k] = placements[rowChildren[r][k]].widget->TextBaselineOffset(rowHeights[r][k]);
+            const int extraPx = detail::BaselineRowExtraPx(rowHeights[r], offsetsPx);
+            if (extraPx <= 0) continue;
+            // The row's current height, in pixels.
+            double havePx = 0.0;
+            for (int c = 0; c < nc; ++c) havePx = std::max(havePx, rowMin[r][c] * scale);
+            const double newDip = (havePx + extraPx) / scale;
+            for (int c = 0; c < nc; ++c)
+                rowMin[r][c] = std::max(rowMin[r][c], newDip);
+        }
     }
 
     const double innerW = final.w - paddingLeft - paddingRight;
@@ -17294,6 +18665,82 @@ inline Size HStack::OnMeasure(Size available) {
             childSizes.push_back(cs);
             totalFixedW += cs.w;
             if (cs.h > maxH) maxH = cs.h;
+        }
+        // The row's height has to be tall enough for the BASELINE the row
+        // is going to align its children on.
+        //
+        // The row's baseline is the DEEPEST one among the children — the
+        // tallest child's centred baseline. A child whose own baseline is
+        // higher than that has to be moved DOWN to reach it, and it can
+        // only move as far as the space below its own box allows.
+        //
+        // So if the row is exactly as tall as the tallest child, a SHORTER
+        // child has no room to move and its text ends up above the row's
+        // baseline — the very misalignment the alignment exists to remove.
+        //
+        // Measured: a row of a Label (45 tall, baseline 30), an Edit (50
+        // tall, baseline 33) and a Button (55 tall, baseline 39). The row
+        // was 55 tall, so the Edit had 5 pixels of room and needed 6 —
+        // it was clamped, and the row's texts ended up 1 pixel apart.
+        //
+        // The fix is to make the row tall enough for the shift: the row
+        // needs `rowBaseline - childBaseline` more pixels than the tallest
+        // child, plus the child's own height, for the DEEPEST child that
+        // has to move.
+        //
+        // The extra height is added only when it is actually needed, so a
+        // row whose children already share a baseline is unaffected.
+        //
+        // EVERYTHING HERE IS IN PHYSICAL PIXELS. The children are measured
+        // in DIPs, and converting back and forth loses a pixel: an Edit
+        // measured at 22 DIPs is 49.5 px at 225%, which the arrange pass
+        // rounds to 50 — and the half pixel that was lost on the way in
+        // was exactly the pixel the row was short of.
+        {
+            const double scale = detail::Scale();
+            // The children's own heights, in pixels.
+            std::vector<int> childHeightPx(children.size(), -1);
+            for (size_t i = 0; i < children.size(); ++i) {
+                if (!children[i]->visible) continue;
+                double h = (i < childSizes.size()) ? childSizes[i].h : 0.0;
+                const double availContentH = availH - paddingTop - paddingBottom;
+                if (h > availContentH) h = availContentH;
+                if (h < 0) h = 0;
+                childHeightPx[i] = (int)std::lround(h * scale);
+            }
+            // The row's baseline, in pixels from the top of the content box.
+            double rowBaseline = -1.0;
+            for (size_t i = 0; i < children.size(); ++i) {
+                if (!children[i]->visible) continue;
+                const int off = children[i]->TextBaselineOffset(childHeightPx[i]);
+                if (off < 0) continue;
+                rowBaseline = std::max(rowBaseline, (double)off);
+            }
+            if (rowBaseline >= 0.0) {
+                // How much room the row needs, in pixels: the tallest
+                // child's own height, plus the distance from its baseline
+                // to the row's.
+                double needed = 0.0;
+                for (size_t i = 0; i < children.size(); ++i) {
+                    if (!children[i]->visible) continue;
+                    const int off = children[i]->TextBaselineOffset(childHeightPx[i]);
+                    if (off < 0) continue;
+                    const double shiftPx = rowBaseline - (double)off;
+                    if (shiftPx <= 0.0) continue;
+                    const double want = (double)childHeightPx[i] + shiftPx;
+                    if (want > needed) needed = want;
+                }
+                // The row's current height, in pixels.
+                const double maxHpx = maxH * scale;
+                // The extra room, in pixels.
+                const double extraPx = needed - maxHpx;
+                // One pixel is enough: the alignment is a PIXEL alignment,
+                // and a half pixel of extra room would not move any
+                // control to a whole pixel.
+                if (extraPx >= 1.0) {
+                    maxH = (maxHpx + std::ceil(extraPx)) / scale;
+                }
+            }
         }
         // Remember what was measured, so the arrange pass can reuse it
         // instead of measuring the children a second time against a
@@ -20247,7 +21694,7 @@ inline LRESULT Radio::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, 
 // The radios are collected the same way — from the WIDGET tree (which
 // works before the window exists) and from the NATIVE children (which
 // covers a radio that is not in the widget tree).
-bool Radio::IsGroupStart() const {
+inline bool Radio::IsGroupStart() const {
     std::vector<const Radio*> radios;
     if (parentWidget_) {
         for (const auto& ch : parentWidget_->children) {
@@ -25281,7 +26728,7 @@ inline void Rebar_::OnSync() {
 // rebar chose, so a sync pass is idempotent instead of destructive. It also
 // gives a band child that is a CONTAINER (a VStack, say) a correct bounds_, so
 // its own children are positioned relative to the band rather than to (0,0).
-void Rebar_::SyncBandChildBounds() {
+inline void Rebar_::SyncBandChildBounds() {
     if (!hwnd) return;
     for (auto& band : bands) {
         if (!band.child || !band.child->hwnd) continue;
@@ -25839,7 +27286,7 @@ inline void MenuBar_::OnCreate(HWND parent, [[maybe_unused]] HINSTANCE hi) {
 // changes: `menus` is a public, mutable field, and the menu used to be
 // built exactly once, so assigning to it after construction did
 // nothing — a write-only field.
-void MenuBar_::RebuildMenu() {
+inline void MenuBar_::RebuildMenu() {
     if (!menuParent_) return;
 
     // The old menu has to go first, or the window would keep showing it.
