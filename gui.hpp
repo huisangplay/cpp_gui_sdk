@@ -2060,6 +2060,8 @@ struct Widget {
     }
     virtual void SetValue(int v)          { (void)v; }        // number / index
     virtual void SetValue(bool v)         { (void)v; }        // flag
+    virtual void SetValue(double v)       { (void)v; }        // floating-point (rarely used but prevents silent bool conversion)
+    virtual void SetValue(float v)        { SetValue((double)v); }
 
     // ── the unified value READ entry point ─────────────────────────────
     //
