@@ -1906,6 +1906,17 @@ struct Widget {
     // enters.
     Signal<HoverEvent> onMouseEnter;
     Signal<HoverEvent> onMouseLeave;
+    // ── mouse clicks and double-clicks ──────────────────────────────────
+    //
+    // `onDoubleClick` fires when the user double-clicks the widget.
+    // `onMouseDown` and `onMouseUp` fire on individual button press/release.
+    //
+    // These are dispatched from the same subclass window procedure that
+    // handles keyboard focus and hover — so they fire alongside the
+    // existing `onContextMenu` for right-clicks.
+    Signal<ClickEvent> onDoubleClick;
+    Signal<ClickEvent> onMouseDown;
+    Signal<ClickEvent> onMouseUp;
     // ── the popup (context) menu ───────────────────────────────────────
     //
     // A right-click menu that appears where the user clicked.
@@ -13695,6 +13706,38 @@ namespace detail {
                     tc->onTabClose.emit(ev);
                     return 0;
                 }
+            }
+        }
+
+        // ── mouse clicks ────────────────────────────────────────────────
+        //
+        // Double-click, mouse down, and mouse up events. These are caught
+        // here before the default handling so the app can intercept them.
+        if (self && m == WM_LBUTTONDBLCLK) {
+            if (!self->onDoubleClick.empty()) {
+                ClickEvent ev;
+                ev.sender = self;
+                ev.screenPos = detail::MouseScreenPos();
+                ev.modifiers = detail::CurrentModifiers();
+                self->onDoubleClick.emit(ev);
+            }
+        }
+        if (self && m == WM_LBUTTONDOWN) {
+            if (!self->onMouseDown.empty()) {
+                ClickEvent ev;
+                ev.sender = self;
+                ev.screenPos = detail::MouseScreenPos();
+                ev.modifiers = detail::CurrentModifiers();
+                self->onMouseDown.emit(ev);
+            }
+        }
+        if (self && m == WM_LBUTTONUP) {
+            if (!self->onMouseUp.empty()) {
+                ClickEvent ev;
+                ev.sender = self;
+                ev.screenPos = detail::MouseScreenPos();
+                ev.modifiers = detail::CurrentModifiers();
+                self->onMouseUp.emit(ev);
             }
         }
 
