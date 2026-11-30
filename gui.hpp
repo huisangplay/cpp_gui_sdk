@@ -1129,9 +1129,6 @@ public:
         std::vector<std::function<void(const T&)>> slots;
         std::vector<bool> alive;
         bool orphaned = false;
-        // Optimization: pre-allocate snapshot buffer to reduce allocations during notify()
-        mutable std::vector<std::function<void(const T&)>> snapshot;
-
         // Is this table still usable?
         //
         // The flag is written by ~Observable and read by every path that
@@ -1401,10 +1398,14 @@ public:
         // The lock is released before ANY watcher runs — a watcher may
         // connect, disconnect, or destroy the Observable, and holding the
         // table lock across that would deadlock on the re-entrant call.
+        // A local snapshot, not a member buffer: a watcher may re-enter
+        // notify() on the same Observable, and two threads may notify at
+        // once. A shared buffer would be overwritten under the loop below.
+        std::vector<std::function<void(const T&)>> snap;
         {
             std::lock_guard<std::mutex> lk(map->mutex);
             if (map->orphaned) return;
-            map->snapshot = map->slots;  // reuse pre-allocated buffer
+            snap = map->slots;
         }
         
         // Keep the value alive for the duration of the dispatch.
@@ -1423,7 +1424,7 @@ public:
             std::lock_guard<std::mutex> lk(valueMutex_);
             v = value_;
         }
-        for (size_t i = 0; i < map->snapshot.size(); ++i) {
+        for (size_t i = 0; i < snap.size(); ++i) {
             // `alive` is re-read under the lock before every call: a
             // watcher is allowed to disconnect itself (or another slot)
             // during this same notify(), and the slot table is only
@@ -1433,9 +1434,9 @@ public:
             {
                 std::lock_guard<std::mutex> lk(map->mutex);
                 if (i >= map->alive.size()) break;
-                live = map->alive[i] && (bool)map->snapshot[i];
+                live = map->alive[i] && (bool)snap[i];
             }
-            if (live) map->snapshot[i](v);
+            if (live) snap[i](v);
         }
     }
 };
@@ -4378,6 +4379,11 @@ WidgetKind kindId() const override { return WidgetKind::Radio; }
     // steps past the whole group, the arrow keys move inside it), so
     // WS_TABSTOP goes on the group's start radio only.
     bool IsGroupStart() const;
+    // Every radio that shares this radio's parent, in z/creation order, and
+    // the index of this radio in that list (-1 when it is not in the list).
+    // Shared by IsGroupStart and ClearSiblingsInGroup so the sibling scan
+    // is written once.
+    std::vector<Radio*> CollectGroupRadios(int& self) const;
 
     void SetChecked(bool v) {
         checked = v;
@@ -5257,9 +5263,13 @@ WidgetKind kindId() const override { return WidgetKind::ListBox; }
         if (detail::ListBoxIsMulti(hwnd)) {
             const int count = (int)::SendMessageW(hwnd, LB_GETSELCOUNT, 0, 0);
             if (count <= 0) return out;
-            out.reserve((size_t)count);
-            for (int i = 0; i < (int)items.size(); ++i) {
-                if (::SendMessageW(hwnd, LB_GETSEL, (WPARAM)i, 0) > 0) out.push_back(i);
+            // One message for the whole selected set, instead of one
+            // LB_GETSEL per model item.
+            std::vector<int> nativeRows((size_t)count);
+            const int got = (int)::SendMessageW(hwnd, LB_GETSELITEMS,
+                                                (WPARAM)count, (LPARAM)nativeRows.data());
+            for (int i = 0; i < got && i < count; ++i) {
+                if (nativeRows[(size_t)i] < (int)items.size()) out.push_back(nativeRows[(size_t)i]);
             }
             return out;
         }
@@ -5826,6 +5836,12 @@ struct ListView_ : Widget {
     // was write-only in that direction — the model said three columns,
     // the native header still showed the one from OnCreate.
     std::vector<ListViewColumn> columnsPushed_;
+    // The check flags as they were at the last check-state pass. The
+    // native check state only changes through a user tick, and the tick
+    // handler writes it into `items[].checked`, so an unchanged flag list
+    // means the native boxes already agree and the per-row state query can
+    // be skipped.
+    std::vector<bool> checkedPushed_;
     Signal<SelectEvent> onItemSelect;
     // Fires when the user ticks or unticks a row's check box.
     //
@@ -6432,6 +6448,10 @@ WidgetKind kindId() const override { return WidgetKind::ListView; }
     // the wrong row. Use SortRows() when the model has to stay in sync.
     typedef int (*SortFn)(LPARAM, LPARAM, LPARAM);
     void SortItems(SortFn cmp, LPARAM ctx = 0) {
+        // A native-only sort moves the check boxes with their rows, so the
+        // model's flags no longer line up with the native order. Forget the
+        // snapshot so the next sync re-checks every row.
+        checkedPushed_.clear();
         if (hwnd) ::SendMessageW(hwnd, LVM_SORTITEMSEX, ctx, (LPARAM)cmp);
     }
     // Sort the MODEL and the native rows together, by one column.
@@ -8484,6 +8504,17 @@ WidgetKind kindId() const override { return WidgetKind::Hotkey; }
         // OWNS the combo. The same rule as `Slider::SetValue`.
         WriteBack(bindValue, GetHotkeyText());
     }
+    // Set the combo from its raw modifier word and virtual key, for code
+    // that already holds the numbers rather than the text form.
+    void SetHotkey(WORD m, WORD v) {
+        if (m == 0 && v == 0) { SetHotkeyText(std::wstring()); return; }
+        modifiers = m;
+        vkey = v;
+        if (hwnd) ::SendMessageW(hwnd, HKM_SETHOTKEY, MAKEWORD(v, m), 0);
+        WriteBack(bindValue, GetHotkeyText());
+    }
+    // The raw virtual key, 0 when no hotkey is set.
+    [[nodiscard]] WORD GetVirtualKey() const { return vkey; }
     // The generic spelling of `SetHotkeyText` — see `Widget::SetValue`.
     using Widget::SetValue;
     void SetValue(const std::wstring& s) override { SetHotkeyText(s); }
@@ -21782,32 +21813,36 @@ inline LRESULT Radio::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, 
 // The radios are collected the same way — from the WIDGET tree (which
 // works before the window exists) and from the NATIVE children (which
 // covers a radio that is not in the widget tree).
-inline bool Radio::IsGroupStart() const {
-    std::vector<const Radio*> radios;
+inline std::vector<Radio*> Radio::CollectGroupRadios(int& self) const {
+    std::vector<Radio*> radios;
+    Application* app = detail::g_currentApp;
     if (parentWidget_) {
-        for (const auto& ch : parentWidget_->children) {
+        for (auto& ch : parentWidget_->children) {
             if (!ch) continue;
             if (!ch->kind() || wcscmp(ch->kind(), L"Radio") != 0) continue;
-            radios.push_back(static_cast<const Radio*>(ch.get()));
+            radios.push_back(static_cast<Radio*>(ch.get()));
         }
     }
     if (parentHwnd) {
-        Application* app = detail::g_currentApp;
         for (HWND ch = GetWindow(parentHwnd, GW_CHILD); ch;
              ch = GetWindow(ch, GW_HWNDNEXT)) {
             Widget* wgt = app ? app->findByHwnd(ch) : nullptr;
             if (!wgt) continue;
             if (!wgt->kind() || wcscmp(wgt->kind(), L"Radio") != 0) continue;
-            const auto* r = static_cast<const Radio*>(wgt);
+            auto* r = static_cast<Radio*>(wgt);
             if (std::find(radios.begin(), radios.end(), r) != radios.end()) continue;
             radios.push_back(r);
         }
     }
-    // Where are we in that list?
-    int self = -1;
+    self = -1;
     for (size_t i = 0; i < radios.size(); ++i) {
         if (radios[i] == this) { self = (int)i; break; }
     }
+    return radios;
+}
+inline bool Radio::IsGroupStart() const {
+    int self = -1;
+    const std::vector<Radio*> radios = CollectGroupRadios(self);
     if (self < 0) return true;   // not in any list: treat as its own start
     // Walk BACKWARDS to the group's start.
     //
@@ -21829,7 +21864,6 @@ inline bool Radio::IsGroupStart() const {
     return grpBegin == self;
 }
 inline void Radio::ClearSiblingsInGroup() {
-    Application* app = detail::g_currentApp;
     // Iterate the siblings and find the ones that are also Radio widgets.
     //
     // There are two sources, and BOTH are needed:
@@ -21874,40 +21908,14 @@ inline void Radio::ClearSiblingsInGroup() {
     // The walk is done in two passes over the same child list:
     // one backwards to find the group's start, one forwards to
     // clear the members.
-    std::vector<Radio*> radios;
-    // The widget tree — the source that works before creation.
-    if (parentWidget_) {
-        for (auto& ch : parentWidget_->children) {
-            if (!ch) continue;
-            if (!ch->kind() || wcscmp(ch->kind(), L"Radio") != 0) continue;
-            radios.push_back(static_cast<Radio*>(ch.get()));
-        }
-    }
-    // The native windows — used when the widget tree does not know
-    // about a radio (a radio added to a container that is not this
-    // widget's parent, say). The native walk also covers the case
-    // where this radio is not in the widget tree at all.
-    if (parentHwnd) {
-        for (HWND ch = GetWindow(parentHwnd, GW_CHILD); ch;
-             ch = GetWindow(ch, GW_HWNDNEXT)) {
-            Widget* wgt = app ? app->findByHwnd(ch) : nullptr;
-            if (!wgt) continue;
-            if (!wgt->kind() || wcscmp(wgt->kind(), L"Radio") != 0) continue;
-            auto* r = static_cast<Radio*>(wgt);
-            // Skip the ones the widget tree already contributed.
-            if (std::find(radios.begin(), radios.end(), r) != radios.end()) continue;
-            radios.push_back(r);
-        }
-    }
-    // Where are we in that list?
+    // The widget tree is the source that works before creation; the native
+    // windows add radios the tree does not know about. CollectGroupRadios
+    // does both walks.
     int self = -1;
-    for (size_t i = 0; i < radios.size(); ++i) {
-        if (radios[i] == this) { self = (int)i; break; }
-    }
+    const std::vector<Radio*> radios = CollectGroupRadios(self);
     if (self < 0) return;
-    // The group's START: the nearest WS_GROUP radio at or
-    // before us, or the first radio in the parent (the start
-    // of an implicit group).
+    // The group's START: the nearest WS_GROUP radio at or before us, or the
+    // first radio in the parent (the start of an implicit group).
     int grpBegin = 0;
     for (int i = self; i >= 0; --i) {
         if (radios[i]->groupStart) { grpBegin = i; break; }
@@ -22987,21 +22995,31 @@ inline void ListView_::OnSync() {
     // snapshot, so a tick the user made is not undone — the user's
     // action is already reflected in the model by the notification
     // handler, and the native state agrees with it, so nothing is pushed.
+    // The per-row state query is skipped when the flags match the last
+    // pass: the native boxes already agree with them (see checkedPushed_).
     {
-        const bool wasSuppressed = suppressSelectionNotify;
-        suppressSelectionNotify = true;
-        for (int i = 0; i < (int)items.size(); ++i) {
-            const UINT state = (UINT)::SendMessageW(hwnd, LVM_GETITEMSTATE,
-                (WPARAM)i, LVIS_STATEIMAGEMASK);
-            const int image = (int)((state & LVIS_STATEIMAGEMASK) >> 12);
-            const bool nativeChecked = (image == kStateImageChecked);
-            if (nativeChecked == items[i].checked) continue;
-            ListView_SetItemState(hwnd, i,
-                INDEXTOSTATEIMAGEMASK(items[i].checked ? kStateImageChecked
-                                                       : kStateImageUnchecked),
-                LVIS_STATEIMAGEMASK);
+        bool unchanged = (checkedPushed_.size() == items.size());
+        for (size_t i = 0; unchanged && i < items.size(); ++i)
+            if (checkedPushed_[i] != items[i].checked) unchanged = false;
+        if (!unchanged) {
+            const bool wasSuppressed = suppressSelectionNotify;
+            suppressSelectionNotify = true;
+            for (int i = 0; i < (int)items.size(); ++i) {
+                const UINT state = (UINT)::SendMessageW(hwnd, LVM_GETITEMSTATE,
+                    (WPARAM)i, LVIS_STATEIMAGEMASK);
+                const int image = (int)((state & LVIS_STATEIMAGEMASK) >> 12);
+                const bool nativeChecked = (image == kStateImageChecked);
+                if (nativeChecked == items[i].checked) continue;
+                ListView_SetItemState(hwnd, i,
+                    INDEXTOSTATEIMAGEMASK(items[i].checked ? kStateImageChecked
+                                                           : kStateImageUnchecked),
+                    LVIS_STATEIMAGEMASK);
+            }
+            suppressSelectionNotify = wasSuppressed;
+            checkedPushed_.resize(items.size());
+            for (size_t i = 0; i < items.size(); ++i)
+                checkedPushed_[i] = items[i].checked;
         }
-        suppressSelectionNotify = wasSuppressed;
     }
     // The row list is part of the model too (DESIGN.md §3.6): assigning
     // `items` directly used to leave the native rows where OnCreate put
