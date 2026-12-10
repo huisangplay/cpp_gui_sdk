@@ -41,6 +41,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     using namespace gui;
 
     Application app{ ApplicationOptions{ .density = Density::Comfortable } };
+    Observable<std::wstring> selectedDate{L"2026-12-09"};
 
     // ── Status bar (an "overlay": pinned to the bottom of the window) ──────
     auto status = std::make_unique<Statusbar>(Statusbar::Options{
@@ -56,6 +57,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     root->spacing     = 8;
     root->paddingLeft = root->paddingRight = 10;
     root->paddingTop  = root->paddingBottom = 10;
+
+    auto dateDemo = std::make_unique<HStack>();
+    dateDemo->Add(Label{Label::Options{.text = L"日期选择（点箭头展开日历）"}},
+        DateTimePicker{DateTimePicker::Options{
+            .kind_ = DateTimePicker::Kind::Date,
+            .customFormat = L"yyyy-MM-dd",
+            .bindValue = &selectedDate,
+        }},
+        Edit{Edit::Options{.readOnly = true, .bindText = &selectedDate}});
+    root->Add(std::move(dateDemo));
 
     // ---- Row 1: text-ish controls ---------------------------------------
     auto labels = std::make_unique<HStack>();
@@ -265,19 +276,67 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         statusPtr->SetPartText(0, L"Date changed");
     });
 
+    auto confirm = std::make_unique<Button>(Button::Options{.text = L"消息与确认对话框"});
+    confirm->onClick.connect([statusPtr](const ClickEvent&) {
+        HWND owner = ::GetAncestor(statusPtr->hwnd, GA_ROOT);
+        auto result = Confirm(L"是否继续操作？", owner);
+        statusPtr->SetPartText(0, result == MessageResult::Yes ? L"已确认" : L"未确认");
+        if (result == MessageResult::Yes)
+            ShowMessage({owner, L"操作结果", L"操作已确认。", MessageIcon::Information, MessageButtons::OK});
+    });
+    root->Add(std::move(confirm));
+
+    // Native dialogs through a reusable path field (open / save / folder).
+    for (auto mode : { FilePickerMode::Open, FilePickerMode::Save, FilePickerMode::Folder }) {
+        auto picker = std::make_unique<FilePicker>(FilePicker::Options{
+            .placeholder = mode == FilePickerMode::Folder ? L"选择输出目录" : L"输入路径或点击浏览…",
+            .mode = mode,
+            .dialog = FileDialogOptions{
+                .title = mode == FilePickerMode::Open ? L"打开文件" :
+                         mode == FilePickerMode::Save ? L"保存文件" : L"选择文件夹",
+                .defaultExtension = L"txt",
+                .filters = {{L"文本文件", L"*.txt"}, {L"所有文件", L"*.*"}},
+            },
+        });
+        auto* ptr = picker.get();
+        picker->onChange.connect([ptr, statusPtr](const ChangeEvent&) {
+            statusPtr->SetPartText(0, ptr->GetPath());
+        });
+        picker->onError.connect([ptr, statusPtr](const ChangeEvent&) {
+            statusPtr->SetPartText(0, Format(L"文件对话框错误：0x%08lX", (unsigned long)ptr->lastResult.error));
+        });
+        root->Add(Label{Label::Options{.text = mode == FilePickerMode::Open ? L"打开文件" :
+            mode == FilePickerMode::Save ? L"保存文件" : L"输出目录"}}, std::move(picker));
+    }
+
+    auto advanced = std::make_unique<CollapsibleGroup>(CollapsibleGroup::Options{.title = L"高级选项"});
+    advanced->Body().Add(Edit{Edit::Options{.placeholder = L"折叠后保留输入内容"}},
+                     Checkbox{Checkbox::Options{.text = L"启用高级功能"}});
+    root->Add(std::move(advanced));
     // ---- Window ------------------------------------------------------------
     Window window;
     window.title   = L"01 — Controls";
-    // The window is tall enough for every row at its NATURAL height.
-    //
-    // The content needs ~609 DIPs (rows + gaps + padding); the client area
-    // also has to give up ~20 DIPs to the status bar and ~35 DIPs to the
-    // window chrome. A too-short window makes the VStack's overflow pass
-    // squeeze EVERY row, which makes the column look subtly ragged.
-    window.size    = { 900, 700 };
-    window.content = std::move(root);
+    // Scroll the catalog so all controls retain their natural row height.
+    window.size    = { 900, 800 };
+    auto scroll = std::make_unique<ScrollView_>();
+    scroll->body = std::move(root);
+    window.content = std::move(scroll);
     window.overlays.push_back(std::move(status));
 
     window.show(app);
+    TrayIcon tray;
+    HWND host = app.windows.back()->hwnd;
+    MenuItem showItem{L"显示窗口"};
+    showItem.onClick.connect([host](const ClickEvent&) {
+        ::ShowWindow(host, SW_RESTORE); ::SetForegroundWindow(host);
+    });
+    tray.menu.push_back(std::move(showItem));
+    MenuItem exitItem{L"退出"};
+    exitItem.onClick.connect([host](const ClickEvent&) { ::PostMessageW(host, WM_CLOSE, 0, 0); });
+    tray.menu.push_back(std::move(exitItem));
+    tray.onDoubleClick.connect([host](const ClickEvent&) {
+        ::ShowWindow(host, SW_RESTORE); ::SetForegroundWindow(host);
+    });
+    if (!tray.Show(nullptr, L"GUI SDK 控件示例", host)) statusPtr->SetPartText(0, L"托盘图标创建失败");
     return app.Run();
 }

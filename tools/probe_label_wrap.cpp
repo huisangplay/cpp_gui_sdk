@@ -151,8 +151,8 @@ int main() {
 
     check(wrapLabel->prefH_ > plainLabel->prefH_,
           "the wrapping label is TALLER than the plain one");
-    check(std::abs(wrapLabel->prefH_ / detail::kTextRowHeight -
-                   std::round(wrapLabel->prefH_ / detail::kTextRowHeight)) < 0.01,
+    check(std::abs(wrapLabel->prefH_ / detail::TextRowHeightDip() -
+                   std::round(wrapLabel->prefH_ / detail::TextRowHeightDip())) < 0.01,
           "the wrapping label's height is a whole number of rows");
 
     // The caption pushed to the control must carry the breaks.
@@ -160,14 +160,14 @@ int main() {
     std::printf("wrapped caption has %d lines\n", CountLines(cap));
     check(CountLines(cap) > 1, "the native caption carries the line breaks");
     check(CountLines(cap) == (int)std::lround(wrapLabel->prefH_ /
-                                                detail::kTextRowHeight),
+                                                detail::TextRowHeightDip()),
           "the caption's line count matches the measured height");
     check(NativeCaption(plainLabel->hwnd) == longText,
           "the plain label still gets the raw text");
 
     // The rows the height claims must be the rows the text needs.
     const int needLines = detail::WrappedLineCount(longText, 200.0);
-    check(std::lround(wrapLabel->prefH_ / detail::kTextRowHeight) == needLines,
+    check(std::lround(wrapLabel->prefH_ / detail::TextRowHeightDip()) == needLines,
           "the measured height equals the breaker's line count");
 
     // ---- 4. Re-wrapping at a different width ------------------------------
@@ -178,7 +178,7 @@ int main() {
     std::printf("after width 400: prefH_=%.1f\n", wrapLabel->prefH_);
     check(wrapLabel->prefH_ < plainLabel->prefH_ * 4,
           "a wider label is shorter (it needs fewer lines)");
-    check(std::lround(wrapLabel->prefH_ / detail::kTextRowHeight) ==
+    check(std::lround(wrapLabel->prefH_ / detail::TextRowHeightDip()) ==
               detail::WrappedLineCount(longText, 400.0),
           "the new height matches the new break");
 

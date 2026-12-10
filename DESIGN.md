@@ -878,6 +878,24 @@ measure 和 arrange **共用同一个 sizer**（`detail::GridSizer::Resolve`）�
 并且在分配前先扣掉 `spacingX`/`spacingY` 的间隙预算、最后按比例 clamp。
 两个 pass 不可能得出互相矛盾的结论。
 
+轨道的分配顺序**行列完全对称**，而且这个顺序是有讲究的：
+
+1. `Fixed` 轨道先按字面值分配；总和超出可用空间时**按比例缩放**；
+2. `Percent` 轨道拿 `Fixed` 之后**剩下的**空间；
+3. `Auto` / `Fill` 轨道瓜分再剩下的空间（`Fill` 按乘数加权，
+   `Auto` 只吃自己的内容高度）。
+
+这个顺序以前在**行**这一侧是错的：
+
+| 问题 | 后果 |
+|---|---|
+| 行侧的 `Fixed` 判断写成了 `!= GridUnit::Fixed` | 被缩放的是 **Auto/Fill 行**，钉死的行反而纹丝不动——内容被压扁，固定轨道不固定 |
+| 行侧**根本没有** `Percent` 分支 | `Percent` 行的轨道停在 0，整行不可见，而且**不报任何错**（列侧是支持的） |
+| 缩放后用 `totalFixed -= 缩放后的值` 维护合计 | 合计变成了一个既不是原值也不是缩放值的数，「还剩多少空间」由此算错，`Fill` 轨道拿到了多余高度。列侧有同样的毛病 |
+
+缩放后的合计现在用**缩放后的总和替换**（而不是减掉），行列两侧一致。
+`Percent` 行则按列侧完全相同的算法实现，轨道不再被静默丢弃。
+
 `Grid` 的 measure 和 arrange **还共用同一次单元格解析**
 （`detail::ResolveGridCells`）：调用方给的 `(col, row, colSpan, rowSpan)`
 先被解析成「这个控件实际占了哪几个格子」，两个 pass 再拿同一份答案。
@@ -901,7 +919,6 @@ arrange，于是保留 2×2 的默认矩形——不可见、点不到，而和�
 `Grid` 的 measure 和 arrange **还共用同一份子控件测量结果**
 （`detail::ChildSizeCache`，见 §4.8.1）。两个 pass 都只测一次子控件，
 然后用**同一批数字**给轨道（track）分配尺寸。
-
 这一点特别重要，因为以前两个 pass 用的是**两个不同的数**：
 
 | pass | 种子来源 | 后果 |
@@ -922,6 +939,43 @@ arrange，于是保留 2×2 的默认矩形——不可见、点不到，而和�
 容器 chrome 的度量值（GroupBox inset、TabControl body rect 等）是
 `detail::` 里的**单一常量**，measure / arrange / `layoutRoot` 三处读同一个值，
 不会各自漂移。
+
+### 4.2.0.5 行高与同类控件的一致性
+
+同一行里的控件要**一样高**，否则这一行看起来是参差不齐的。这条规则以前
+是**三套互不相干的数字**：
+
+| 控件 | 曾经的行高 |
+|---|---|
+| `Label` / `Checkbox` / `Radio` | 固定 `20.0`（`detail::kTextRowHeight`） |
+| `Edit` / `ComboBox_` | `rowHeight - 2.0` |
+| `Hotkey` / `DateTimePicker` / `IpAddress_` | 固定 `22.0` |
+
+所以密度设置（Compact / Comfortable / Spacious）只对**一部分**控件生效，
+其余的纹丝不动；而且同一行里 Label（20）和 Edit（22）的高度本身就不一样。
+
+现在行高只有**两个**具名来源，都**跟随密度**：
+
+| 来源 | 值 | 用它的控件 |
+|---|---|---|
+| `detail::TextRowHeightDip()` | `rowHeight - 4` | `Label` / `Checkbox` / `Radio` |
+| `detail::FieldRowHeightDip()` | `rowHeight - 2` | `Edit` / `ComboBox_` / `Hotkey` / `DateTimePicker` / `IpAddress_` |
+
+字段行比文字行**矮 2 DIP 是故意的**：原生 edit 控件画的 3D 边框会比它的
+文字上下各多出一两个像素，把这点余量给它，行才显得齐，而不是输入框从
+行里戳出来。
+
+同类的控件也共用同一个尺寸规则，不再各写各的：
+
+| 家族 | 规则 | 具名常量 |
+|---|---|---|
+| 列表（`ListBox_` / `ListView_` / `TreeView_`） | 高度是列表宽度的比例 | `detail::kListHeightRatio` / `kListBoxWidthRatio` |
+| 条状控件（`Slider` / `Progress` / `Scrollbar_`） | 厚度 + 长度，方向决定哪个是哪个 | `detail::kBarThicknessDip` / `kBarLengthRatio` |
+| 覆盖层（`Toolbar_` / `Statusbar_` / `Rebar_` / `Pager_`） | 最小宽度 | `detail::kOverlayMinWidth` |
+
+`TreeView_` 的测量以前会被**无条件裁剪**到被提供的盒子，而 `ListView_` /
+`ListBox_` 不会——同一族的三个控件对同一个 `listWidth` 有三种规则。现在
+三者一致：测量值就是控件的自然尺寸，不裁剪。
 
 ### 4.2.1 同行控件的基线对齐
 
@@ -2661,6 +2715,67 @@ SDK 原来传的是 `(LPARAM)&rows`——一个 4 字节的 `int`。控件于是
 
 凡是 `lParam` 是「指向某个结构」的消息，传之前先确认结构的大小和字段。
 
+### 14.0 选区读取需要完整偏移与明确范围
+
+`EM_GETSELTEXT` **没有长度参数**。它按控件**当前**的选区长度写入，外加
+一个结尾 NUL。调用方给的缓冲区必须装得下——但「装得下」这件事只能由
+**一次**读取来保证。
+
+SDK 原来分**两次**读选区：
+
+```cpp
+int n = GetSelEnd() - GetSelStart();   // 两次 EM_GETSEL
+s.resize(n + 1, L'\0');
+SendMessageW(hwnd, EM_GETSELTEXT, 0, (LPARAM)s.data());
+```
+
+两次读取之间，选区可能变了（某个消息处理器跑了、文本被替换）。选区一变
+大，`EM_GETSELTEXT` 写入的长度就超过缓冲区——**堆溢出**。
+
+修法是一次 `EM_GETSEL` 通过指针输出读取两个完整的 32 位端点。
+返回值中的打包偏移只有 16 位，不能用于长文本；转成 `short` 还会让
+32768 以上的偏移变成负数。
+
+RichEdit 使用 `EM_GETTEXTRANGE` 读取明确的 `[start, end)` 范围，避免后续
+选区变化扩大写入范围。普通 EDIT 不支持 `EM_GETSELTEXT`，应使用带缓冲区
+长度的 `GetWindowTextW` 读取文本，再截取选区。
+
+> 一次选区快照本身不能保证随后无长度限制的写入安全；应使用有明确范围
+> 或缓冲区容量的读取接口。
+
+### 14.1 wParam / lParam 装反了
+
+消息的参数位置写反，不会崩溃，也不会报错——控件只是**读了另一个值**，
+然后按那个值行事。这类错误的症状永远是「设置没生效」。
+
+SDK 里有两个现成的例子：
+
+```cpp
+// Slider 的选区端点。
+// TBM_SETSELSTART / TBM_SETSELEND 的 wParam 是重绘标志，
+// lParam 才是选区位置。
+void SetSelStart(int s) { SendMessageW(hwnd, TBM_SETSELSTART, TRUE, (LPARAM)s); }
+void SetSelEnd(int e)   { SendMessageW(hwnd, TBM_SETSELEND, TRUE, (LPARAM)e); }
+```
+
+`TBM_SETBUDDY` 的 `wParam` 是方向标志，`lParam` 是窗口句柄。
+将两者对调会导致附属窗口关联失败。应通过 `TBM_GETBUDDY` 和
+`TBM_GETSELSTART/END` 从真实控件读回验证，避免仅检查封装代码。
+
+```cpp
+// Slider 的提示气泡方向。
+// 枚举值必须就是 commctrl.h 里的 TBTS_*：
+//   TBTS_TOP=0  TBTS_LEFT=1  TBTS_BOTTOM=2  TBTS_RIGHT=3
+enum class TipSide { Top = 0, Left = 1, Bottom = 2, Right = 3 };
+```
+
+枚举值以前按**另一套顺序**写的，于是**每一个**都指向了错误的方向：
+`Top` 实际是 `LEFT`，`Left` 实际是 `RIGHT`。写枚举时直接照抄头文件的
+常量顺序，比自己挑一套数字安全。
+
+> 自检方法：把枚举值和头文件的常量一一对照；凡是值不等于 0 的枚举，
+> 都要问一句「这个 1 是哪来的」。
+
 
 ## 15. 「读回来再比」必须读到全
 
@@ -4134,8 +4249,8 @@ const bool needEnabled = (isEnabled != enabled);
 
 | | 行数 | 字节 |
 |---|---|---|
-| `gui.hpp` | 24 686 | 1 215 185 |
-| `gui_min.hpp` | 10 990 | 440 112 |
+| `gui.hpp` | 28 182 | 1 385 857 |
+| `gui_min.hpp` | 12 518 | 503 623 |
 
 **剥离器必须做词法分析，不能做模式匹配**。这是整个设计的关键：
 

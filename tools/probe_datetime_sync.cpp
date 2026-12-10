@@ -71,6 +71,14 @@ int main() {
     for (int i = 0; i < 3; ++i) app.syncAll(*app.windows.front());
     check(emitted == 0, "repeated sync passes do not emit onChange");
 
+    // Empty custom format must restore the native locale/default format,
+    // not blank the control as an empty DTM_SETFORMAT string would.
+    picker->SetFormat(L"yyyy-MM-dd");
+    picker->SetFormat(L"");
+    wchar_t displayed[128]{};
+    ::GetWindowTextW(picker->hwnd, displayed, 128);
+    check(displayed[0] != 0, "empty SetFormat restores a visible default date");
+
     // ---- 2. Clear() must survive the next sync pass ---------------------
     picker->Clear();
     check(picker->IsNull(), "Clear() makes the control report GDT_NONE");

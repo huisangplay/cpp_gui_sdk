@@ -1,4 +1,4 @@
-﻿// gui.hpp — header-only modern C++ Win32 GUI SDK.
+// gui.hpp — header-only modern C++ Win32 GUI SDK.
 //
 // A single header containing both the public API and its implementation.
 //
@@ -106,6 +106,8 @@
 #endif
 #include <richedit.h>
 #include <shellapi.h>
+#include <shobjidl.h>
+#include <shlobj.h>
 #include <uxtheme.h>
 #include <shlwapi.h>
 // GDI+ for DPI-aware Image rendering (supports PNG/JPEG/BMP with scaling)
@@ -131,6 +133,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -189,15 +192,18 @@ enum class StockIcon { None, Info, Warning, Error, App, Question, Search, Print,
 // string comparison. The correspondence between kind() and kindId() is:
 //   L"Group" => WidgetKind::GroupBox, L"Tab" => WidgetKind::TabControl, etc.
 //
-// This replaces ~35 wcscmp() sites in layout and creation hot paths.
+// Every widget that overrides kind() overrides kindId() too, so the two
+// cannot disagree. The type dispatch in the layout and creation hot paths
+// uses kindId() — a switch on a byte, not a string comparison.
 enum class WidgetKind : uint8_t {
     Unknown = 0,
-    GroupBox, VStack, HStack, FlexGrid, Grid,
+    GroupBox, VStack, HStack, Grid,
     Button, Label, Edit, RichEdit, Checkbox, Radio,
     ListBox, ComboBox, ListView, TreeView,
     TabControl, ScrollView, Rebar, Pager,
     Statusbar, Toolbar, MenuBar,
     Hotkey, DateTimePicker, IpAddress, MonthCalendar, Progress, Slider, Scrollbar,
+    Image, Animate, SplitterHandle,
 };
 
 // ───────────────────── options & density ─────────────────────
@@ -251,7 +257,7 @@ struct WidgetOptions {
     // `flexGrow` is the X axis, `flexGrowY` the Y axis.
     double flexGrow  = 0.0;
     double flexGrowY = 0.0;
-    std::wstring tooltip;
+    std::wstring tooltip = {};
     // Accept files dropped from Explorer (WM_DROPFILES).
     bool acceptFiles = false;
     // Interpret fixedWidth / fixedHeight as raw physical pixels instead of
@@ -270,7 +276,7 @@ enum class Density { Compact, Comfortable, Spacious };
 
 struct DensityMetrics {
     double spacing    = 8;    // gap between siblings
-    double padding    = 10;   // container inset
+    double padding    = 16;   // window content inset
     double rowHeight  = 24;   // default height of a button-like control
     double fieldWidth = 180;  // default width of a text input
     double listWidth  = 200;  // default width of a list / tree
@@ -280,10 +286,10 @@ struct DensityMetrics {
 
 inline DensityMetrics MetricsFor(Density d) {
     switch (d) {
-        case Density::Compact:    return { 6,  6, 22, 160, 180, 12, 70 };
-        case Density::Spacious:   return { 12, 16, 28, 220, 240, 20, 90 };
+        case Density::Compact:    return { 6, 12, 22, 160, 180, 12, 70 };
+        case Density::Spacious:   return { 12, 24, 28, 220, 240, 20, 90 };
         case Density::Comfortable:
-        default:                   return { 8, 10, 24, 180, 200, 16, 75 };
+        default:                   return { 8, 16, 24, 180, 200, 16, 75 };
     }
 }
 
@@ -295,9 +301,8 @@ inline constexpr double kInherit = -1.0;
 // A negative value means "use the application's density metric"; a
 // non-negative value is taken literally (so 0 really does mean "no gap").
 //
-// The widgets' own fields default to 0, so a layout that never mentions
-// spacing is unaffected by the density system. Opting in is explicit:
-// `stack.spacing = gui::kInherit;`.
+// Stack/Grid gaps inherit density by default. Nested container padding stays
+// zero; Window applies the outer inset once. Explicit zero removes a gap.
 inline double ResolveMetric(double value, double densityDefault) {
     return value < 0 ? densityDefault : value;
 }
@@ -604,6 +609,42 @@ namespace detail {
         return true;
     }
 
+    // Common head/tail of the native list and the model, for the
+    // in-place splice both ComboBox_::OnSync and ListBox_::OnSync run.
+    // `getText(row)` returns the native row's text (`std::optional` or a
+    // plain string). One scan determines both "unchanged" (head+tail
+    // cover the whole model at the same count) and the splice bounds,
+    // instead of a full `same` pass followed by head/tail passes that
+    // re-read the same rows.
+    template <class TextFn>
+    inline void NativeListDiff(TextFn getText, LRESULT nativeCount,
+                               const std::vector<std::wstring>& model,
+                               size_t& head, size_t& tail) {
+        head = 0;
+        while (head < model.size() && (LRESULT)head < nativeCount) {
+            const auto t = getText((LRESULT)head);
+            if (!t || *t != model[head]) break;
+            ++head;
+        }
+        tail = 0;
+        while (tail < model.size() - head &&
+               tail < (size_t)std::max<LRESULT>(0, nativeCount) - head) {
+            const size_t mi = model.size() - 1 - tail;
+            const LRESULT ni = nativeCount - 1 - (LRESULT)tail;
+            const auto t = getText(ni);
+            if (!t || *t != model[mi]) break;
+            ++tail;
+        }
+    }
+    template <class TextFn>
+    inline bool NativeListDiffIsSame(TextFn getText, LRESULT nativeCount,
+                                     const std::vector<std::wstring>& model,
+                                     size_t& head, size_t& tail) {
+        NativeListDiff(getText, nativeCount, model, head, tail);
+        return nativeCount >= 0 && (size_t)nativeCount == model.size() &&
+               head + tail >= model.size();
+    }
+
     // Put the CARET (the current item) of a list box on `index`.
     //
     // A multi-select list box IGNORES LB_SETCURSEL: the message FAILS
@@ -802,6 +843,8 @@ namespace detail {
     // the last one relayouts.
     inline int  g_batchDepth   = 0;
     inline Widget* g_batchParent = nullptr;
+    inline Widget* g_batchRelayout = nullptr;
+    inline void FlushBatchRelayout(Widget* w);
 
     inline void BeginBatch() { ++g_batchDepth; }
     inline void EndBatch() {
@@ -809,7 +852,10 @@ namespace detail {
         if (--g_batchDepth > 0) return;
         Widget* p = g_batchParent;
         g_batchParent = nullptr;
+        Widget* w = g_batchRelayout;
+        g_batchRelayout = nullptr;
         if (p) OnChildrenAdded(p);
+        else if (w) FlushBatchRelayout(w);
     }
 }
 
@@ -1127,7 +1173,11 @@ public:
         // `alive` read in the notify loop) can take it.
         mutable std::mutex mutex;
         std::vector<std::function<void(const T&)>> slots;
-        std::vector<bool> alive;
+        // vector<char>, NOT vector<bool>: the specialization's proxy
+        // references are neither addressable nor thread-safe per element,
+        // and this table is read/written under its mutex from several
+        // threads (notify / disconnect / ~Binding).
+        std::vector<char> alive;
         bool orphaned = false;
         // Is this table still usable?
         //
@@ -1844,7 +1894,7 @@ struct Widget {
     // the full invalidate.
     bool sizeChanged_ = false;
     bool enabled = true;
-    std::wstring tooltip;
+    std::wstring tooltip = {};
     int cursor = 0;  // OCR_* res index, e.g. IDC_HAND=32649; 0=default
     // Per-widget drop target via Shell file drop (WM_DROPFILES).
     // Common use: ListBox / ListView / Edit drag a file from Explorer in.
@@ -2190,6 +2240,30 @@ struct Widget {
         applyDefaultGrow(0, 0);
         prefW_ = fixedWidthDip()  > 0 ? fixedWidthDip()  : defW;
         prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : defH;
+        minW_ = prefW_;
+        minH_ = prefH_;
+        return { prefW_, prefH_ };
+    }
+
+    // Measure a BAR-shaped control — a slider, a progress bar, a scroll
+    // bar. They all have the same shape: a THICKNESS (across the short
+    // axis) and a LENGTH (along the long one), and the orientation
+    // decides which is which.
+    //
+    // The three controls each spelled this out, with their own thickness
+    // and their own length, so the bars did not agree on how thick they
+    // were: a scroll bar was 18 DIPs across, a progress bar 18 and a
+    // slider 32. The thickness is now one value for all of them, and the
+    // length follows the density.
+    //
+    // `thick` is the width across the short axis; `len` is the length
+    // along the long one.
+    Size measureBar(bool vertical, double thick, double len) {
+        applyDefaultGrow(0, 0);
+        if (vertical) { prefW_ = thick; prefH_ = len; }
+        else          { prefW_ = len; prefH_ = thick; }
+        if (fixedWidthDip()  > 0) prefW_ = fixedWidthDip();
+        if (fixedHeightDip() > 0) prefH_ = fixedHeightDip();
         minW_ = prefW_;
         minH_ = prefH_;
         return { prefW_, prefH_ };
@@ -2704,9 +2778,14 @@ struct Widget {
     // silently drops the `visible` flag.
     void SyncPosAndEnable();
 
-    // Pushes this widget's own `visible` flag onto its native window,
-    // through the `visibleApplied_` cache. Split out of SyncPosAndEnable so
-    // composites that place their OWN host window still honour `visible`.
+    // Shared by native controls, tab pages and hosts without their own HWND.
+    // Hidden layout ancestors suppress descendants without changing their flags.
+    bool IsEffectivelyVisible() const {
+        for (auto* widget = this; widget; widget = widget->parentWidget_)
+            if (!widget->visible) return false;
+        return true;
+    }
+    // Apply effective visibility, comparing against the native style word.
     void SyncOwnVisibility();
 
     // Pushes this widget's own `acceptFiles` flag onto its native window,
@@ -2915,7 +2994,7 @@ namespace detail {
     // through inheritance would break `VStack::Options{ .spacing = 4 }` for
     // every existing caller.
     struct StackOptions {
-        double spacing = 0;
+        double spacing = kInherit;
         double paddingLeft = 0;
         double paddingTop = 0;
         double paddingRight = 0;
@@ -3047,7 +3126,7 @@ struct VStack : Widget {
     struct Options {
         using WidgetType = VStack;
         WidgetOptions common{};
-        double spacing = 0;
+        double spacing = kInherit;
         double paddingLeft = 0;
         double paddingTop = 0;
         double paddingRight = 0;
@@ -3063,7 +3142,7 @@ struct VStack : Widget {
             o.paddingRight, o.paddingBottom, o.align });
     }
 
-    double spacing = 0;
+    double spacing = kInherit;
     double paddingLeft = 0, paddingTop = 0, paddingRight = 0, paddingBottom = 0;
     Align  align = Align::Stretch;
     // The child sizes measured in the MEASURE pass, reused by the ARRANGE
@@ -3082,19 +3161,15 @@ struct HStack : Widget {
     struct Options {
         using WidgetType = HStack;
         WidgetOptions common{};
-        double spacing = 0;
+        double spacing = kInherit;
         double paddingLeft = 0;
         double paddingTop = 0;
         double paddingRight = 0;
         double paddingBottom = 0;
         Align align = Align::Stretch;
         bool wrap = false;
-        // Must match the `wrapSpacing` default on the widget itself (8).
-        // The two used to disagree — this said 0 while the field said 8 —
-        // so `HStack{ Options{} }` came out with a zero gap between
-        // wrapped rows while a default-constructed `HStack` had an 8 DIP
-        // one. "Not specified" has to mean the same thing either way.
-        double wrapSpacing = 8;
+        // Match the widget default: inherit the density's row gap.
+        double wrapSpacing = kInherit;
     };
 
     HStack() = default;
@@ -3107,14 +3182,14 @@ struct HStack : Widget {
         wrapSpacing = o.wrapSpacing;
     }
 
-    double spacing = 0;
+    double spacing = kInherit;
     double paddingLeft = 0, paddingTop = 0, paddingRight = 0, paddingBottom = 0;
     Align  align = Align::Stretch;
     // Flex-wrap support (CSS Flexbox). When wrap=true, children
     // that overflow the available width are wrapped to the next "line".
     // The wrapSpacing field controls the gap between wrapped lines.
     bool  wrap = false;
-    double wrapSpacing = 8;   // gap between wrapped rows
+    double wrapSpacing = kInherit;   // gap between wrapped rows
     // The child sizes measured in the MEASURE pass, reused by the ARRANGE
     // pass so a child is not measured twice against two different available
     // sizes. See detail::ChildSizeCache.
@@ -3195,8 +3270,8 @@ struct Grid : Widget {
         WidgetOptions common{};
         std::vector<GridLength> columns = {};
         std::vector<GridLength> rows = {};
-        double spacingX = 0;
-        double spacingY = 0;
+        double spacingX = kInherit;
+        double spacingY = kInherit;
         double paddingLeft = 0;
         double paddingTop = 0;
         double paddingRight = 0;
@@ -3220,8 +3295,22 @@ struct Grid : Widget {
     // An empty columns/rows vector means "1 auto column/row".
     std::vector<GridLength> columns;
     std::vector<GridLength> rows;
-    double spacingX = 0, spacingY = 0;   // gap between cells
+    double spacingX = kInherit, spacingY = kInherit;   // gap between cells
     double paddingLeft = 0, paddingTop = 0, paddingRight = 0, paddingBottom = 0;
+
+    // One gap for both axes.
+    //
+    // The VStack and the HStack take a single `spacing`, so a caller who
+    // wants the same gap in both directions had to write the same number
+    // twice. Setting this sets BOTH axes — which is what the density's
+    // own gap does — so the three containers can be given the same
+    // spacing in one line.
+    //
+    // It is a plain setter, not a field: a field would have to be kept in
+    // sync with the two axis fields, and the two would disagree the moment
+    // a caller assigned one of them directly.
+    void SetSpacing(double s) { spacingX = s; spacingY = s; }
+    double GetSpacing() const { return spacingX == spacingY ? spacingX : 0.0; }
 
     // Grid attaches a per-child layout hint to each widget via an intrusive
     // map. Call grid.attach(child, col, row, colSpan=1, rowSpan=1) after
@@ -3721,24 +3810,41 @@ struct TextEditBase : Widget {
     // end at the same position.
     void SelectNone() { if (hwnd) { int n = ::GetWindowTextLengthW(hwnd); ::SendMessageW(hwnd, EM_SETSEL, (WPARAM)n, (LPARAM)n); } }
     void Select(int start, int end) { if (hwnd) ::SendMessageW(hwnd, EM_SETSEL, start, end); }
-    // The selection offsets.
-    //
-    // EM_GETSEL packs the two offsets into the LRESULT as two 16-bit
-    // values. LOWORD/HIWORD read them as UNSIGNED, so an offset of -1
-    // (Win32's "no selection" marker) would come back as 65535. The
-    // casts to (short) put the sign back, so callers get the same numbers
-    // they passed to Select().
-    int GetSelStart() const { return (int)(short)LOWORD(hwnd ? ::SendMessageW(hwnd, EM_GETSEL, 0, 0) : 0); }
-    int GetSelEnd()   const { return (int)(short)HIWORD(hwnd ? ::SendMessageW(hwnd, EM_GETSEL, 0, 0) : 0); }
+    // Pointer outputs preserve offsets beyond the packed 16-bit result.
+    // One EM_GETSEL serves both ends; GetSelStart/GetSelEnd used to
+    // each send it (and FindNext then paid a second round trip).
+    std::pair<int, int> GetSelRange() const {
+        DWORD start = 0, end = 0;
+        if (hwnd) ::SendMessageW(hwnd, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+        return { (int)start, (int)end };
+    }
+    int GetSelStart() const { return GetSelRange().first; }
+    int GetSelEnd() const { return GetSelRange().second; }
     void ReplaceSelection(const std::wstring& s) { if (hwnd) ::SendMessageW(hwnd, EM_REPLACESEL, TRUE, (LPARAM)s.c_str()); }
 
-    // ── selected text (EM_GETSELTEXT) ──
+    // Read a bounded range; ordinary EDIT does not support EM_GETSELTEXT.
     std::wstring GetSelectedText() const {
-        std::wstring s; if (!hwnd) return s;
-        int n = GetSelEnd() - GetSelStart(); if (n <= 0) return s;
-        s.resize(n + 1, L'\0');
-        ::SendMessageW(hwnd, EM_GETSELTEXT, 0, (LPARAM)s.data());
-        s.pop_back(); return s;
+        if (!hwnd) return {};
+        const auto [selStart, selEnd] = GetSelRange();
+        DWORD start = (DWORD)selStart, end = (DWORD)selEnd;
+        if (end <= start) return {};
+        wchar_t cls[64]{};
+        ::GetClassNameW(hwnd, cls, 64);
+        if (_wcsicmp(cls, L"EDIT") != 0) {
+            std::wstring s((size_t)(end - start) + 1, L'\0');
+            TEXTRANGEW range{};
+            range.chrg.cpMin = (LONG)start;
+            range.chrg.cpMax = (LONG)end;
+            range.lpstrText = s.data();
+            const LRESULT copied = ::SendMessageW(hwnd, EM_GETTEXTRANGE, 0, (LPARAM)&range);
+            s.resize(copied > 0 ? std::min((size_t)copied, s.size() - 1) : 0);
+            return s;
+        }
+        // Plain EDIT has no EM_GETTEXTRANGE; read the whole caption via
+        // the shared length-first helper and slice the range out of it.
+        const std::wstring s = detail::WindowCaption(hwnd);
+        if (start >= s.size()) return {};
+        return s.substr(start, std::min((size_t)end, s.size()) - start);
     }
     void HideSelection(bool hide) { if (hwnd) ::SendMessageW(hwnd, EM_HIDESELECTION, hide ? TRUE : FALSE, 1); }
 
@@ -3757,7 +3863,7 @@ struct TextEditBase : Widget {
         return { (int)ft.chrgText.cpMin, (int)(ft.chrgText.cpMax - ft.chrgText.cpMin) };
     }
     int FindNext(const std::wstring& s, bool matchCase = false) {
-        int from = GetSelEnd(); if (from <= 0) from = 0;
+        int from = GetSelRange().second; if (from <= 0) from = 0;
         return Find(s, matchCase, from).pos;
     }
 
@@ -3945,6 +4051,315 @@ WidgetKind kindId() const override { return WidgetKind::Edit; }
         return static_cast<Edit&>(Widget::bind<std::wstring>(obs,
             [self = selfPtr()](const std::wstring& s) { static_cast<Edit*>(*self)->SetText(s); }));
     }
+};
+
+// Native filesystem dialogs. Call on the UI thread; cancellation is not failure.
+enum class FileDialogStatus { Accepted, Cancelled, Error };
+struct FileFilter {
+    std::wstring name;
+    std::wstring pattern; // e.g. L"*.png;*.jpg"
+};
+struct FileDialogOptions {
+    HWND owner = nullptr;
+    std::wstring title = {};
+    std::wstring initialDirectory = {};
+    std::wstring fileName = {};
+    std::wstring defaultExtension = {}; // without the leading dot
+    std::vector<FileFilter> filters = {};
+};
+struct FileDialogResult {
+    FileDialogStatus status = FileDialogStatus::Error;
+    HRESULT error = E_FAIL;
+    std::vector<std::wstring> paths;
+    bool accepted() const { return status == FileDialogStatus::Accepted; }
+};
+namespace detail {
+inline FileDialogResult ShowFileDialog(const FileDialogOptions& o, bool save, bool folders, bool multiple) {
+    FileDialogResult result;
+    const HRESULT init = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(init)) { result.error = init; return result; }
+    struct Apartment { ~Apartment() { ::CoUninitialize(); } } apartment;
+    IFileDialog* dialog = nullptr;
+    HRESULT hr = ::CoCreateInstance(save ? CLSID_FileSaveDialog : CLSID_FileOpenDialog,
+        nullptr, CLSCTX_INPROC_SERVER, IID_IFileDialog, (void**)&dialog);
+    if (FAILED(hr)) { result.error = hr; return result; }
+    struct ReleaseDialog { IFileDialog* p; ~ReleaseDialog() { p->Release(); } } release{dialog};
+    FILEOPENDIALOGOPTIONS flags = 0;
+    hr = dialog->GetOptions(&flags);
+    flags |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST;
+    if (save) flags |= FOS_OVERWRITEPROMPT;
+    else if (!folders) flags |= FOS_FILEMUSTEXIST;
+    if (folders) flags |= FOS_PICKFOLDERS;
+    if (multiple) flags |= FOS_ALLOWMULTISELECT;
+    if (SUCCEEDED(hr)) hr = dialog->SetOptions(flags);
+    if (SUCCEEDED(hr) && !o.title.empty()) hr = dialog->SetTitle(o.title.c_str());
+    if (SUCCEEDED(hr) && !o.fileName.empty()) hr = dialog->SetFileName(o.fileName.c_str());
+    if (SUCCEEDED(hr) && !o.defaultExtension.empty()) hr = dialog->SetDefaultExtension(o.defaultExtension.c_str());
+    std::vector<COMDLG_FILTERSPEC> filters;
+    for (const auto& f : o.filters) filters.push_back({f.name.c_str(), f.pattern.c_str()});
+    if (SUCCEEDED(hr) && !folders && !filters.empty())
+        hr = dialog->SetFileTypes((UINT)filters.size(), filters.data());
+    if (SUCCEEDED(hr) && !o.initialDirectory.empty()) {
+        IShellItem* folder = nullptr;
+        hr = ::SHCreateItemFromParsingName(o.initialDirectory.c_str(), nullptr, IID_IShellItem, (void**)&folder);
+        if (SUCCEEDED(hr)) { hr = dialog->SetFolder(folder); folder->Release(); }
+    }
+    if (SUCCEEDED(hr)) hr = dialog->Show(o.owner);
+    if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+        result.status = FileDialogStatus::Cancelled; result.error = hr; return result;
+    }
+    auto append = [&result](IShellItem* item) {
+        PWSTR path = nullptr;
+        HRESULT got = item->GetDisplayName(SIGDN_FILESYSPATH, &path);
+        if (SUCCEEDED(got)) { result.paths.emplace_back(path); ::CoTaskMemFree(path); }
+        return got;
+    };
+    if (SUCCEEDED(hr) && multiple) {
+        IFileOpenDialog* open = nullptr;
+        hr = dialog->QueryInterface(IID_IFileOpenDialog, (void**)&open);
+        if (SUCCEEDED(hr)) {
+            IShellItemArray* items = nullptr;
+            hr = open->GetResults(&items);
+            if (SUCCEEDED(hr)) {
+                DWORD count = 0;
+                hr = items->GetCount(&count);
+                for (DWORD i = 0; SUCCEEDED(hr) && i < count; ++i) {
+                    IShellItem* item = nullptr;
+                    hr = items->GetItemAt(i, &item);
+                    if (SUCCEEDED(hr)) { hr = append(item); item->Release(); }
+                }
+                items->Release();
+            }
+            open->Release();
+        }
+    } else if (SUCCEEDED(hr)) {
+        IShellItem* item = nullptr;
+        hr = dialog->GetResult(&item);
+        if (SUCCEEDED(hr)) { hr = append(item); item->Release(); }
+    }
+    if (SUCCEEDED(hr) && result.paths.empty()) hr = E_FAIL;
+    result.error = hr;
+    if (SUCCEEDED(hr)) result.status = FileDialogStatus::Accepted;
+    else result.paths.clear();
+    return result;
+}
+} // namespace detail
+inline FileDialogResult OpenFile(const FileDialogOptions& o = {}) { return detail::ShowFileDialog(o, false, false, false); }
+inline FileDialogResult OpenFiles(const FileDialogOptions& o = {}) { return detail::ShowFileDialog(o, false, false, true); }
+inline FileDialogResult SaveFile(const FileDialogOptions& o = {}) { return detail::ShowFileDialog(o, true, false, false); }
+inline FileDialogResult SelectFolder(const FileDialogOptions& o = {}) { return detail::ShowFileDialog(o, false, true, false); }
+
+enum class FilePickerMode { Open, Save, Folder };
+// A composite HStack: it uses the same Edit/Button sizing and native tab order.
+struct FilePicker : HStack {
+    struct Options {
+        using WidgetType = FilePicker;
+        WidgetOptions common{};
+        std::wstring path = {};
+        std::wstring placeholder = {};
+        std::wstring buttonText = L"浏览…";
+        FilePickerMode mode = FilePickerMode::Open;
+        FileDialogOptions dialog{};
+        bool readOnly = false;
+        Observable<std::wstring>* bindPath = nullptr;
+    };
+    FilePickerMode mode = FilePickerMode::Open;
+    FileDialogOptions dialog;
+    Signal<ChangeEvent> onChange;
+    Signal<ChangeEvent> onError;
+    FileDialogResult lastResult;
+    FilePicker() : FilePicker(Options{}) {}
+    explicit FilePicker(const Options& o) : mode(o.mode), dialog(o.dialog) {
+        applyCommon(o.common);
+        spacing = kInherit;
+        align = Align::Center;
+        auto edit = std::make_unique<Edit>();
+        edit->text = o.path;
+        edit->placeholder = o.placeholder;
+        edit->readOnly = o.readOnly;
+        edit->expandWidth = true;
+        auto button = std::make_unique<Button>();
+        button->text = o.buttonText;
+        // Resolve through selfPtr so moving a value widget preserves callbacks.
+        auto self = selfPtr();
+        edit->onChange.connect([self](const ChangeEvent&) {
+            auto* picker = static_cast<FilePicker*>(*self);
+            if (picker) { ChangeEvent ev{picker}; picker->onChange.emit(ev); }
+        });
+        button->onClick.connect([self](const ClickEvent&) {
+            auto* picker = static_cast<FilePicker*>(*self);
+            if (picker) picker->Browse();
+        });
+        Add(std::move(edit), std::move(button));
+        if (o.bindPath) bind(o.bindPath);
+    }
+    Edit& PathEdit() { return static_cast<Edit&>(*children[0]); }
+    const std::wstring& GetPath() const { return static_cast<const Edit&>(*children[0]).text; }
+    void SetPath(const std::wstring& path) { PathEdit().SetText(path); }
+    using Widget::SetValue;
+    void SetValue(const std::wstring& path) override { SetPath(path); }
+    [[nodiscard]] std::wstring GetValueText() const override { return GetPath(); }
+    void SetReadOnly(bool value) { PathEdit().SetReadOnly(value); }
+    FilePicker& bind(Observable<std::wstring>* value) { PathEdit().bind(value); return *this; }
+    void Browse() {
+        FileDialogOptions options = dialog;
+        if (!options.owner && PathEdit().hwnd) options.owner = ::GetAncestor(PathEdit().hwnd, GA_ROOT);
+        if (options.fileName.empty() && mode != FilePickerMode::Folder) options.fileName = GetPath();
+        if (mode == FilePickerMode::Folder && options.initialDirectory.empty()) options.initialDirectory = GetPath();
+        lastResult = mode == FilePickerMode::Save ? SaveFile(options)
+            : mode == FilePickerMode::Folder ? SelectFolder(options) : OpenFile(options);
+        if (lastResult.accepted()) {
+            if (GetPath() != lastResult.paths.front()) {
+                SetPath(lastResult.paths.front());
+                ChangeEvent ev{this}; onChange.emit(ev);
+            }
+        } else if (lastResult.status == FileDialogStatus::Error) {
+            ChangeEvent ev{this}; onError.emit(ev);
+        }
+    }
+};
+
+enum class MessageIcon { Information, Warning, Error, Question };
+enum class MessageButtons { OK, OKCancel, YesNo, YesNoCancel };
+enum class MessageResult { Error = 0, OK = IDOK, Cancel = IDCANCEL, Yes = IDYES, No = IDNO };
+struct MessageOptions {
+    HWND owner = nullptr;
+    std::wstring title = L"提示";
+    std::wstring text = {};
+    MessageIcon icon = MessageIcon::Information;
+    MessageButtons buttons = MessageButtons::OK;
+};
+inline MessageResult ShowMessage(const MessageOptions& o) {
+    UINT flags = o.buttons == MessageButtons::OKCancel ? MB_OKCANCEL :
+        o.buttons == MessageButtons::YesNo ? MB_YESNO :
+        o.buttons == MessageButtons::YesNoCancel ? MB_YESNOCANCEL : MB_OK;
+    flags |= o.icon == MessageIcon::Warning ? MB_ICONWARNING :
+        o.icon == MessageIcon::Error ? MB_ICONERROR :
+        o.icon == MessageIcon::Question ? MB_ICONQUESTION : MB_ICONINFORMATION;
+    // Confirmation defaults to the non-destructive choice.
+    if (o.buttons != MessageButtons::OK) flags |= MB_DEFBUTTON2;
+    return static_cast<MessageResult>(::MessageBoxW(o.owner, o.text.c_str(), o.title.c_str(), flags));
+}
+inline MessageResult Confirm(const std::wstring& text, HWND owner = nullptr,
+                             const std::wstring& title = L"确认") {
+    return ShowMessage({owner, title, text, MessageIcon::Question, MessageButtons::YesNo});
+}
+
+// Two panes separated by a focusable native drag handle. horizontal=true:
+// left/right panes; false: top/bottom. Add exactly two child widgets.
+struct Splitter : HStack {
+    struct Options {
+        using WidgetType = Splitter;
+        WidgetOptions common{};
+        bool horizontal = true;
+        double ratio = 0.5;
+        double minFirst = 80;
+        double minSecond = 80;
+        double handleWidth = 8;
+        double paneSpacing = kInherit;
+    };
+    struct Handle : Widget {
+        Splitter* splitter = nullptr;
+        const wchar_t* kind() const override { return L"SplitterHandle"; }
+        WidgetKind kindId() const override { return WidgetKind::SplitterHandle; }
+        void OnCreate(HWND parent, HINSTANCE hi) override;
+        void OnSync() override {
+            SyncPosAndEnable();
+            // Pane controls share this HWND parent and may retain a natural
+            // width larger than their pane. Keep the grip above those siblings.
+            if (hwnd) ::SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        static LRESULT CALLBACK Proc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+    };
+    bool horizontal = true;
+    double ratio = 0.5, minFirst = 80, minSecond = 80, handleWidth = 8;
+    double paneSpacing = kInherit;
+    double PaneGap() const { return std::max(0.0, ResolveMetric(paneSpacing, ActiveMetrics().spacing)); }
+    Signal<ChangeEvent> onChange;
+    Splitter() : Splitter(Options{}) {}
+    explicit Splitter(const Options& o) {
+        applyCommon(o.common);
+        horizontal = o.horizontal; ratio = o.ratio;
+        minFirst = o.minFirst; minSecond = o.minSecond; handleWidth = o.handleWidth; paneSpacing = o.paneSpacing;
+        auto handle = std::make_unique<Handle>();
+        Add(std::move(handle));
+    }
+    Size OnMeasure(Size available) override {
+        if (fixedWidthDip() > 0) available.w = fixedWidthDip();
+        if (fixedHeightDip() > 0) available.h = fixedHeightDip();
+        double w = 0, h = 0;
+        for (size_t i = 1; i < children.size(); ++i) {
+            if (!children[i]->visible) continue;
+            Size s = children[i]->OnMeasure(available);
+            if (horizontal) { w += s.w; h = std::max(h, s.h); }
+            else { h += s.h; w = std::max(w, s.w); }
+        }
+        const double separator = std::max(4.0, handleWidth) + 2 * PaneGap();
+        if (horizontal) w += separator; else h += separator;
+        prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : w;
+        prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : h;
+        minW_ = fixedWidthDip() > 0 ? prefW_ : 0;
+        minH_ = fixedHeightDip() > 0 ? prefH_ : 0;
+        applyDefaultGrow(fixedWidthDip() > 0 ? 0 : 1, fixedHeightDip() > 0 ? 0 : 1);
+        return {prefW_, prefH_};
+    }
+    void OnArrange(Rect r) override {
+        bounds_ = r;
+        static_cast<Handle*>(children[0].get())->splitter = this;
+        const double length = std::max(0.0, horizontal ? r.w : r.h);
+        const double bar = std::min(length, std::max(4.0, handleWidth));
+        const double gap = std::min(PaneGap(), (length - bar) / 2);
+        const double space = std::max(0.0, length - bar - gap * 2);
+        const double a = std::max(0.0, minFirst), b = std::max(0.0, minSecond);
+        const double first = space < a + b ? (a + b > 0 ? space * a / (a + b) : space / 2)
+            : std::clamp(space * std::clamp(ratio, 0.0, 1.0), a, space - b);
+        Rect one = r, two = r, grip = r;
+        if (horizontal) { one.w = first; grip.x += first + gap; grip.w = bar; two.x += first + gap * 2 + bar; two.w = space - first; }
+        else { one.h = first; grip.y += first + gap; grip.h = bar; two.y += first + gap * 2 + bar; two.h = space - first; }
+        children[0]->OnArrange(grip);
+        if (children.size() > 1) children[1]->OnArrange(one);
+        if (children.size() > 2) children[2]->OnArrange(two);
+    }
+    void SetRatio(double value);
+};
+
+// Collapsible content keeps its subtree alive while hidden.
+struct CollapsibleGroup : VStack {
+    struct Header : Button {
+        void OnCreate(HWND parent, HINSTANCE instance) override {
+            Button::OnCreate(parent, instance);
+            if (hwnd) ::SetWindowLongPtrW(hwnd, GWL_STYLE,
+                (::GetWindowLongPtrW(hwnd, GWL_STYLE) & ~BS_CENTER) | BS_LEFT);
+        }
+    };
+    struct Options {
+        using WidgetType = CollapsibleGroup;
+        WidgetOptions common{};
+        std::wstring title = {};
+        bool expanded = true;
+    };
+    Signal<ChangeEvent> onChange;
+    CollapsibleGroup() : CollapsibleGroup(Options{}) {}
+    explicit CollapsibleGroup(const Options& o) {
+        applyCommon(o.common);
+        auto header = std::make_unique<Header>();
+        header->text = (o.expanded ? L"▼ " : L"▶ ") + o.title;
+        auto body = std::make_unique<VStack>();
+        body->visible = o.expanded;
+        auto self = selfPtr();
+        header->onClick.connect([self](const ClickEvent&) {
+            auto* group = static_cast<CollapsibleGroup*>(*self);
+            if (group) group->SetExpanded(!group->IsExpanded());
+        });
+        title_ = o.title;
+        Add(std::move(header), std::move(body));
+    }
+    VStack& Body() { return static_cast<VStack&>(*children[1]); }
+    bool IsExpanded() const { return children[1]->visible; }
+    void SetExpanded(bool value);
+private:
+    std::wstring title_;
 };
 
 struct Label : Widget {
@@ -4153,6 +4568,7 @@ struct Image : Widget {
     // Forward-declared in <gdiplus.h> included at the top of gui.hpp.
     std::unique_ptr<Gdiplus::Image> gdiImage;
     const wchar_t* kind() const override { return L"Image"; }
+    WidgetKind kindId() const override { return WidgetKind::Image; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -4585,21 +5001,33 @@ WidgetKind kindId() const override { return WidgetKind::ComboBox; }
     //
     // Without the sort bit the two orders are the same, so the mapping
     // is the identity — and this stays a plain index comparison.
+
+    // The one place a native row's text is read: CB_GETLBTEXTLEN sizes
+    // the buffer (CB_GETLBTEXT takes no capacity and would overflow a
+    // fixed array on a long item). Returns nullopt on any failure, so
+    // an empty item stays distinguishable from an error. Every caller
+    // below used to spell these two messages out again (8 copies).
+    std::optional<std::wstring> NativeRowText(LRESULT row) const {
+        if (!hwnd || row < 0) return std::nullopt;
+        const LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)row, 0);
+        if (n < 0) return std::nullopt;
+        std::wstring text((size_t)n + 1, L'\0');
+        const LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT,
+                                            (WPARAM)row, (LPARAM)&text[0]);
+        if (got < 0) return std::nullopt;
+        text.resize((size_t)got);
+        return text;
+    }
+
     int ModelIndexOfNativeRow(int nativeRow) const {
         if (nativeRow < 0) return -1;
         if (!hwnd || !NativeIsSorted()) {
             return (nativeRow < (int)items.size()) ? nativeRow : -1;
         }
-        // The sorted control's row text.
-        const LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)nativeRow, 0);
-        if (n < 0) return -1;
-        std::wstring rowText((size_t)n + 1, L'\0');
-        const LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT,
-                                            (WPARAM)nativeRow, (LPARAM)&rowText[0]);
-        if (got < 0) return -1;
-        rowText.resize((size_t)got);
+        const auto rowText = NativeRowText(nativeRow);
+        if (!rowText) return -1;
         for (size_t i = 0; i < items.size(); ++i) {
-            if (items[i] == rowText) return (int)i;
+            if (items[i] == *rowText) return (int)i;
         }
         return -1;
     }
@@ -4611,17 +5039,9 @@ WidgetKind kindId() const override { return WidgetKind::ComboBox; }
     int NativeRowOfModelIndex(int modelIndex) const {
         if (modelIndex < 0 || modelIndex >= (int)items.size()) return -1;
         if (!hwnd || !NativeIsSorted()) return modelIndex;
-        for (LRESULT r = 0; r < ::SendMessageW(hwnd, CB_GETCOUNT, 0, 0); ++r) {
-            const LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)r, 0);
-            if (n < 0) continue;
-            std::wstring rowText((size_t)n + 1, L'\0');
-            const LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT,
-                                                (WPARAM)r, (LPARAM)&rowText[0]);
-            if (got < 0) continue;
-            rowText.resize((size_t)got);
-            if (rowText == items[(size_t)modelIndex]) return (int)r;
-        }
-        return -1;
+        // Sorted: the row is found by TEXT, the same search
+        // NativeRowOfText performs for a stale native list.
+        return NativeRowOfText(items[(size_t)modelIndex]);
     }
     // The NATIVE row whose text is `s`, or -1 when the native list does
     // not hold that text.
@@ -4640,15 +5060,10 @@ WidgetKind kindId() const override { return WidgetKind::ComboBox; }
     // row shows this caption.
     int NativeRowOfText(const std::wstring& s) const {
         if (!hwnd) return -1;
-        for (LRESULT r = 0; r < ::SendMessageW(hwnd, CB_GETCOUNT, 0, 0); ++r) {
-            const LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)r, 0);
-            if (n < 0) continue;
-            std::wstring rowText((size_t)n + 1, L'\0');
-            const LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT,
-                                                (WPARAM)r, (LPARAM)&rowText[0]);
-            if (got < 0) continue;
-            rowText.resize((size_t)got);
-            if (rowText == s) return (int)r;
+        const LRESULT count = ::SendMessageW(hwnd, CB_GETCOUNT, 0, 0);
+        for (LRESULT r = 0; r < count; ++r) {
+            const auto rowText = NativeRowText(r);
+            if (rowText && *rowText == s) return (int)r;
         }
         return -1;
     }
@@ -4667,14 +5082,8 @@ WidgetKind kindId() const override { return WidgetKind::ComboBox; }
         return detail::NativeListMatchesModel(
             [this]() { return ::SendMessageW(hwnd, CB_GETCOUNT, 0, 0); },
             [this](int i) {
-                const LRESULT len = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)i, 0);
-                if (len < 0) return std::wstring();
-                std::wstring t((size_t)len + 1, L'\0');
-                const LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT,
-                                                   (WPARAM)i, (LPARAM)&t[0]);
-                if (got < 0) return std::wstring();
-                t.resize((size_t)got);
-                return t;
+                const auto t = NativeRowText(i);
+                return t ? *t : std::wstring();
             },
             items);
     }
@@ -4799,12 +5208,8 @@ WidgetKind kindId() const override { return WidgetKind::ComboBox; }
                 row = -1;
                 const int n = (int)::SendMessageW(hwnd, CB_GETCOUNT, 0, 0);
                 for (int r = 0; r < n; ++r) {
-                    const LRESULT len = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)r, 0);
-                    if (len < 0) continue;
-                    std::wstring t((size_t)len + 1, L'\0');
-                    ::SendMessageW(hwnd, CB_GETLBTEXT, (WPARAM)r, (LPARAM)(void*)t.data());
-                    t.resize((size_t)len);
-                    if (t == removed) { row = r; break; }
+                    const auto t = NativeRowText(r);
+                    if (t && *t == removed) { row = r; break; }
                 }
                 if (row < 0) row = 0;
             }
@@ -4891,14 +5296,8 @@ WidgetKind kindId() const override { return WidgetKind::ComboBox; }
     // the array. CB_GETLBTEXTLEN sizes the destination first, so any length
     // is safe.
     std::wstring GetItemText(int i) const {
-        if (!hwnd) return {};
-        LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)i, 0);
-        if (n < 0) return {};
-        std::wstring s((size_t)n + 1, L'\0');
-        LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT, (WPARAM)i, (LPARAM)&s[0]);
-        if (got < 0) return {};
-        s.resize((size_t)got);
-        return s;
+        const auto text = NativeRowText(i);
+        return text ? *text : std::wstring();
     }
     void SetLimitText(int n) { if (hwnd) ::SendMessageW(hwnd, CB_LIMITTEXT, (WPARAM)n, 0); }
     // Directory browser
@@ -5412,19 +5811,27 @@ WidgetKind kindId() const override { return WidgetKind::ListBox; }
     // pass.
     //
     // See detail::NativeListMatchesModel for the whole story.
+    // The one place a native row's text is read (LB_GETTEXTLEN sizes the
+    // buffer; LB_GETTEXT takes no capacity). nullopt = error, so an
+    // empty item stays distinguishable from a failure.
+    std::optional<std::wstring> NativeItemText(LRESULT i) const {
+        if (!hwnd || i < 0) return std::nullopt;
+        const LRESULT len = ::SendMessageW(hwnd, LB_GETTEXTLEN, (WPARAM)i, 0);
+        if (len < 0) return std::nullopt;
+        std::wstring t((size_t)len + 1, L'\0');
+        const LRESULT got = ::SendMessageW(hwnd, LB_GETTEXT, (WPARAM)i, (LPARAM)&t[0]);
+        if (got < 0) return std::nullopt;
+        t.resize((size_t)got);
+        return t;
+    }
+
     bool NativeListIsInSync() const {
         if (!hwnd) return false;
         return detail::NativeListMatchesModel(
             [this]() { return ::SendMessageW(hwnd, LB_GETCOUNT, 0, 0); },
             [this](int i) {
-                const LRESULT len = ::SendMessageW(hwnd, LB_GETTEXTLEN, (WPARAM)i, 0);
-                if (len < 0) return std::wstring();
-                std::wstring t((size_t)len + 1, L'\0');
-                const LRESULT got = ::SendMessageW(hwnd, LB_GETTEXT,
-                                                   (WPARAM)i, (LPARAM)&t[0]);
-                if (got < 0) return std::wstring();
-                t.resize((size_t)got);
-                return t;
+                const auto t = NativeItemText(i);
+                return t ? *t : std::wstring();
             },
             items);
     }
@@ -5681,14 +6088,8 @@ WidgetKind kindId() const override { return WidgetKind::ListBox; }
     // string. Sizing the destination from LB_GETTEXTLEN first keeps a long
     // item from overrunning a fixed local array.
     std::wstring GetItemText(int i) const {
-        if (!hwnd) return {};
-        LRESULT n = ::SendMessageW(hwnd, LB_GETTEXTLEN, (WPARAM)i, 0);
-        if (n < 0) return {};
-        std::wstring s((size_t)n + 1, L'\0');
-        LRESULT got = ::SendMessageW(hwnd, LB_GETTEXT, (WPARAM)i, (LPARAM)&s[0]);
-        if (got < 0) return {};
-        s.resize((size_t)got);
-        return s;
+        const auto text = NativeItemText(i);
+        return text ? *text : std::wstring();
     }
     int  GetItemTextLength(int i) const { return hwnd ? (int)::SendMessageW(hwnd, LB_GETTEXTLEN, (WPARAM)i, 0) : 0; }
     // Tab stops (multi-column / tabbed data)
@@ -5841,7 +6242,16 @@ struct ListView_ : Widget {
     // handler writes it into `items[].checked`, so an unchanged flag list
     // means the native boxes already agree and the per-row state query can
     // be skipped.
-    std::vector<bool> checkedPushed_;
+    std::vector<char> checkedPushed_;   // char, not vector<bool> (see WatcherMap)
+    // Physical column widths last written by ApplyColumnLayout, per
+    // column. Lets a sync pass skip LVM_SETCOLUMNWIDTH entirely when
+    // nothing moved (the common case on every layout), instead of
+    // re-issuing one message per column per pass.
+    std::vector<int> colPxPushed_;
+    // Scratch buffers for ApplyColumnLayout, kept as members so a sync
+    // pass reuses their capacity instead of allocating two vectors.
+    std::vector<double> colWidthsScratch_;
+    std::vector<int> colPxScratch_;
     Signal<SelectEvent> onItemSelect;
     // Fires when the user ticks or unticks a row's check box.
     //
@@ -6004,17 +6414,53 @@ WidgetKind kindId() const override { return WidgetKind::ListView; }
     //
     // See detail::NativeListMatchesModel for the story the combo box and
     // the list box share.
+    // Does model row `mi` match native row `ni` cell-for-cell? Also
+    // false when the row SHRANK since the last push: there is no
+    // LVM_GETSUBITEMCOUNT, so native extra cells are invisible and the
+    // snapshot is the only evidence. Shared by NativeRowsAreInSync and
+    // the OnSync head/tail scan, which used to spell the same loop
+    // three times.
+    bool NativeRowMatches(size_t mi, LRESULT ni) const {
+        const ListViewRow& r = items[mi];
+        if (mi < itemsPushed_.size() &&
+            r.cells.size() < itemsPushed_[mi].cells.size())
+            return false;
+        for (size_t c = 0; c < r.cells.size(); ++c) {
+            if (readCellText((int)ni, (int)c) != r.cells[c]) return false;
+        }
+        return true;
+    }
     bool NativeRowsAreInSync() const {
         if (!hwnd) return false;
         const LRESULT nativeCount = ::SendMessageW(hwnd, LVM_GETITEMCOUNT, 0, 0);
         if (nativeCount < 0 || (size_t)nativeCount != items.size()) return false;
         for (size_t i = 0; i < items.size(); ++i) {
-            const ListViewRow& r = items[i];
-            for (size_t c = 0; c < r.cells.size(); ++c) {
-                if (readCellText((int)i, (int)c) != r.cells[c]) return false;
-            }
+            if (!NativeRowMatches(i, (LRESULT)i)) return false;
         }
         return true;
+    }
+
+    // Insert the native header column for model column `i`. One place:
+    // OnCreate, AddColumn and the OnSync rebuild each spelled out the
+    // LVCOLUMNW fill (align switch, DIP->px conversion, text pointer)
+    // with slightly different masks. The placeholder width is set from
+    // the declared width; ApplyColumnLayout resolves the flex model
+    // and overwrites it immediately afterwards in every path.
+    void InsertNativeColumn(int i) {
+        if (!hwnd || i < 0 || i >= (int)columns.size()) return;
+        const ListViewColumn& c = columns[(size_t)i];
+        LVCOLUMNW lc{};
+        lc.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+        switch (c.align) {
+            case Align::Center: lc.fmt = LVCFMT_CENTER; break;
+            case Align::Right:  lc.fmt = LVCFMT_RIGHT;  break;
+            case Align::Left:
+            case Align::Stretch: lc.fmt = LVCFMT_LEFT;  break;
+        }
+        // cx is PHYSICAL pixels; `width` is DIPs like every layout value.
+        lc.cx = std::max(1, detail::DipToPx(c.width));
+        lc.pszText = const_cast<wchar_t*>(c.text.c_str());
+        ListView_InsertColumn(hwnd, i, &lc);
     }
 
       void AddColumn(const ListViewColumn& c) {
@@ -6024,19 +6470,7 @@ WidgetKind kindId() const override { return WidgetKind::ListView; }
         // a "change" and rebuild every column for nothing.
         columnsPushed_ = columns;
         if (hwnd) {
-            LVCOLUMNW lc{};
-            // LVCF_WIDTH is deliberately NOT set: LVCOLUMNW::cx is in
-            // PHYSICAL pixels, while ListViewColumn::width is expressed
-            // in DIPs like every other layout value in the SDK. Setting it
-            // here would insert the raw DIP value as pixels and make the
-            // column half as wide as declared on a 200%-DPI display.
-            // ApplyColumnLayout() (called right below) sets every column
-            // width from the DIP measurement, converting once on the way
-            // out — the same path OnCreate uses.
-            lc.mask = LVCF_TEXT | LVCF_FMT;
-            lc.fmt = (c.align == Align::Right) ? LVCFMT_RIGHT : (c.align == Align::Center ? LVCFMT_CENTER : LVCFMT_LEFT);
-            lc.pszText = const_cast<wchar_t*>(c.text.c_str());
-            ListView_InsertColumn(hwnd, (int)columns.size() - 1, &lc);
+            InsertNativeColumn((int)columns.size() - 1);
             // A new column changes the distribution of the leftover
             // space, so the flex layout has to be resolved again.
             ApplyColumnLayout(AvailableWidth());
@@ -6383,42 +6817,10 @@ WidgetKind kindId() const override { return WidgetKind::ListView; }
         int count = GetItemCount();
         int first = (start < 0) ? 0 : start;
         for (int i = first; i < count; ++i) {
-            // Read the cell's text into a buffer that is grown until the
-            // text fits.
-            //
-            // A fixed 512-wchar buffer silently truncated every longer cell:
-            // the search then reported "not found" for a string that was
-            // plainly visible in the list, because the text past the cut
-            // never reached the comparison.
-            //
-            // LVM_GETITEMTEXTW returns the number of characters copied, so
-            // a full buffer means the text may have been cut. The buffer is
-            // then doubled and the read repeated.
-            std::wstring buf;
-            size_t cap = (size_t)std::max(1, SubItemTextLength(i, col)) + 1;
-            for (int attempt = 0; attempt < 8; ++attempt) {
-                buf.assign(cap, L'\0');
-                LVITEMW it{};
-                it.iSubItem = col;
-                it.cchTextMax = (int)cap;
-                it.pszText = &buf[0];
-                // LVM_GETITEMTEXT returns the number of characters copied. Using
-                // the FULL cchTextMax instead would build a std::wstring that
-                // includes uninitialised stack bytes after the real text, which
-                // can both hide a match (a stray NUL ends the search area) and
-                // produce a false positive.
-                const LRESULT copied = ::SendMessageW(hwnd, LVM_GETITEMTEXTW, i, (LPARAM)&it);
-                if (copied < 0) { buf.clear(); break; }
-                if ((size_t)copied < cap - 1) {
-                    // The text fit, with room to spare: it is complete.
-                    buf.resize((size_t)copied);
-                    break;
-                }
-                // The buffer was filled to the brim — the text may have been
-                // truncated. Grow it and read again.
-                buf.resize((size_t)copied);
-                cap = cap * 2 + 16;
-            }
+            // readCellText grows its buffer until the text fits -- a fixed
+            // 512-wchar buffer silently truncated longer cells and
+            // reported "not found" for a string plainly visible.
+            const std::wstring buf = readCellText(i, col);
             if (buf.empty()) continue;
             if (buf.find(text) != std::wstring::npos)
                 return i;
@@ -6694,42 +7096,47 @@ namespace detail {
     // children but not the node itself.
     inline int CountTreeNodes(const std::vector<TreeNode>& v) {
         int n = 0;
-        for (const auto& node : v)
-            n += 1 + CountTreeNodes(node.children);
+        std::vector<const TreeNode*> stack;
+        for (auto it = v.rbegin(); it != v.rend(); ++it) stack.push_back(&*it);
+        while (!stack.empty()) {
+            const TreeNode* node = stack.back(); stack.pop_back();
+            ++n;
+            for (auto it = node->children.rbegin(); it != node->children.rend(); ++it)
+                stack.push_back(&*it);
+        }
         return n;
     }
 
     inline std::wstring TreeNodePath(const std::vector<TreeNode>& roots, int index) {
         if (index < 0) return std::wstring();
-        std::wstring path;
-        bool found = false;
-        // The same pre-order DFS the rest of the SDK uses: a node comes
-        // before its children, and a node's children come before its
-        // next sibling. `detail::TreeNodeAt` and
-        // `detail::RebuildTreeViewIndex` both walk this order, so an
-        // index means the same thing here as everywhere else.
-        std::function<void(const std::vector<TreeNode>&, int&, std::wstring&)> walk =
-            [&](const std::vector<TreeNode>& v, int& want, std::wstring& acc) {
-                for (const auto& n : v) {
-                    if (found) return;
-                    if (want == 0) {
-                        if (!acc.empty()) acc += L"/";
-                        acc += n.text;
-                        found = true;
-                        return;
-                    }
-                    --want;
-                    // Descend into this node's children. The path of the
-                    // child continues this node's own path.
-                    std::wstring sub = acc;
-                    if (!sub.empty()) sub += L"/";
-                    sub += n.text;
-                    walk(n.children, want, sub);
-                    if (found) { acc = sub; return; }
+        // Iterative pre-order DFS (node, then children, then next
+        // sibling) -- the same order TreeNodeAt/RebuildTreeViewIndex use.
+        // No std::function, no per-level string copies: the path is built
+        // once from the recorded ancestor stack.
+        struct Frame { const std::vector<TreeNode>* level; size_t next; const TreeNode* entered; };
+        std::vector<Frame> stack;
+        stack.push_back({&roots, 0, nullptr});
+        int want = index;
+        while (!stack.empty()) {
+            Frame& fr = stack.back();
+            if (fr.next >= fr.level->size()) { stack.pop_back(); continue; }
+            const TreeNode& node = (*fr.level)[fr.next++];
+            if (want == 0) {
+                std::wstring path;
+                for (size_t s = 1; s < stack.size(); ++s) {
+                    if (!path.empty()) path += L"/";
+                    path += stack[s].entered->text;
                 }
-            };
-        walk(roots, index, path);
-        return found ? path : std::wstring();
+                if (!path.empty()) path += L"/";
+                path += node.text;
+                return path;
+            }
+            --want;
+            if (!node.children.empty()) {
+                stack.push_back({&node.children, 0, &node});
+            }
+        }
+        return std::wstring();
     }
 
     // The DFS index of the node at `path`, or -1 when there is none.
@@ -6740,47 +7147,41 @@ namespace detail {
     //
     // Optimization: use string_view and manual walk to avoid substr allocations.
     inline int TreeNodeIndexByPath(const std::vector<TreeNode>& roots,
-                                   const std::wstring& path) {
+                                   std::wstring_view path) {
         if (path.empty()) return -1;
-        
-        // Walk the path using indices instead of substr.
-        int levelStart = 0;
-        int nodeIndex = -1;
+        // One pre-order pass: count nodes as they are visited, descending
+        // only along the matched label at each level. The old version
+        // re-counted every skipped sibling's whole subtree per level
+        // (O(depth * subtree) CountTreeNodes calls).
+        int dfs = -1;
         const std::vector<TreeNode>* level = &roots;
-        
         size_t start = 0;
         while (true) {
-            // Find next '/' or end of string
-            size_t end = path.find(L'/', start);
-            const bool lastPart = (end == std::wstring::npos);
-            if (lastPart) end = path.size();
-            
-            // Extract label range [start, end)
-            size_t len = end - start;
-            if (len == 0) return -1;  // Empty label
-            
-            // Find matching node at this level
+            const size_t slash = path.find(L'/', start);
+            const bool lastPart = (slash == std::wstring_view::npos);
+            const size_t end = lastPart ? path.size() : slash;
+            const std::wstring_view label = path.substr(start, end - start);
+            if (label.empty()) return -1;
             const TreeNode* hit = nullptr;
-            int offset = 0;
             for (const auto& n : *level) {
-                // Compare node text with path substring without allocating
-                if (n.text.size() == len && 
-                    path.compare(start, len, n.text) == 0) {
-                    hit = &n;
-                    break;
+                ++dfs;
+                if (n.text == label) { hit = &n; break; }
+                // Skip this sibling's subtree in the same pass.
+                std::vector<const TreeNode*> stack;
+                for (auto it = n.children.rbegin(); it != n.children.rend(); ++it)
+                    stack.push_back(&*it);
+                while (!stack.empty()) {
+                    const TreeNode* cur = stack.back(); stack.pop_back();
+                    ++dfs;
+                    for (auto it = cur->children.rbegin(); it != cur->children.rend(); ++it)
+                        stack.push_back(&*it);
                 }
-                offset += 1 + CountTreeNodes(n.children);
             }
             if (!hit) return -1;
-            
-            nodeIndex = levelStart + offset;
-            levelStart = nodeIndex + 1;
             level = &hit->children;
-            
-            if (lastPart) break;
-            start = end + 1;  // skip '/'
+            if (lastPart) return dfs;
+            start = end + 1;
         }
-        return nodeIndex;
     }
 }
 
@@ -7135,7 +7536,7 @@ WidgetKind kindId() const override { return WidgetKind::TreeView; }
 };
 using TreeView = TreeView_;
 
-struct TabPage { std::wstring title; std::unique_ptr<Widget> body; };
+struct TabPage { std::wstring title = {}; std::unique_ptr<Widget> body = nullptr; };
 struct TabControl_ : Widget {
     struct Options {
         using WidgetType = TabControl_;
@@ -7284,7 +7685,7 @@ WidgetKind kindId() const override { return WidgetKind::TabControl; }
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
     void  OnSync() override;
-      void  OnAfterSync() override;       // enforce body visibility last
+    void  OnAfterSync() override;       // enforce body visibility last
     LRESULT OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l) override;
 
     // Bind the selected tab index to a model.
@@ -7397,6 +7798,25 @@ WidgetKind kindId() const override { return WidgetKind::TabControl; }
     // TCM_SETCURSEL does NOT send TCN_SELCHANGE, so calling this never
     // re-enters the notification handler and never fires onSelect.
     void ApplySelection();
+    // The model's selection clamped to the tabs that exist: -1 when
+    // there are no tabs or the selection is cleared, otherwise the
+    // index capped at the last tab. One place: OnCreate, OnSync and
+    // ApplyBodyVisibility each spelled this out, and the rebuild path
+    // had its own variant that mapped an empty list to -1 only by
+    // accident (`(int)size()-1`).
+    int ClampedSelectedIndex() const {
+        if (tabs.empty() || selectedIndex < 0) return -1;
+        return std::min(selectedIndex, (int)tabs.size() - 1);
+    }
+    // Insert one native strip item (title only). One place: OnCreate,
+    // InsertTab and the OnSync rebuild each spelled out the TCITEMW fill.
+    void InsertNativeTab(int i) {
+        if (!hwnd || i < 0 || i >= (int)tabs.size()) return;
+        TCITEMW t{};
+        t.mask = TCIF_TEXT;
+        t.pszText = const_cast<wchar_t*>(tabs[(size_t)i].title.c_str());
+        TabCtrl_InsertItem(hwnd, i, &t);
+    }
     // Show the body of the selected tab, hide the bodies of all the
     // others. This is the same pass OnAfterSync runs, factored out so
     // that a runtime selection change can trigger it on its own.
@@ -7660,16 +8080,23 @@ WidgetKind kindId() const override { return WidgetKind::Slider; }
     int  GetNumTicks() const { return hwnd ? (int)::SendMessageW(hwnd, TBM_GETNUMTICS, 0, 0) : 0; }
     int  GetTickPos(int i) const { return hwnd ? (int)::SendMessageW(hwnd, TBM_GETTICPOS, i, 0) : 0; }
     int  GetTickValue(int i) const { return hwnd ? (int)::SendMessageW(hwnd, TBM_GETTIC, i, 0) : 0; }
-    // Tooltip side
-    enum class TipSide { Top = 0, Bottom = 2, Left = 3, Right = 1 };
+    // Tooltip side.
+    //
+    // The values are the TBTS_* constants of commctrl.h:
+    // TBTS_TOP=0, TBTS_LEFT=1, TBTS_BOTTOM=2, TBTS_RIGHT=3. They used to
+    // be spelled out in a different order, so every one of them pointed at
+    // the WRONG side — `TipSide::Top` put the tooltip on the LEFT.
+    enum class TipSide { Top = 0, Left = 1, Bottom = 2, Right = 3 };
     void SetTipSide(TipSide s) { if (hwnd) ::SendMessageW(hwnd, TBM_SETTIPSIDE, (WPARAM)(int)s, 0); }
     // Attached buddy window for current value display
-    void SetBuddy(HWND buddy, bool leftOrTop = true) { if (hwnd) ::SendMessageW(hwnd, TBM_SETBUDDY, (WPARAM)buddy, leftOrTop); }
+    void SetBuddy(HWND buddy, bool leftOrTop = true) { if (hwnd) ::SendMessageW(hwnd, TBM_SETBUDDY, (WPARAM)leftOrTop, (LPARAM)buddy); }
     // Selection bar (only meaningful when selectionRange==true).
     // Use to highlight a range without changing `value` — useful for
     // audio EQ band displays, time-range selectors, etc.
-    void SetSelStart(int s) { if (hwnd) ::SendMessageW(hwnd, TBM_SETSELSTART, 0, s); }
-      void SetSelEnd(int e)   { if (hwnd) ::SendMessageW(hwnd, TBM_SETSELEND, (LPARAM)e, 0); } // explicit
+    //
+    // wParam requests redraw; lParam carries the selection position.
+    void SetSelStart(int s) { if (hwnd) ::SendMessageW(hwnd, TBM_SETSELSTART, TRUE, (LPARAM)s); }
+    void SetSelEnd(int e)   { if (hwnd) ::SendMessageW(hwnd, TBM_SETSELEND, TRUE, (LPARAM)e); }
     void SetSel(int s, int e) { if (hwnd) ::SendMessageW(hwnd, TBM_SETSEL, TRUE, MAKELPARAM(s, e)); }
     void ClearSel() { if (hwnd) ::SendMessageW(hwnd, TBM_CLEARSEL, TRUE, 0); }
 };
@@ -7911,6 +8338,17 @@ WidgetKind kindId() const override { return WidgetKind::Scrollbar; }
     // — and not to nMax, so the model never holds a position the thumb
     // cannot actually reach. SetValue and SetScrollInfo use the same
     // bound.
+    // Push the whole (range, page, position) triple in one message --
+    // the only form a standalone scrollbar control honours (see
+    // SetRange below). One place, so SetRange/SetScrollInfo/OnSync
+    // cannot drift apart.
+    void PushScrollInfo() {
+        if (!hwnd) return;
+        SCROLLINFO si{}; si.cbSize = sizeof(si);
+        si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+        si.nMin = minValue; si.nMax = maxValue; si.nPage = page; si.nPos = value;
+        ::SendMessageW(hwnd, SBM_SETSCROLLINFO, TRUE, (LPARAM)&si);
+    }
     void SetRange(int mn, int mx) {
         detail::ApplyRange(minValue, maxValue, value, mn, mx, page);
         // The new range may have clamped the value — tell the model.
@@ -7922,11 +8360,7 @@ WidgetKind kindId() const override { return WidgetKind::Scrollbar; }
         // The write-back happens BEFORE the early return, so it also runs
         // on a widget whose native control does not exist yet.
         WriteBack(bindValue, value);
-        if (!hwnd) return;
-        SCROLLINFO si{}; si.cbSize = sizeof(si);
-        si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
-        si.nMin = minValue; si.nMax = maxValue; si.nPage = page; si.nPos = value;
-        ::SendMessageW(hwnd, SBM_SETSCROLLINFO, TRUE, (LPARAM)&si);
+        PushScrollInfo();
     }
     // Set the visible page size together with the range, in one
     // shot. The Win32 scrollbar control only accepts a range/page/position
@@ -7940,11 +8374,7 @@ WidgetKind kindId() const override { return WidgetKind::Scrollbar; }
         value = detail::ClampToRange(pos, minValue, maxValue, page);
         // The clamp may have moved the value — tell the model.
         WriteBack(bindValue, value);
-        if (!hwnd) return;
-        SCROLLINFO si{}; si.cbSize = sizeof(si);
-        si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
-        si.nMin = mn; si.nMax = mx; si.nPage = pg; si.nPos = value;
-        ::SendMessageW(hwnd, SBM_SETSCROLLINFO, TRUE, (LPARAM)&si);
+        PushScrollInfo();
     }
     Scrollbar_& bind(Observable<int>* obs) {
         bindValue = obs;
@@ -8617,6 +9047,7 @@ struct DateTimePicker : Widget {
     // that every value-bearing widget has the same shape.
     Observable<std::wstring>* bindValue = nullptr;
     const wchar_t* kind() const override { return L"DateTime"; }
+    WidgetKind kindId() const override { return WidgetKind::DateTimePicker; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -8814,7 +9245,8 @@ struct DateTimePicker : Widget {
     // Custom format string (DTM_SETFORMAT). If empty, default is used.
     void SetFormat(const std::wstring& fmt) {
         customFormat = fmt;
-        if (hwnd) ::SendMessageW(hwnd, DTM_SETFORMATW, 0, (LPARAM)fmt.c_str());
+        if (hwnd) ::SendMessageW(hwnd, DTM_SETFORMATW, 0,
+            fmt.empty() ? (LPARAM)nullptr : (LPARAM)fmt.c_str());
         formatApplied_ = fmt;
     }
     // Min/max selectable date range.
@@ -10058,6 +10490,7 @@ struct Animate_ : Widget {
     // and ACS_AUTOPLAY does NOT restart a stopped animation anyway.
     bool playingApplied_ = false;
     const wchar_t* kind() const override { return L"Animate"; }
+    WidgetKind kindId() const override { return WidgetKind::Animate; }
     Size OnMeasure(Size available) override;
     void  OnArrange(Rect final) override;
     void  OnCreate(HWND parent, HINSTANCE hi) override;
@@ -10077,7 +10510,7 @@ struct RichEdit_ : TextEditBase {
         bool bold      = false;
         bool italic    = false;
         bool underline = false;
-        std::wstring fontName;   // empty = default
+        std::wstring fontName = {};   // empty = default
         int fontSize = 0;        // 0 = default; else half-points (e.g. 24 = 12pt)
         // Two runs are the same when they format the same range the same
         // way. The sync pass compares the model's runs against the ones it
@@ -10180,7 +10613,8 @@ using RichEdit = RichEdit_;
 
 // ===== Menu =====
 struct MenuEntry { std::wstring text; std::vector<MenuItem> items; };
-struct MenuBar_ : Widget {    struct Options {
+struct MenuBar_ : Widget {
+    struct Options {
         using WidgetType = MenuBar_;
         WidgetOptions common{};
         std::vector<MenuEntry> menus = {};
@@ -10924,6 +11358,7 @@ struct WindowState {
 struct Window {
     std::wstring title = L"Window";
     Size  size{ 800, 600 };
+    double contentPadding = kInherit; // density default; set 0 for edge-to-edge content
     bool  centerScreen = true;
     bool  resizable = true;
     bool  visible = true;
@@ -11451,41 +11886,67 @@ template<class F> void Walk(Widget* w, F&& f) {
 // Pager_::content) that aren't reachable via the standard children vector.
 // Needed because OnCreate/OnSync must reach every widget, even ones hidden
 // behind a custom container field.
-template<class F> void WalkDeep(Widget* w, F&& f) {
+//
+// `SkipScrollViewBody` selects the one behaviour the two walks differ in:
+// the SYNC walk must not descend into a ScrollView's body (the container
+// syncs its own body inside one deferred-position batch — see
+// WalkDeepSync below), while every other walk must (visibility has to
+// reach the ScrollView's body exactly once).
+//
+// The two used to be two copies of the same walk, which meant a container
+// added to one of them was missing from the other.
+template<class F, bool SkipScrollViewBody = false>
+void WalkDeepImpl(Widget* w, F&& f) {
     if (!w) return;
     f(*w);
-    for (auto& c : w->children) WalkDeep(c.get(), std::forward<F>(f));
+    for (auto& c : w->children) WalkDeepImpl<F, SkipScrollViewBody>(c.get(), std::forward<F>(f));
     // Deep walk with container body dispatch via kindId() instead of wcscmp
     switch (w->kindId()) {
         case WidgetKind::TabControl: {
             auto* tc = static_cast<TabControl_*>(w);
-            for (auto& tp : tc->tabs) if (tp.body) WalkDeep(tp.body.get(), std::forward<F>(f));
+            for (auto& tp : tc->tabs)
+                if (tp.body)
+                    WalkDeepImpl<F, SkipScrollViewBody>(tp.body.get(), std::forward<F>(f));
             break;
         }
         case WidgetKind::GroupBox: {
             auto* gb = static_cast<GroupBox_*>(w);
-            if (gb->body) WalkDeep(gb->body.get(), std::forward<F>(f));
+            if (gb->body)
+                WalkDeepImpl<F, SkipScrollViewBody>(gb->body.get(), std::forward<F>(f));
             break;
         }
         case WidgetKind::ScrollView: {
-            auto* sv = static_cast<ScrollView_*>(w);
-            if (sv->body) WalkDeep(sv->body.get(), std::forward<F>(f));
+            // The SYNC walk deliberately stops here — see WalkDeepSync.
+            if constexpr (!SkipScrollViewBody) {
+                auto* sv = static_cast<ScrollView_*>(w);
+                if (sv->body)
+                    WalkDeepImpl<F, SkipScrollViewBody>(sv->body.get(), std::forward<F>(f));
+            }
             break;
         }
         case WidgetKind::Rebar: {
             auto* rb = static_cast<Rebar_*>(w);
             // RebarBand.child is the per-band widget.
-            for (auto& band : rb->bands) if (band.child) WalkDeep(band.child.get(), std::forward<F>(f));
+            for (auto& band : rb->bands)
+                if (band.child)
+                    WalkDeepImpl<F, SkipScrollViewBody>(band.child.get(), std::forward<F>(f));
             break;
         }
         case WidgetKind::Pager: {
             auto* pg = static_cast<Pager_*>(w);
-            if (pg->content) WalkDeep(pg->content.get(), std::forward<F>(f));
+            if (pg->content)
+                WalkDeepImpl<F, SkipScrollViewBody>(pg->content.get(), std::forward<F>(f));
             break;
         }
         default:
             break;
     }
+}
+
+// The plain deep walk: descends into every container body, ScrollView's
+// included.
+template<class F> void WalkDeep(Widget* w, F&& f) {
+    WalkDeepImpl<F, false>(w, std::forward<F>(f));
 }
 
 // Collect every native window owned by a widget subtree.
@@ -11501,7 +11962,7 @@ template<class F> void WalkDeep(Widget* w, F&& f) {
 inline void CollectSubtreeWindows(Widget* root, std::vector<HWND>& out) {
     WalkDeep(root, [&](Widget& cw) {
         if (cw.hwnd) out.push_back(cw.hwnd);
-        if (cw.kind() && wcscmp(cw.kind(), L"ScrollView") == 0) {
+        if (cw.kindId() == WidgetKind::ScrollView) {
             auto* sv = static_cast<ScrollView_*>(&cw);
             if (sv->viewport) out.push_back(sv->viewport);
             if (sv->bar) out.push_back(sv->bar);
@@ -11544,41 +12005,12 @@ inline void CollectSubtreeWindows(Widget* root, std::vector<HWND>& out) {
 //
 // The OnAfterSync pass deliberately uses the plain WalkDeep: visibility must
 // reach every widget exactly once, including the ScrollView's body.
+//
+// This is the SAME walk as WalkDeep, with the one difference the comment
+// above describes — so it is one implementation with the ScrollView's body
+// switched off, not a second copy of the traversal.
 template<class F> void WalkDeepSync(Widget* w, F&& f) {
-    if (!w) return;
-    f(*w);
-    for (auto& c : w->children) WalkDeepSync(c.get(), std::forward<F>(f));
-    
-    // Deep walk with container body dispatch via kindId() instead of wcscmp
-    switch (w->kindId()) {
-        case WidgetKind::TabControl: {
-            auto* tc = static_cast<TabControl_*>(w);
-            for (auto& tp : tc->tabs) if (tp.body) WalkDeepSync(tp.body.get(), std::forward<F>(f));
-            break;
-        }
-        case WidgetKind::GroupBox: {
-            auto* gb = static_cast<GroupBox_*>(w);
-            if (gb->body) WalkDeepSync(gb->body.get(), std::forward<F>(f));
-            break;
-        }
-        case WidgetKind::ScrollView: {
-            // Deliberately NOT descending into body — see above. The ScrollView's
-            // own OnSync syncs it.
-            break;
-        }
-        case WidgetKind::Rebar: {
-            auto* rb = static_cast<Rebar_*>(w);
-            for (auto& band : rb->bands) if (band.child) WalkDeepSync(band.child.get(), std::forward<F>(f));
-            break;
-        }
-        case WidgetKind::Pager: {
-            auto* pg = static_cast<Pager_*>(w);
-            if (pg->content) WalkDeepSync(pg->content.get(), std::forward<F>(f));
-            break;
-        }
-        default:
-            break;
-    }
+    WalkDeepImpl<F, true>(w, std::forward<F>(f));
 }
 
 // ── Container chrome metrics (user-DIPs) ──
@@ -11610,6 +12042,14 @@ constexpr double kTabBodyInsetL = 10.0;   // left (improved from 8→10 for bala
 constexpr double kTabBodyInsetT = 32.0;   // top — clears the tab strip (fixed at ~20 DIP strip + 12 DIP margin)
 constexpr double kTabBodyInsetR = 10.0;   // right (improved from 8→10 for balance with left)
 constexpr double kTabBodyInsetB = 10.0;   // bottom (improved from 8→10 for bottom breathing room)
+
+// The tab control's own default size.
+//
+// The width is the density's list width — the same measure the ListBox,
+// the ListView and the TreeView use, so a tab page and a list next to it
+// start out the same width. The height is the minimum usable page height:
+// a page has to be tall enough to hold a form.
+constexpr double kTabMinPageHeight = 240.0;
 
 // The BODY box of a container — the box its content actually lives in.
 //
@@ -11686,21 +12126,71 @@ inline void MeasureBodyInBox(Widget* body, Size box) {
     body->measuredBoxValid_ = true;
 }
 
-// The height of a plain text row, in DIPs.
+// ── Row heights, in one place ──
 //
-// Several controls that show a single line of text (Label, Checkbox,
-// Radio) size themselves to this, and it is the same value the Windows
-// common controls use for a one-line static. It is a named constant so
-// the three users cannot drift apart.
-constexpr double kTextRowHeight = 20.0;
+// The controls that sit in a form row have to agree on their heights, or
+// the row ends up ragged: a Label and an Edit side by side are both
+// "one line of text", so they have to be the same height.
+//
+// The scheme is:
+//   - a TEXT row (Label, Checkbox, Radio) is one line tall,
+//   - a FIELD row (Edit, ComboBox, Hotkey, DateTimePicker, IpAddress) is
+//     the density's row height minus the frame the native control draws.
+//
+// The field row was two DIPs shorter than the text row on purpose: the
+// native edit control draws a 3D frame that reaches a pixel or two above
+// and below its text, and giving the frame that room is what makes the
+// row look aligned instead of the edit box poking out of its row.
+//
+// Both heights follow the DENSITY, so switching the application to
+// Compact or Spacious moves every control in the form together. The
+// heights used to be three unrelated numbers (a fixed 20, a fixed 22 and
+// `rowHeight - 2`), so the density setting only affected some of the
+// controls and the rest stayed put.
 
-// The height of a framed label (SS_ETCHEDFRAME and friends). The frame
-// needs two more pixels than a plain text row.
-constexpr double kFramedRowHeight = 24.0;
+// The height of a TEXT row: one line of text, at the current density.
+inline double TextRowHeightDip() {
+    return ActiveMetrics().rowHeight - 4.0;
+}
+
+// The height of a FIELD row: the density's row height, less the room the
+// native control's frame takes.
+inline double FieldRowHeightDip() {
+    return ActiveMetrics().rowHeight - 2.0;
+}
 
 // The height of the menu strip the window manager reserves above the
 // client area when the window has a menu.
 constexpr double kMenuStripHeight = 20.0;
+
+// ── The list family ──
+//
+// The ListBox, the ListView and the TreeView are the same kind of control
+// — a scrollable list of rows — so they are sized by the same rule. The
+// ratios are named so the three cannot drift apart: a form with a list
+// next to a tree used to have the tree taller than the list by a third
+// (1.1 against 0.7), and nothing said why.
+//
+// The HEIGHT is a ratio of the list width, which is what makes a list
+// look like a list: its height follows from how wide it is.
+constexpr double kListHeightRatio = 0.9;
+constexpr double kListBoxWidthRatio = 0.8;
+
+// The smallest width an overlay control (a toolbar, a status bar, a rebar,
+// a pager) asks for. These controls live in the window's own chrome
+// rather than in the layout, and they claim their space from the frame
+// instead of from a parent.
+constexpr double kOverlayMinWidth = 100.0;
+
+// The BAR controls — a slider, a progress bar, a scroll bar. They share a
+// thickness (across the short axis) and a length (along the long one).
+//
+// The thickness was three different numbers (18, 18 and 32), so a slider
+// next to a progress bar did not look like it belonged to the same form.
+constexpr double kBarThicknessDip = 18.0;
+
+// The length of a bar, as a ratio of the density's list width.
+constexpr double kBarLengthRatio = 1.4;
 
 // ── Shared stack-space accounting ──
 //
@@ -11850,9 +12340,14 @@ inline void Widget::SyncPosAndEnable() {
 // bodies flicker on each layout.
 inline void Widget::SyncOwnVisibility() {
     if (!hwnd) return;
-    if (visibleApplied_ == visible) return;
-    ShowWindow(hwnd, visible ? SW_SHOW : SW_HIDE);
-    visibleApplied_ = visible;
+    const bool effective = IsEffectivelyVisible();
+    const bool nativeVisible = (::GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
+    if (nativeVisible != effective) {
+        ::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+            (effective ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    }
+    visibleApplied_ = effective;
 }
 
 // Push the drop-target state onto the native window.
@@ -12045,6 +12540,12 @@ inline int Widget::ShowContextMenu(const Point& screenPos) {
 // cheap (one measure + arrange + sync over the window's tree) and only
 // runs when the widget is actually in a live tree.
 inline void Widget::requestRelayout() {
+    // Inside a batch the batch already relayouts once at EndBatch.
+    if (detail::g_batchDepth > 0) {
+        if (!detail::g_batchParent && !detail::g_batchRelayout)
+            detail::g_batchRelayout = this;
+        return;
+    }
     Application* app = owner_;
     if (!app) return;
     // owner_ is set when the widget's HWND is registered, which only
@@ -12079,12 +12580,10 @@ inline Widget::~Widget() {
     // child window instead, and `hwnd` stays null. Testing `hwnd` alone left
     // those entries in the Application's maps forever; the next
     // ~Application sweep then wrote through the freed Widget*.
-    if (owner_ && registeredHwnd_) owner_->unregisterHWND(registeredHwnd_);
-    // The widget's timers are stopped here. A timer whose widget has been
-    // deleted would call a callback that dereferences freed memory on the
-    // next tick — and the tick can come seconds later, long after the
-    // tree was torn down.
+    // Stop timers before unregistering or destroying the widget: a pending
+    // timer callback must not dereference this object after teardown.
     if (owner_) owner_->StopWidgetTimers(this);
+    if (owner_ && registeredHwnd_) owner_->unregisterHWND(registeredHwnd_);
     // The children are destroyed by the container's own destructor, but a
     // widget that owns its body through a unique_ptr (GroupBox, ScrollView,
     // Pager, Rebar) has to let the body unregister itself first — and the
@@ -12139,6 +12638,9 @@ inline void Widget::MoveFrom(Widget&& o) noexcept {
 
     // ── container / bindings ───────────────────────────────────────────
     children = std::move(o.children);
+    for (auto& child : children) {
+        if (child) child->parentWidget_ = this;
+    }
     binds_   = std::move(o.binds_);
 
     // The self pointer is the whole point of this function.
@@ -12550,9 +13052,18 @@ namespace detail {
     // The state therefore lives on the HEAP, and the per-thread accessor
     // hands out a pointer to it. Nothing owns it through a C++ lifetime
     // rule, so no destructor ordering can invalidate it.
+    struct ExtentStringHash {
+        // Transparent: a wstring_view lookup hashes/compares against the
+        // owning wstring keys without allocating a temporary wstring.
+        using is_transparent = void;
+        size_t operator()(std::wstring_view s) const noexcept {
+            return std::hash<std::wstring_view>{}(s);
+        }
+    };
     struct ExtentState {
         // The memoized extents, keyed by the measured string.
-        std::unordered_map<std::wstring, SIZE> extent;
+        std::unordered_map<std::wstring, SIZE, ExtentStringHash, std::equal_to<>>
+            extent;
         // The cap on the number of memoized entries. The table is flushed
         // wholesale when it grows past it: correctness never depends on a
         // hit, only the memory does.
@@ -12687,7 +13198,7 @@ namespace detail {
         }
 
         // Look a string up. Returns nullptr when it is not cached.
-        const SIZE* find(const std::wstring& s) {
+        const SIZE* find(std::wstring_view s) {
             ExtentState* st = ThreadExtentState();
             auto it = st->extent.find(s);
             return (it == st->extent.end()) ? nullptr : &it->second;
@@ -12696,10 +13207,10 @@ namespace detail {
         // Add an entry, dropping the whole table when it grows past the
         // cap. The cap keeps the memoization bounded; correctness never
         // depends on a hit.
-        void insert(const std::wstring& s, SIZE sz) {
+        void insert(std::wstring_view s, SIZE sz) {
             ExtentState* st = ThreadExtentState();
             if (st->extent.size() >= st->maxEntries) st->extent.clear();
-            st->extent.emplace(s, sz);
+            st->extent.emplace(std::wstring(s), sz);
         }
 
         size_t size() {
@@ -12760,7 +13271,7 @@ namespace detail {
         g_fontGeneration.fetch_add(1, std::memory_order_release);
     }
 
-    inline SIZE MeasureTextPx(const std::wstring& s) {
+    inline SIZE MeasureTextPx(std::wstring_view s) {
         // Resolve the thread's state. The FLS slot also arranges for the
         // measuring DC to be released when the thread exits.
         ExtentState* c = MeasureState();
@@ -12806,12 +13317,12 @@ namespace detail {
         if (const SIZE* hit = cache.find(s)) return *hit;
 
         SIZE sz{};
-        GetTextExtentPoint32W(c->dc, s.c_str(), (int)s.size(), &sz);
+        GetTextExtentPoint32W(c->dc, s.data(), (int)s.size(), &sz);
         cache.insert(s, sz);
         return sz;
     }
 
-    inline double MeasureTextDip(const std::wstring& s) {
+    inline double MeasureTextDip(std::wstring_view s) {
         return PxToDip((double)MeasureTextPx(s).cx);
     }
 
@@ -12822,7 +13333,7 @@ namespace detail {
     // extent for the width and the DIP height (or vice versa) produces
     // a control that is too wide on a high-DPI monitor while its text
     // is clipped vertically.
-    inline Size MeasureTextDipSize(const std::wstring& s) {
+    inline Size MeasureTextDipSize(std::wstring_view s) {
         const SIZE px = MeasureTextPx(s);
         return { PxToDip((double)px.cx), PxToDip((double)px.cy) };
     }
@@ -12860,17 +13371,8 @@ namespace detail {
         std::wstring out;
         out.reserve(text.size() + 16);
 
-        // Per-character width cache (optimize hot loop in character-by-character breaking)
-        // Most text uses a small character set, so this cache reduces substring allocations.
-        std::unordered_map<wchar_t, double> charWidthCache;
-        auto MeasureChar = [&](wchar_t ch) -> double {
-            auto it = charWidthCache.find(ch);
-            if (it != charWidthCache.end()) return it->second;
-            // Measure and cache; avoids std::wstring allocation in the loop
-            double w = MeasureTextDip(std::wstring(1, ch));
-            charWidthCache[ch] = w;
-            return w;
-        };
+        // Single-character widths come from the extent cache (keyed by
+        // string_view now), so no per-call unordered_map is needed here.
 
         // The current line, and the width it occupies.
         std::wstring line;
@@ -12891,25 +13393,21 @@ namespace detail {
         // character by character - the caller asked for a hard limit, and
         // both dropping the word and letting it overflow would be wrong.
         //
-        // The type is spelled out because the lambda calls itself: a
-        // deduced `auto` type cannot be used before its deduction is
-        // complete.
-        std::function<void(const std::wstring&)> appendWord =
-            [&](const std::wstring& word) {
+        auto appendWord = [&](std::wstring_view word) {
             const double wordW = MeasureTextDip(word);
+            if (!line.empty() && lineW + spaceW + wordW > maxWidthDip) {
+                flushLine();
+            }
             if (line.empty()) {
-                // The word starts the line.
                 if (wordW <= maxWidthDip) {
-                    line = word;
+                    line.assign(word);
                     lineW = wordW;
                     return;
                 }
-                // The word is wider than the whole line: break it up.
-                // Use per-character cache to avoid substr allocations.
                 std::wstring piece;
                 double pieceW = 0.0;
                 for (wchar_t ch : word) {
-                    const double chW = MeasureChar(ch);
+                    const double chW = MeasureTextDip(std::wstring_view(&ch, 1));
                     if (!piece.empty() && pieceW + chW > maxWidthDip) {
                         out += piece;
                         out += L"\r\n";
@@ -12923,18 +13421,9 @@ namespace detail {
                 lineW = pieceW;
                 return;
             }
-            // The line already has content: the word fits only if there
-            // is room for it AND for the space in front of it.
-            if (lineW + spaceW + wordW <= maxWidthDip) {
-                line += L" ";
-                line += word;
-                lineW += spaceW + wordW;
-                return;
-            }
-            // It does not fit: finish this line and retry the word on a
-            // fresh one.
-            flushLine();
-            appendWord(word);
+            line += L" ";
+            line += word;
+            lineW += spaceW + wordW;
         };
 
         // Walk the text, splitting it into paragraphs at explicit line
@@ -12963,7 +13452,7 @@ namespace detail {
                 if (w >= stop) break;
                 size_t wordEnd = w;
                 while (wordEnd < stop && text[wordEnd] != L' ') ++wordEnd;
-                appendWord(text.substr(w, wordEnd - w));
+                appendWord(std::wstring_view(text.data() + w, wordEnd - w));
                 w = wordEnd;
             }
 
@@ -13006,11 +13495,69 @@ namespace detail {
     // the height is the number of lines times the row height.
     inline int WrappedLineCount(const std::wstring& text, double maxWidthDip) {
         if (text.empty()) return 0;
-        const std::wstring wrapped = WrapText(text, maxWidthDip);
-        if (wrapped.empty()) return 0;
-        int lines = 1;
-        for (size_t i = 0; i + 1 < wrapped.size(); ++i)
-            if (wrapped[i] == L'\r' && wrapped[i + 1] == L'\n') ++lines;
+        if (maxWidthDip <= 0.0) {
+            // Mirrors WrapText's no-limit return, but hard breaks still count.
+            int lines = 1;
+            for (size_t i = 0; i < text.size(); ++i)
+                if (text[i] == L'\n') ++lines;
+            if (!text.empty() && text.back() == L'\n') --lines;
+            return lines;
+        }
+        // Count lines with the same greedy rules as WrapText, without
+        // materializing the wrapped string (measurement runs hot).
+        const double spaceW = MeasureTextDip(L" ");
+        int lines = 0;
+        double lineW = 0.0;
+        bool lineHas = false;
+        auto breakLongWord = [&](std::wstring_view word) {
+            double pieceW = 0.0;
+            bool pieceHas = false;
+            for (wchar_t ch : word) {
+                const double chW = MeasureTextDip(std::wstring_view(&ch, 1));
+                if (pieceHas && pieceW + chW > maxWidthDip) {
+                    ++lines; pieceHas = false; pieceW = 0.0;
+                }
+                pieceHas = true; pieceW += chW;
+            }
+            lineHas = pieceHas; lineW = pieceW;
+        };
+        auto appendWord = [&](std::wstring_view word) {
+            const double wordW = MeasureTextDip(word);
+            if (lineHas && lineW + spaceW + wordW > maxWidthDip) {
+                ++lines; lineHas = false; lineW = 0.0;
+            }
+            if (!lineHas) {
+                if (wordW <= maxWidthDip) { lineHas = true; lineW = wordW; }
+                else breakLongWord(word);
+                return;
+            }
+            lineW += spaceW + wordW;
+        };
+        size_t i = 0;
+        const size_t n = text.size();
+        while (true) {
+            size_t paraEnd = text.find(L'\n', i);
+            const bool lastPara = (paraEnd == std::wstring::npos);
+            if (lastPara) paraEnd = n;
+            size_t stop = paraEnd;
+            if (stop > i && text[stop - 1] == L'\r') --stop;
+            size_t w = i;
+            while (w < stop) {
+                while (w < stop && text[w] == L' ') ++w;
+                if (w >= stop) break;
+                size_t wordEnd = w;
+                while (wordEnd < stop && text[wordEnd] != L' ') ++wordEnd;
+                appendWord(std::wstring_view(text.data() + w, wordEnd - w));
+                w = wordEnd;
+            }
+            if (!lastPara) {
+                ++lines; lineHas = false; lineW = 0.0;
+            } else if (lineHas) {
+                ++lines;
+            }
+            if (lastPara) break;
+            i = paraEnd + 1;
+        }
         return lines;
     }
 
@@ -13026,6 +13573,18 @@ namespace detail {
     // a child window of class "ScrollBar", and its width is exactly the
     // space the columns must not use.
     //
+    // Visit every direct child window of `parent`, in z-order. One
+    // place: the raw GetWindow(GW_CHILD/GW_HWNDNEXT) walk was spelled
+    // out at the scrollbar probe below and in Radio::CollectGroupRadios.
+    // The callback returns false to stop early.
+    template <class Fn>
+    inline void ForEachChildWindow(HWND parent, Fn&& fn) {
+        for (HWND child = ::GetWindow(parent, GW_CHILD); child;
+             child = ::GetWindow(child, GW_HWNDNEXT)) {
+            if (!fn(child)) break;
+        }
+    }
+
     // The child is found with GetWindow(hwnd, GW_CHILD) rather than
     // FindWindowEx, because the scrollbar is not guaranteed to be the
     // first child (the header is), so the siblings are walked until one
@@ -13039,19 +13598,20 @@ namespace detail {
     // view.
     inline int VerticalScrollbarWidthPx(HWND parent) {
         if (!parent) return 0;
-        for (HWND child = ::GetWindow(parent, GW_CHILD); child;
-             child = ::GetWindow(child, GW_HWNDNEXT)) {
+        int result = 0;
+        ForEachChildWindow(parent, [&](HWND child) {
             wchar_t cls[32]{};
-            if (!::GetClassNameW(child, cls, 32)) continue;
-            if (wcscmp(cls, L"ScrollBar") != 0) continue;
+            if (!::GetClassNameW(child, cls, 32)) return true;
+            if (wcscmp(cls, L"ScrollBar") != 0) return true;
             RECT r{};
-            if (!::GetWindowRect(child, &r)) continue;
+            if (!::GetWindowRect(child, &r)) return true;
             const int w = r.right - r.left;
             const int h = r.bottom - r.top;
             // Vertical scrollbar: narrow and tall.
-            if (w > 0 && h > w) return w;
-        }
-        return 0;
+            if (w > 0 && h > w) { result = w; return false; }
+            return true;
+        });
+        return result;
     }
 
     // Resolve the `kInherit` sentinels of a container's spacing and
@@ -13738,8 +14298,7 @@ namespace detail {
         // it, the selection never moves, and no TCN_SELCHANGE is sent.
         // The UP is swallowed too, so the control does not start a
         // drag/select gesture from a click that was not on a tab.
-        if (self && m == WM_LBUTTONDOWN && self->kind() &&
-            wcscmp(self->kind(), L"TabControl") == 0)
+        if (self && m == WM_LBUTTONDOWN && self->kindId() == WidgetKind::TabControl)
         {
             TabControl_* tc = static_cast<TabControl_*>(self);
             if (tc->closeButton && tc->hwnd) {
@@ -13752,8 +14311,7 @@ namespace detail {
                 }
             }
         }
-        if (self && m == WM_LBUTTONUP && self->kind() &&
-            wcscmp(self->kind(), L"TabControl") == 0)
+        if (self && m == WM_LBUTTONUP && self->kindId() == WidgetKind::TabControl)
         {
             TabControl_* tc = static_cast<TabControl_*>(self);
             if (tc->closeButton && tc->hwnd) {
@@ -14222,7 +14780,7 @@ inline ScrollView* Application::scrollViewAtPoint(int screenX, int screenY,
         if (!win.root) return;
         detail::WalkDeep(win.root, [&](Widget& w) {
             if (!w.visible) return;
-            if (!w.kind() || wcscmp(w.kind(), L"ScrollView") != 0) return;
+            if (w.kindId() != WidgetKind::ScrollView) return;
             auto& sv = static_cast<ScrollView&>(w);
 
             // ScrollView is a pure container and has no hwnd of its
@@ -14343,7 +14901,7 @@ inline ScrollView* Application::soleScrollView() {
         detail::WalkDeep(win->root, [&](Widget& w) {
             if (extra) return;
             if (!w.visible) return;
-            if (!w.kind() || wcscmp(w.kind(), L"ScrollView") != 0) return;
+            if (w.kindId() != WidgetKind::ScrollView) return;
             if (found) { extra = true; return; }
             found = static_cast<ScrollView*>(&w);
         });
@@ -14504,22 +15062,42 @@ namespace detail {
     // the rule is simply: children go where the container put them. This is
     // the single function that decides it, so a widget added at runtime
     // lands in exactly the same place as one that was there from the start.
+    // Does this widget handle the navigation keys itself?
+    //
+    // Home, End, PageUp and PageDown have a documented meaning inside a
+    // text-editing or list control (the caret moves, the list pages), so
+    // the ScrollView's own handling of them must not steal the key.
+    inline bool IsKeyConsumingControl(const Widget* w) {
+        if (!w) return false;
+        switch (w->kindId()) {
+            case WidgetKind::Edit:
+            case WidgetKind::RichEdit:
+            case WidgetKind::ListBox:
+            case WidgetKind::ComboBox:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     inline HWND ChildParentHwnd(Widget* parent) {
         if (!parent) return nullptr;
         // A container with its own window hosts its children inside it.
-        const wchar_t* k = parent->kind();
-        if (k) {
-            if (wcscmp(k, L"GroupBox")   == 0) return parent->hwnd;
-            if (wcscmp(k, L"TabControl") == 0) return parent->hwnd;
-            if (wcscmp(k, L"Rebar")      == 0) return parent->hwnd;
-            if (wcscmp(k, L"Pager")      == 0) return parent->hwnd;
-            if (wcscmp(k, L"ScrollView") == 0) {
+        switch (parent->kindId()) {
+            case WidgetKind::GroupBox:
+            case WidgetKind::TabControl:
+            case WidgetKind::Rebar:
+            case WidgetKind::Pager:
+                return parent->hwnd;
+            case WidgetKind::ScrollView: {
                 // The ScrollView's body lives in its viewport window, not in
                 // the ScrollView itself (the ScrollView has no HWND of its
                 // own — see ScrollView_::OnCreate).
                 auto* sv = static_cast<ScrollView_*>(parent);
                 return sv->viewport;
             }
+            default:
+                break;
         }
         // Everything else: the window the container itself lives in.
         return parent->hostSet_ ? parent->hostHwnd_ : parent->parentHwnd;
@@ -15003,9 +15581,8 @@ inline void Application::layoutRoot(Win& w) {
     int topH = 0, bottomH = 0;
         int menuH = GetMenu(w.hwnd) ? (int)detail::kMenuStripHeight : 0;
     for (auto& c : w.children) {
-        const wchar_t* k = c->kind();
-        if (!k) continue;
-        if (wcscmp(k, L"Statusbar") == 0) {
+        switch (c->kindId()) {
+        case WidgetKind::Statusbar: {
             // Measure prefers statusbar at its default 20 DIPs.
             Size cs = c->OnMeasure({ (double)cw, (double)(ch - menuH - topH - bottomH) });
             // The bar MUST be arranged, not merely measured.
@@ -15023,20 +15600,36 @@ inline void Application::layoutRoot(Win& w) {
             const double barH = std::lround(cs.h);
             c->OnArrange({ 0.0, (double)ch - bottomH - barH, (double)cw, barH });
             bottomH += (int)barH;
-        } else if (wcscmp(k, L"Toolbar") == 0) {
-            // CCS_TOP-style toolbars take from the top edge.
+            break;
+        }
+        case WidgetKind::Toolbar: {
+            // CCS_TOP-style toolbars take from the top edge. Arrange with
+            // the same rounded height topH advances by, so stacked bars
+            // tile edge-to-edge instead of overlapping/gapping by the
+            // rounding residue.
             Size cs = c->OnMeasure({ (double)cw, (double)(ch - menuH - topH - bottomH) });
-            c->OnArrange({ 0.0, (double)(menuH + topH), (double)cw, cs.h });
-            topH += (int)std::lround(cs.h);
-        } else if (wcscmp(k, L"Rebar") == 0) {
+            const double barH = std::lround(cs.h);
+            c->OnArrange({ 0.0, (double)(menuH + topH), (double)cw, barH });
+            topH += (int)barH;
+            break;
+        }
+        case WidgetKind::Rebar: {
             Size cs = c->OnMeasure({ (double)cw, (double)(ch - menuH - topH - bottomH) });
-            c->OnArrange({ 0.0, (double)(menuH + topH), (double)cw, cs.h });
-            topH += (int)std::lround(cs.h);
-        } else if (wcscmp(k, L"Pager") == 0) {
+            const double barH = std::lround(cs.h);
+            c->OnArrange({ 0.0, (double)(menuH + topH), (double)cw, barH });
+            topH += (int)barH;
+            break;
+        }
+        case WidgetKind::Pager: {
             // Pager anchored to the top (most common case in this SDK).
             Size cs = c->OnMeasure({ (double)cw, (double)(ch - menuH - topH - bottomH) });
-            c->OnArrange({ 0.0, (double)(menuH + topH), (double)cw, cs.h });
-            topH += (int)std::lround(cs.h);
+            const double barH = std::lround(cs.h);
+            c->OnArrange({ 0.0, (double)(menuH + topH), (double)cw, barH });
+            topH += (int)barH;
+            break;
+        }
+        default:
+            break;
         }
     }
 
@@ -15046,6 +15639,11 @@ inline void Application::layoutRoot(Win& w) {
         static_cast<double>(cw),
         static_cast<double>(ch - menuH - topH - bottomH)
     };
+    const double inset = std::max(0.0, ResolveMetric(w.owner ? w.owner->contentPadding : kInherit, ActiveMetrics().padding));
+    const double insetX = std::min(inset, std::max(0.0, rootRect.w) / 2);
+    const double insetY = std::min(inset, std::max(0.0, rootRect.h) / 2);
+    rootRect = {rootRect.x + insetX, rootRect.y + insetY,
+                std::max(0.0, rootRect.w - insetX * 2), std::max(0.0, rootRect.h - insetY * 2)};
     // Measure. The result is intentionally discarded: the root always gets
     // arranged to fill the remaining client area (see below), so its
     // preferred size only ever mattered to the caller of measure.
@@ -15073,9 +15671,8 @@ inline void Application::layoutRoot(Win& w) {
     };
     std::vector<ContainerBodyTask> bodyTasks;
     detail::WalkDeep(w.root, [&](Widget& childW) {
-        const wchar_t* k = childW.kind();
-        if (!k) return;
-        if (wcscmp(k, L"GroupBox") == 0) {
+        switch (childW.kindId()) {
+        case WidgetKind::GroupBox: {
             auto& gb = static_cast<GroupBox_&>(childW);
             if (gb.body) {
                 // The rect is computed when the task runs, from the
@@ -15083,23 +15680,28 @@ inline void Application::layoutRoot(Win& w) {
                 // task loop.
                 bodyTasks.push_back({ &childW, gb.body.get(), Rect{} });
             }
-        } else if (wcscmp(k, L"TabControl") == 0) {
+            break;
+        }
+        case WidgetKind::TabControl: {
             auto& tc = static_cast<TabControl_&>(childW);
             for (auto& tp : tc.tabs) {
                 if (tp.body) {
                     bodyTasks.push_back({ &childW, tp.body.get(), Rect{} });
                 }
             }
-        } else if (wcscmp(k, L"ScrollView") == 0) {
-        // ScrollView_ is deliberately NOT given a body task here.
-        //
-        // ScrollView_::OnArrange is the single authority for its body:
-        // it measures unconstrained, lays out at content size, and
-        // applies the scroll offset itself. A body task here would
-        // re-arrange the body afterwards, clobbering the scroll offset
-        // and clamping the body to the viewport instead of its content
-        // size.
-        } else if (wcscmp(k, L"Pager") == 0) {
+            break;
+        }
+        case WidgetKind::ScrollView:
+            // ScrollView_ is deliberately NOT given a body task here.
+            //
+            // ScrollView_::OnArrange is the single authority for its body:
+            // it measures unconstrained, lays out at content size, and
+            // applies the scroll offset itself. A body task here would
+            // re-arrange the body afterwards, clobbering the scroll offset
+            // and clamping the body to the viewport instead of its content
+            // size.
+            break;
+        case WidgetKind::Pager: {
             // Pager's body field is named `content` rather than `body`,
             // but it is just another container body: Pager_::OnArrange
             // does not lay it out itself, so this pass owns its rect.
@@ -15107,6 +15709,10 @@ inline void Application::layoutRoot(Win& w) {
             if (pg.content) {
                 bodyTasks.push_back({ &childW, pg.content.get(), Rect{} });
             }
+            break;
+        }
+        default:
+            break;
         }
     });
     for (auto& t : bodyTasks) {
@@ -15128,20 +15734,23 @@ inline void Application::layoutRoot(Win& w) {
 // Computing it here means it is always derived from the bounds the
 // container was just arranged into.
         const Rect containerBounds = t.container->bounds_;
-        const wchar_t* ck = t.container->kind();
-        if (ck && wcscmp(ck, L"GroupBox") == 0) {
+        switch (t.container->kindId()) {
+        case WidgetKind::GroupBox:
             t.localRect = { detail::kGroupBoxSideInset,
                             detail::kGroupBoxChromeTop,
                             std::max(0.0, containerBounds.w - 2 * detail::kGroupBoxSideInset),
                             std::max(0.0, containerBounds.h - detail::kGroupBoxChrome) };
-        } else if (ck && wcscmp(ck, L"TabControl") == 0) {
+            break;
+        case WidgetKind::TabControl:
             t.localRect = { detail::kTabBodyInsetL,
                             detail::kTabBodyInsetT,
                             std::max(0.0, containerBounds.w - detail::kTabBodyInsetL - detail::kTabBodyInsetR),
                             std::max(0.0, containerBounds.h - detail::kTabBodyInsetT - detail::kTabBodyInsetB) };
-        } else {
+            break;
+        default:
             // The Pager's content fills the pager's own box.
             t.localRect = { 0.0, 0.0, containerBounds.w, containerBounds.h };
+            break;
         }
 #ifndef NDEBUG
         if (detail::TraceEnabled()) {
@@ -15241,6 +15850,12 @@ namespace detail {
     // triggers ONE layout instead of three. Without it, adding N widgets
     // to a live tree would run N full measure/arrange/sync passes over the
     // whole window — an O(N²) cost for a batch insert.
+    inline void FlushBatchRelayout(Widget* w) {
+        if (!w) return;
+        Application* app = g_currentApp;
+        if (app) app->relayout(w);
+    }
+
     inline void OnChildrenAdded(Widget* parent) {
         if (!parent) return;
         Application* app = g_currentApp;
@@ -15465,7 +16080,7 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
             for (auto& w : app->windows) {
                 if (w->hwnd != hWnd) continue;
                 for (auto& c : w->children) {
-                    if (!c->kind() || wcscmp(c->kind(), L"MenuBar") != 0) continue;
+                    if (c->kindId() != WidgetKind::MenuBar) continue;
                     mb = static_cast<MenuBar*>(c.get());
                     break;
                 }
@@ -15474,7 +16089,7 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
                 if (w->root) {
                     detail::WalkDeep(w->root, [&](Widget& c) {
                         if (mb) return;
-                        if (c.kind() && wcscmp(c.kind(), L"MenuBar") == 0)
+                        if (c.kindId() == WidgetKind::MenuBar)
                             mb = static_cast<MenuBar*>(&c);
                     });
                 }
@@ -15802,12 +16417,7 @@ static LRESULT CALLBACK AppWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
             // Never steal keys from a text-editing or list control: those
             // have their own, documented meaning for these keys (Home/End move
             // the caret, PageUp/PageDown page the list, ...).
-              if (fw && (fw->kind() &&
-                         (wcscmp(fw->kind(), L"Edit")      == 0 ||
-                          wcscmp(fw->kind(), L"RichEdit")  == 0 ||
-                          wcscmp(fw->kind(), L"ListBox")   == 0 ||
-                          wcscmp(fw->kind(), L"ComboBox")  == 0)))
-                  break;
+              if (fw && detail::IsKeyConsumingControl(fw)) break;
             ScrollView* sv = app->scrollViewAtPoint(0, 0, focus);
             // Fallback: focus is not inside any ScrollView. If the window
             // contains exactly one, that is unambiguously the one the user
@@ -16329,24 +16939,27 @@ inline UINT_PTR Application::StartTimer(UINT intervalMs, std::function<void()> c
     if (!callback) return 0;
     if (intervalMs == 0) intervalMs = 1;   // a zero period is not legal
 
-    const UINT_PTR id = nextTimerId++;
+    // Window timers use our id; thread timers receive an id allocated by
+    // Windows. Always retain the returned id so dispatch and cancellation
+    // address the timer that actually exists.
+    while (nextTimerId == 0 || timers.count(nextTimerId)) ++nextTimerId;
+    const UINT_PTR requestedId = nextTimerId++;
+    const UINT_PTR id = ::SetTimer(hwnd, hwnd ? requestedId : 0, intervalMs, nullptr);
+    if (!id) return 0;
+    // Thread and window timer ids occupy different native namespaces but
+    // share this SDK table. Reject a collision rather than overwrite a live
+    // callback (and leave its native timer running).
+    if (timers.count(id)) {
+        ::KillTimer(hwnd, id);
+        return 0;
+    }
     TimerEntry entry;
     entry.id = id;
     entry.intervalMs = intervalMs;
     entry.callback = std::move(callback);
     entry.hwnd = hwnd;
     entry.owner = owner;
-    timers[id] = std::move(entry);
-
-    // The native timer is started with the SDK's id, so the WM_TIMER
-    // handler can find the entry directly.
-    if (hwnd) {
-        ::SetTimer(hwnd, id, intervalMs, nullptr);
-    } else {
-        // An application-level timer: the WM_TIMER goes to the thread's
-        // queue, and the message loop routes it back here.
-        ::SetTimer(nullptr, id, intervalMs, nullptr);
-    }
+    timers.emplace(id, std::move(entry));
     return id;
 }
 
@@ -16999,7 +17612,7 @@ inline int Window::showImpl(Application& app, HWND owner, bool modal) {
     // collect overlays (statusbars etc) and menus
     for (auto& e : overlays) win->children.push_back(std::move(e));
     for (auto& e : extras) {
-        if (e->kind() && wcscmp(e->kind(), L"MenuBar") == 0) {
+        if (e->kindId() == WidgetKind::MenuBar) {
             win->children.insert(win->children.begin(), std::move(e));
         } else {
             win->children.push_back(std::move(e));
@@ -17653,7 +18266,7 @@ inline void Widget::ApplyVisible(bool show) {
     // The `visible` half of the answer is the widget's OWN flag, so the
     // native bit alone is not enough: a widget the application hid stays
     // hidden even when the container says "show".
-    const bool wantVisible = (show && visible);
+    const bool wantVisible = show && IsEffectivelyVisible();
     const LONG style = ::GetWindowLongW(hwnd, GWL_STYLE);
     const bool isVisible = (style & WS_VISIBLE) != 0;
     if (isVisible == wantVisible) return;
@@ -17695,6 +18308,122 @@ struct GridSizer {
     std::vector<double> colW;
     std::vector<double> rowH;
 
+    // Resolve ONE axis (columns or rows). The two axes used to carry two
+    // near-identical copies of this (~140 lines) whose subtle differences
+    // were the actual semantics, spelled out by the flags:
+    //
+    //   * `starIncludesAuto` -- COLUMN Auto tracks take a weighted share
+    //     of the leftover ON TOP of their content minimum; ROW Auto
+    //     tracks are content-sized only (absorbing leftover would push
+    //     the last row off the grid). Only Fill is a star on the row axis.
+    //   * `subtractBase` -- ROW Fill tracks reserve their content minimum
+    //     before Percent/Fill divide the remainder; COLUMN Fill tracks
+    //     start from zero.
+    //
+    // Order is identical on both axes: Fixed (proportionally clamped to
+    // the box), then content baselines, then Percent (eroded past 100%),
+    // then star shares, then a final proportional clamp so the tracks
+    // plus gaps never exceed the offered size.
+    static void ResolveAxis(const std::vector<GridLength>& tracks,
+                            const std::vector<double>& contentMin,
+                            double avail, bool subtractBase,
+                            bool starIncludesAuto,
+                            std::vector<double>& out) {
+        const int n = (int)tracks.size();
+        auto weight = [](const GridLength& t) {
+            return t.value > 0 ? t.value : 1.0;
+        };
+        auto isStar = [&](const GridLength& t) {
+            return t.unit == GridUnit::Fill ||
+                   (starIncludesAuto && t.unit == GridUnit::Auto);
+        };
+        auto isBase = [&](const GridLength& t) {
+            return t.unit == GridUnit::Auto ||
+                   (!starIncludesAuto && t.unit == GridUnit::Fill);
+        };
+
+        double totalFixed = 0, totalPercent = 0, totalStar = 0;
+        for (int i = 0; i < n; ++i) {
+            switch (tracks[i].unit) {
+                case GridUnit::Fixed:
+                    out[i] = std::max(0.0, tracks[i].value);
+                    totalFixed += out[i];
+                    break;
+                case GridUnit::Percent:
+                    totalPercent += std::max(0.0, tracks[i].value);
+                    break;
+                case GridUnit::Fill:
+                    totalStar += weight(tracks[i]);
+                    break;
+                case GridUnit::Auto:
+                    if (starIncludesAuto) totalStar += weight(tracks[i]);
+                    break;
+            }
+        }
+        // Content baselines for the base tracks.
+        for (int i = 0; i < n; ++i)
+            if (isBase(tracks[i])) out[i] = contentMin[i];
+
+        // Fixed tracks are honoured verbatim unless they exceed the box,
+        // in which case they shrink proportionally (never the content
+        // tracks -- squashing a pinned track's neighbours instead would
+        // invert what Fixed means). The running total is REPLACED by the
+        // scaled sum, not decremented by it.
+        if (totalFixed > avail && totalFixed > 0) {
+            const double k = avail / totalFixed;
+            double scaled = 0;
+            for (int i = 0; i < n; ++i) {
+                if (tracks[i].unit == GridUnit::Fixed) {
+                    out[i] *= k;
+                    scaled += out[i];
+                }
+            }
+            totalFixed = scaled;
+        }
+
+        double remaining = avail - totalFixed;
+        if (subtractBase) {
+            double baseSum = 0;
+            for (int i = 0; i < n; ++i)
+                if (isBase(tracks[i])) baseSum += out[i];
+            remaining = std::max(0.0, remaining - baseSum);
+        }
+
+        // Percent tracks divide what is left; a set summing past 100% is
+        // eroded so it cannot over-allocate.
+        if (totalPercent > 0 && remaining > 0) {
+            double sumPercent = 0;
+            for (int i = 0; i < n; ++i) {
+                if (tracks[i].unit != GridUnit::Percent) continue;
+                out[i] = remaining * std::max(0.0, tracks[i].value) / 100.0;
+                sumPercent += out[i];
+            }
+            remaining -= std::min(remaining, sumPercent);
+        }
+
+        // Star tracks split whatever is still free, weighted by value.
+        if (totalStar > 0 && remaining > 0) {
+            for (int i = 0; i < n; ++i) {
+                if (!isStar(tracks[i])) continue;
+                out[i] += remaining * weight(tracks[i]) / totalStar;
+            }
+        }
+
+        double sum = 0;
+        for (int i = 0; i < n; ++i) {
+            if (out[i] < 0) out[i] = 0;
+            sum += out[i];
+        }
+        // Last-resort clamp: content/fill tracks that could not shrink
+        // above can still sum past the box (there is no
+        // LVM_GETSUBITEMCOUNT-style query to see extra content), so scale
+        // proportionally rather than paint outside the given rect.
+        if (sum > avail && sum > 0) {
+            const double k = avail / sum;
+            for (int i = 0; i < n; ++i) out[i] *= k;
+        }
+    }
+
     // Resolve every column width and row height for a content box of
     // `innerW x innerH`, given the grid's track definitions, its spacing,
     // and the per-cell content minimums.
@@ -17722,115 +18451,28 @@ struct GridSizer {
         double availW = std::max(0.0, innerW - gapW);
         double availH = std::max(0.0, innerH - gapH);
 
-        // ── columns ──
-        double totalFixed = 0, totalPercent = 0, totalStar = 0;
-        for (int c = 0; c < nc; ++c) {
-            switch (columns[c].unit) {
-                case GridUnit::Fixed:   out.colW[c] = std::max(0.0, columns[c].value); totalFixed += out.colW[c]; break;
-                case GridUnit::Percent: totalPercent += std::max(0.0, columns[c].value); break;
-                case GridUnit::Fill:
-                case GridUnit::Auto:   totalStar += columns[c].value > 0 ? columns[c].value : 1.0; break;
-            }
-        }
-        // Auto columns take their content minimum first.
-        for (int c = 0; c < nc; ++c) {
-            if (columns[c].unit != GridUnit::Auto) continue;
-            double m = 0;
-            for (int r = 0; r < nr; ++r) m = std::max(m, colMin[c][r]);
-            out.colW[c] = m;
-        }
-
-        // Fixed columns are honoured verbatim but may not exceed the space
-        // available: clamp them proportionally so a 3x300 column set inside a
-        // 400-wide box shrinks to fit instead of painting off the right edge.
-        if (totalFixed > availW && totalFixed > 0) {
-            const double k = availW / totalFixed;
-            for (int c = 0; c < nc; ++c) {
-                if (columns[c].unit == GridUnit::Fixed) {
-                    out.colW[c] *= k;
-                    totalFixed -= out.colW[c];   // keep the running total in sync
-                }
-            }
-        }
-
-        double remainingW = availW - totalFixed;
-
-        // Percent tracks are allocated out of what is left after Fixed, and
-        // a set summing past 100% is eroded down so it cannot over-allocate.
-        if (totalPercent > 0 && remainingW > 0) {
-            double sumPercent = 0;
-            for (int c = 0; c < nc; ++c) {
-                if (columns[c].unit != GridUnit::Percent) continue;
-                out.colW[c] = remainingW * std::max(0.0, columns[c].value) / 100.0;
-                sumPercent += out.colW[c];
-            }
-            remainingW -= std::min(remainingW, sumPercent);
-        }
-        // Star tracks split whatever is still free.
-        if (totalStar > 0 && remainingW > 0) {
-            for (int c = 0; c < nc; ++c) {
-                if (columns[c].unit != GridUnit::Auto && columns[c].unit != GridUnit::Fill) continue;
-                const double w = columns[c].value > 0 ? columns[c].value : 1.0;
-                out.colW[c] += remainingW * w / totalStar;
-            }
-        }
-        // Anything still zero-width (Auto in an empty column, Fill with no
-        // free space left) collapses rather than disappearing silently.
-        for (int c = 0; c < nc; ++c) {
-            if (out.colW[c] < 0) out.colW[c] = 0;
-        }
-
-        // ── rows ──
-        double totalFixedH = 0;
-        for (int r = 0; r < nr; ++r) {
-            if (rows[r].unit != GridUnit::Fixed) continue;
-            out.rowH[r] = std::max(0.0, rows[r].value);
-            totalFixedH += out.rowH[r];
-        }
-        for (int r = 0; r < nr; ++r) {
-            if (rows[r].unit != GridUnit::Auto && rows[r].unit != GridUnit::Fill) continue;
-            double m = 0;
-            for (int c = 0; c < nc; ++c) m = std::max(m, rowMin[r][c]);
-            out.rowH[r] = m;
-        }
-        if (totalFixedH > availH && totalFixedH > 0) {
-            const double k = availH / totalFixedH;
-            for (int r = 0; r < nr; ++r) {
-                if (rows[r].unit != GridUnit::Fixed) {
-                    out.rowH[r] *= k;
-                    totalFixedH -= out.rowH[r];
-                }
-            }
-        }
-        // Remaining Auto rows keep their content height. Only Fill rows are
-        // stretch tracks; letting an Auto (content-sized) row absorb the
-        // leftover height would inflate it past its content and push the
-        // last row off the bottom of the grid.
-        double remainingH = availH - totalFixedH;
-        int nStretchRows = 0;
-        for (int r = 0; r < nr; ++r)
-            if (rows[r].unit == GridUnit::Fill) ++nStretchRows;
-        if (remainingH > 0 && nStretchRows > 0) {
+        // Content minimums per track.
+        std::vector<double> colContent(nc, 0.0), rowContent(nr, 0.0);
+        for (int c = 0; c < nc; ++c)
             for (int r = 0; r < nr; ++r)
-                if (rows[r].unit == GridUnit::Fill) out.rowH[r] += remainingH / nStretchRows;
-        }
-        for (int r = 0; r < nr; ++r) if (out.rowH[r] < 0) out.rowH[r] = 0;
+                colContent[c] = std::max(colContent[c], colMin[c][r]);
+        for (int r = 0; r < nr; ++r)
+            for (int c = 0; c < nc; ++c)
+                rowContent[r] = std::max(rowContent[r], rowMin[r][c]);
 
-        // ── final clamp ──
-        // Auto/Fill tracks that could not be shrunk by the Fixed clamp above
-        // (because they are content-sized, not fixed) can still sum past the
-        // box. Clamp them proportionally as a last resort so the grid's
-        // painted area never exceeds the rect it was given.
-        double sumW = 0; for (int c = 0; c < nc; ++c) sumW += out.colW[c];
-        if (sumW > availW && sumW > 0) {
-            const double k = availW / sumW;
-            for (int c = 0; c < nc; ++c) out.colW[c] *= k;
-        }
-        double sumH = 0; for (int r = 0; r < nr; ++r) sumH += out.rowH[r];
-        if (sumH > availH && sumH > 0) {
-            const double k = availH / sumH;
-            for (int r = 0; r < nr; ++r) out.rowH[r] *= k;
-        }
+        // Columns: Auto tracks are both content-sized AND star tracks
+        // (they grow past their content); their content minimum is NOT
+        // subtracted from the free space the Percent/Star tracks divide.
+        ResolveAxis(columns, colContent, availW,
+                    /*subtractBase=*/false, /*starIncludesAuto=*/true,
+                    out.colW);
+        // Rows: only Fill is a star track; Auto rows keep exactly their
+        // content height, and Auto+Fill content baselines are reserved
+        // before Percent/Fill divide what remains.
+        ResolveAxis(rows, rowContent, availH,
+                    /*subtractBase=*/true, /*starIncludesAuto=*/false,
+                    out.rowH);
+
         return out;
     }
 };
@@ -18447,10 +19089,12 @@ inline Size VStack::OnMeasure(Size available) {
     // See detail::ChildSizeCache for the measurement.
     std::vector<Size> childSizes;
     childSizes.reserve(children.size());
+    double measuredGaps = 0;
     for (auto& c : children) {
         if (!c->visible) { childSizes.push_back(Size{ 0.0, 0.0 }); continue; }
+        if (nVisible > 0) measuredGaps += spacing;
         ++nVisible;
-        Size childAvail{ availW, availH - totalFixedH };
+        Size childAvail{ availW, availH - totalFixedH - measuredGaps };
         Size cs = c->OnMeasure(childAvail);
         if (cs.h <= 0) cs.h = 0;
         if (cs.w <= 0) cs.w = 0;
@@ -18487,13 +19131,19 @@ inline Size VStack::OnMeasure(Size available) {
     // what lets a caller reserve exactly N DIPs for a stack (and, combined
     // with the overflow logic in OnArrange, clip/shrink the content to fit)
     // instead of having to fake it with a Grid.
-    if (fixedHeightDip() > 0) prefH_ = fixedHeightDip();
-    if (fixedWidthDip()  > 0) prefW_ = fixedWidthDip();
-    // A stack typically wants all available width. The caller's own hint
-    // (setFlexGrow) is preserved — it is the LARGER of the two that wins,
-    // and a caller who asked for a specific ratio gets it.
+    if (fixedHeightDip() > 0) { prefH_ = fixedHeightDip(); minH_ = prefH_; }
+    if (fixedWidthDip()  > 0) { prefW_ = fixedWidthDip();  minW_ = prefW_; }
+    // Preserve a caller-set growX_ ...
     applyDefaultGrow(1, 0);
-    return { minW_, prefH_ };
+    // Report the PREFERRED width, not `minW_`.
+    //
+    // `minW_` is 0 on purpose for the OTHER axis (the height): a stack whose
+    // content overflows is allowed to be squeezed by the arrange pass. But
+    // the width the parent records as this stack's natural size has to be
+    // the preferred one — reporting `minW_` here made a caller-pinned
+    // `fixedWidth` invisible to the parent, which laid the stack out at
+    // its content width instead.
+    return { prefW_, prefH_ };
 }
 
 inline void VStack::OnArrange(Rect final) {
@@ -18644,8 +19294,9 @@ inline void VStack::OnArrange(Rect final) {
         // alignment place the narrower box correctly against the same inner
         // width, and the offset arithmetic for unpinned children is unchanged.
         if (c->fixedWidthDip() > 0) w = std::min(innerW, c->fixedWidthDip());
-        if (align == Align::Center) x += (innerW - cs.w) / 2.0;
-        else if (align == Align::Right) x += (innerW - cs.w);
+        else if (align != Align::Stretch) w = std::min(innerW, cs.w);
+        if (align == Align::Center) x += (innerW - w) / 2.0;
+        else if (align == Align::Right) x += (innerW - w);
 #ifndef NDEBUG
         // Same reasoning as the VStack header above: gate the formatting,
         // because typeid(*c).name() plus a six-argument swprintf per child
@@ -18751,7 +19402,7 @@ inline Size HStack::OnMeasure(Size available) {
     // The budget of the content box, in pixels of width. The children are
     // measured one at a time against what is LEFT of it.
     double totalFixedW = 0;
-    double maxH = paddingTop + paddingBottom;
+    double maxH = 0;
     if (!wrap) {
         int nVisible = 0;
         // The children are measured ONE AT A TIME here, with the width that
@@ -18865,7 +19516,8 @@ inline Size HStack::OnMeasure(Size available) {
         // here; otherwise the stack reported a width that was 20 DIPs
         // narrower than the box it lays its children out in.
         prefW_ = totalFixedW + paddingLeft + paddingRight;
-        prefH_ = maxH; minW_ = 0; minH_ = maxH;
+        prefH_ = maxH + paddingTop + paddingBottom;
+        minW_ = 0; minH_ = prefH_;
         // A caller-pinned size wins over the measured content size.
         if (fixedHeightDip() > 0) { prefH_ = fixedHeightDip(); minH_ = prefH_; }
         if (fixedWidthDip() > 0) { prefW_ = fixedWidthDip(); minW_ = prefW_; }
@@ -19658,7 +20310,12 @@ inline Size ScrollView_::OnMeasure(Size available) {
         prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : available.w;
         prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : available.h;
         minW_ = 0; minH_ = 0; applyDefaultGrow(1, 0);
-        return { minW_, prefH_ };
+        // The PREFERRED width is what the parent records as this widget's
+        // natural size. `minW_` stays 0 on purpose — a row that overflows
+        // its box is allowed to be squeezed — but reporting 0 as the
+        // measurement made every ScrollView claim to be zero DIPs wide, so
+        // the viewport was never given any space.
+        return { prefW_, prefH_ };
     }
 
     // Honour a caller-pinned size first. Without this, ScrollView reported
@@ -19716,7 +20373,9 @@ inline Size ScrollView_::OnMeasure(Size available) {
     const double parentWidth  = std::isfinite(selfW) ? selfW : 8000.0;
     const double measureW = horizontal ? parentWidth * 8.0
                                       : std::max(1.0, selfW - gutW);
-    const double measureH = parentBudget * 8.0;
+    const double measureH = horizontal
+        ? std::max(1.0, selfH - gutH)
+        : parentBudget * 8.0;
     Size bs = body->OnMeasure({ measureW, measureH });
     contentW_ = std::min(bs.w, 65535.0);
     contentH_ = std::min(bs.h, 65535.0);
@@ -19731,12 +20390,14 @@ inline Size ScrollView_::OnMeasure(Size available) {
         // we reserved for the scrollbar, so the content keeps its width).
         prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : (viewW + gutW);
         prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : (viewH + gutH);
-        return { minW_, prefH_ };
+        return { prefW_, prefH_ };
     }
 
     prefW_ = viewW + gutW;
-    prefH_ = (contentH_ + gutH <= selfH) ? contentH_ + gutH : viewH;
-    return { minW_, prefH_ };
+    prefH_ = horizontal
+        ? std::min(selfH, contentH_ + gutH)
+        : ((contentH_ + gutH <= selfH) ? contentH_ + gutH : viewH);
+    return { prefW_, prefH_ };
 }
 
 inline void ScrollView_::OnArrange(Rect final) {
@@ -20126,18 +20787,13 @@ inline void ScrollView_::OnSync() {
 
         // Nothing to scroll: collapse the range so the control draws a
         // disabled-looking full thumb instead of an active 1px one.
-        if (nPage <= 0 || nMax <= nPage) {
-            SCROLLINFO si{}; si.cbSize = sizeof(si);
-            si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
-            si.nMin = 0; si.nMax = 0; si.nPage = 0; si.nPos = 0;
-            ::SendMessageW(bar, SBM_SETSCROLLINFO, TRUE, (LPARAM)&si);
-        } else {
-            SCROLLINFO si{}; si.cbSize = sizeof(si);
-            si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
-            si.nMin = 0; si.nMax = nMax; si.nPage = nPage;
+        SCROLLINFO si{}; si.cbSize = sizeof(si);
+        si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+        if (nPage > 0 && nMax > nPage) {
+            si.nMax = nMax; si.nPage = nPage;
             si.nPos = std::clamp(nPos, 0, std::max(0, nMax - nPage));
-            ::SendMessageW(bar, SBM_SETSCROLLINFO, TRUE, (LPARAM)&si);
         }
+        ::SendMessageW(bar, SBM_SETSCROLLINFO, TRUE, (LPARAM)&si);
     }
 
     // Apply the widget's OWN `visible` flag to the two windows it owns.
@@ -20176,7 +20832,7 @@ inline void ScrollView_::ApplyVisible(bool show) {
     // windows (they are not `hwnd`, so nothing else can), and it must
     // re-apply THIS value rather than a blanket `true`.
     containerVisible_ = show;
-    const bool vis = show && visible;
+    const bool vis = show && IsEffectivelyVisible();
     // Visibility, `enabled` and `acceptFiles` all have to be pushed to BOTH
     // windows, because a ScrollView owns no HWND of its own: `viewport` and
     // `bar` are siblings parented to the ScrollView's parent, so neither the
@@ -20460,7 +21116,7 @@ inline LRESULT Button::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w,
       // written by `Options::common` but never read here, silently dropping
       // the requested size.
       if (fixedHeightDip() > 0) { prefH_ = fixedHeightDip(); }
-      else { prefH_ = multiline ? m.rowHeight * 2.0 : m.rowHeight - 2.0; }
+      else { prefH_ = multiline ? m.rowHeight * 2.0 : detail::FieldRowHeightDip(); }
     prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : m.fieldWidth;
     if (expandWidth) applyDefaultGrow(1, 0);
       minW_ = prefW_; minH_ = prefH_;
@@ -20778,10 +21434,10 @@ inline Size Label::OnMeasure(Size available) {
         // default rather than 200.
         prefW_ = std::max<double>(8.0, detail::MeasureTextDip(text) + 4.0);
     }
-    prefH_ = detail::kTextRowHeight;
+    prefH_ = detail::TextRowHeightDip();
     if (icon != StockIcon::None) prefW_ = std::max<double>(prefW_, 24);
     if (frameBlackRect || frameEtched || frameBlackFrame || frameEtchedHorz || frameEtchedVert) {
-        prefH_ = detail::kFramedRowHeight;
+        prefH_ = detail::TextRowHeightDip() + 4.0;
         if (fixedWidthDip() <= 0) prefW_ = 60;
     }
     if (link) {
@@ -20827,9 +21483,9 @@ inline Size Label::OnMeasure(Size available) {
         // its allowance ONCE, not once per line.
         const double rowH = (frameBlackRect || frameEtched || frameBlackFrame ||
                              frameEtchedHorz || frameEtchedVert)
-            ? (detail::kFramedRowHeight - detail::kTextRowHeight)
+            ? 4.0
             : 0.0;
-        prefH_ = detail::kTextRowHeight * (double)rowCount + rowH;
+        prefH_ = detail::TextRowHeightDip() * (double)rowCount + rowH;
 
         // The wrapped label's width is the width it was given, not the
         // width of the longest word - the whole point is that the text
@@ -21414,7 +22070,7 @@ namespace detail {
               // +24 DIPs covers the glyph the native control draws to the
               // left of the text.
               w.prefW_ = MeasureTextDip(text) + 24;
-              w.prefH_ = kTextRowHeight;
+              w.prefH_ = TextRowHeightDip();
           }
           w.minW_ = w.prefW_; w.minH_ = w.prefH_;
           return { w.prefW_, w.prefH_ };
@@ -21813,26 +22469,54 @@ inline LRESULT Radio::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w, 
 // The radios are collected the same way — from the WIDGET tree (which
 // works before the window exists) and from the NATIVE children (which
 // covers a radio that is not in the widget tree).
+// The index of the FIRST radio of the group that contains the radio at
+// `self`.
+//
+// Win32's grouping rule: a radio with WS_GROUP starts a new group, and
+// the group runs until the NEXT radio with WS_GROUP. A run of radios with
+// no WS_GROUP at all is one implicit group.
+//
+// So the group's start is the nearest radio at or before `self` that
+// carries `groupStart`; if there is none, the FIRST radio of the run
+// starts the implicit group.
+//
+// This is the ONE place that rule is implemented. `IsGroupStart` (which
+// decides the tab stop) and `ClearSiblingsInGroup` (which decides what a
+// click clears) both use it: if the two had their own copies of the walk
+// and one of them drifted, the MODEL's group and the WS_GROUP bits would
+// disagree — which is exactly the defect this rule once had.
+inline int RadioGroupBegin(const std::vector<Radio*>& radios, int self) {
+    if (self < 0 || self >= (int)radios.size()) return 0;
+    for (int i = self; i >= 0; --i) {
+        if (radios[i]->groupStart) return i;
+        if (i == 0) return 0;   // no WS_GROUP above: an implicit group
+    }
+    return 0;
+}
+
 inline std::vector<Radio*> Radio::CollectGroupRadios(int& self) const {
     std::vector<Radio*> radios;
     Application* app = detail::g_currentApp;
     if (parentWidget_) {
         for (auto& ch : parentWidget_->children) {
             if (!ch) continue;
-            if (!ch->kind() || wcscmp(ch->kind(), L"Radio") != 0) continue;
+            if (ch->kindId() != WidgetKind::Radio) continue;
             radios.push_back(static_cast<Radio*>(ch.get()));
         }
     }
     if (parentHwnd) {
-        for (HWND ch = GetWindow(parentHwnd, GW_CHILD); ch;
-             ch = GetWindow(ch, GW_HWNDNEXT)) {
+        // Dedupe against the tree walk with a set: the old linear
+        // std::find per native child made collection O(n^2).
+        std::unordered_set<const Radio*> seen(
+            radios.begin(), radios.end());
+        detail::ForEachChildWindow(parentHwnd, [&](HWND ch) {
             Widget* wgt = app ? app->findByHwnd(ch) : nullptr;
-            if (!wgt) continue;
-            if (!wgt->kind() || wcscmp(wgt->kind(), L"Radio") != 0) continue;
+            if (!wgt) return true;
+            if (wgt->kindId() != WidgetKind::Radio) return true;
             auto* r = static_cast<Radio*>(wgt);
-            if (std::find(radios.begin(), radios.end(), r) != radios.end()) continue;
-            radios.push_back(r);
-        }
+            if (seen.insert(r).second) radios.push_back(r);
+            return true;
+        });
     }
     self = -1;
     for (size_t i = 0; i < radios.size(); ++i) {
@@ -21844,24 +22528,16 @@ inline bool Radio::IsGroupStart() const {
     int self = -1;
     const std::vector<Radio*> radios = CollectGroupRadios(self);
     if (self < 0) return true;   // not in any list: treat as its own start
-    // Walk BACKWARDS to the group's start.
-    //
-    // The rule is the same one `ClearSiblingsInGroup` uses: the group's
-    // start is the nearest radio at or before this one that carries
-    // `groupStart`; if there is none, the FIRST radio of the run starts an
-    // implicit group.
-    //
-    // So the group's start index is what has to be computed, and this radio
+    // The group's start index is what has to be computed, and this radio
     // is the start only when that index IS this radio. Returning "true"
     // merely because no `groupStart` was found would make EVERY radio of an
     // implicit group a tab stop — one stop per radio instead of one per
     // group.
-    int grpBegin = 0;
-    for (int i = self; i >= 0; --i) {
-        if (radios[i]->groupStart) { grpBegin = i; break; }
-        if (i == 0) { grpBegin = 0; break; }
-    }
-    return grpBegin == self;
+    //
+    // The rule is the shared one (see RadioGroupBegin): the group's start
+    // is the nearest radio at or before this one that carries `groupStart`;
+    // if there is none, the FIRST radio of the run starts an implicit group.
+    return RadioGroupBegin(radios, self) == self;
 }
 inline void Radio::ClearSiblingsInGroup() {
     // Iterate the siblings and find the ones that are also Radio widgets.
@@ -21916,11 +22592,7 @@ inline void Radio::ClearSiblingsInGroup() {
     if (self < 0) return;
     // The group's START: the nearest WS_GROUP radio at or before us, or the
     // first radio in the parent (the start of an implicit group).
-    int grpBegin = 0;
-    for (int i = self; i >= 0; --i) {
-        if (radios[i]->groupStart) { grpBegin = i; break; }
-        if (i == 0) { grpBegin = 0; break; }
-    }
+    const int grpBegin = RadioGroupBegin(radios, self);
     // The group's END: the next WS_GROUP radio after us.
     int grpEnd = (int)radios.size() - 1;
     for (int i = self + 1; i < (int)radios.size(); ++i) {
@@ -21991,7 +22663,7 @@ inline Size ComboBox_::OnMeasure([[maybe_unused]] Size available) {
         //
         // The drop list still gets its room, but from the control's
         // CREATION height instead (see ComboBox_::OnCreate).
-        prefH_ = m.rowHeight - 2.0;
+        prefH_ = detail::FieldRowHeightDip();
     }
     if (fixedWidthDip() > 0) prefW_ = fixedWidthDip();
     else                 prefW_ = m.fieldWidth;
@@ -22255,13 +22927,9 @@ inline void ComboBox_::OnSync() {
             std::vector<std::wstring> nativeTexts;
             nativeTexts.reserve((size_t)nativeCount);
             for (LRESULT i = 0; i < nativeCount; ++i) {
-                const LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)i, 0);
-                if (n < 0) { same = false; break; }
-                std::wstring s((size_t)n + 1, L'\0');
-                const LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT, (WPARAM)i, (LPARAM)&s[0]);
-                if (got < 0) { same = false; break; }
-                s.resize((size_t)got);
-                nativeTexts.push_back(std::move(s));
+                auto text = NativeRowText(i);
+                if (!text) { same = false; break; }
+                nativeTexts.push_back(std::move(*text));
             }
             if (same) {
                 std::vector<std::wstring> modelTexts = items;
@@ -22270,14 +22938,13 @@ inline void ComboBox_::OnSync() {
                 if (modelTexts != nativeTexts) same = false;
             }
         }
-        for (size_t i = 0; same && !sorted && i < items.size(); ++i) {
-            LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)i, 0);
-            if (n < 0) { same = false; break; }
-            std::wstring s((size_t)n + 1, L'\0');
-            LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT, (WPARAM)i, (LPARAM)&s[0]);
-            if (got < 0) { same = false; break; }
-            s.resize((size_t)got);
-            if (s != items[i]) same = false;
+        // Unsorted: one head/tail scan decides both "same" and the
+        // splice bounds below (the old code re-read rows three times).
+        size_t head = 0, tail = 0;
+        if (!sorted) {
+            same = detail::NativeListDiffIsSame(
+                [this](LRESULT r) { return NativeRowText(r); },
+                nativeCount, items, head, tail);
         }
         if (!same && sorted) {
             // A sorted control is re-pushed by handing it every item and
@@ -22290,31 +22957,7 @@ inline void ComboBox_::OnSync() {
                 ::SendMessageW(hwnd, CB_ADDSTRING, 0, (LPARAM)s.c_str());
             ::SendMessageW(hwnd, CB_SETCURSEL, (WPARAM)NativeRowOfModelIndex(want), 0);
         } else if (!same) {
-            size_t head = 0;
-            while (head < items.size() && (LRESULT)head < nativeCount) {
-                LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)head, 0);
-                if (n < 0) break;
-                std::wstring s((size_t)n + 1, L'\0');
-                LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT, (WPARAM)head, (LPARAM)&s[0]);
-                if (got < 0) break;
-                s.resize((size_t)got);
-                if (s != items[head]) break;
-                ++head;
-            }
-            size_t tail = 0;
-            while (tail < items.size() - head &&
-                   tail < (size_t)nativeCount - head) {
-                const size_t mi = items.size() - 1 - tail;
-                const LRESULT ni = nativeCount - 1 - (LRESULT)tail;
-                LRESULT n = ::SendMessageW(hwnd, CB_GETLBTEXTLEN, (WPARAM)ni, 0);
-                if (n < 0) break;
-                std::wstring s((size_t)n + 1, L'\0');
-                LRESULT got = ::SendMessageW(hwnd, CB_GETLBTEXT, (WPARAM)ni, (LPARAM)&s[0]);
-                if (got < 0) break;
-                s.resize((size_t)got);
-                if (s != items[mi]) break;
-                ++tail;
-            }
+            // (head/tail already computed by the diff scan above)
             // CB_DELETESTRING does not touch the selection; restoring the
             // model's index after the splice keeps the cursor on the same
             // row instead of wherever the control happens to land.
@@ -22376,8 +23019,8 @@ inline LRESULT ComboBox_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM
 inline Size ListBox_::OnMeasure([[maybe_unused]] Size available) {
     applyDefaultGrow(0, 0);
     const DensityMetrics& m = ActiveMetrics();
-    prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : m.listWidth * 0.8;
-    prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : m.listWidth * 0.7;
+    prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : m.listWidth * detail::kListBoxWidthRatio;
+    prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : m.listWidth * detail::kListHeightRatio;
     minW_ = prefW_; minH_ = prefH_;
     return { prefW_, prefH_ };
 }
@@ -22524,42 +23167,13 @@ inline void ListBox_::OnSync() {
     // difference is a legitimate state that must survive the sync.
     if (items != itemsPushed_) {
         const LRESULT nativeCount = ::SendMessageW(hwnd, LB_GETCOUNT, 0, 0);
-        bool same = (nativeCount >= 0 && (size_t)nativeCount == items.size());
-        for (size_t i = 0; same && i < items.size(); ++i) {
-            LRESULT n = ::SendMessageW(hwnd, LB_GETTEXTLEN, (WPARAM)i, 0);
-            if (n < 0) { same = false; break; }
-            std::wstring s((size_t)n + 1, L'\0');
-            LRESULT got = ::SendMessageW(hwnd, LB_GETTEXT, (WPARAM)i, (LPARAM)&s[0]);
-            if (got < 0) { same = false; break; }
-            s.resize((size_t)got);
-            if (s != items[i]) same = false;
-        }
+        // One head/tail scan decides both "same" and the splice bounds
+        // (shared with ComboBox_).
+        size_t head = 0, tail = 0;
+        const bool same = detail::NativeListDiffIsSame(
+            [this](LRESULT r) { return NativeItemText(r); },
+            nativeCount, items, head, tail);
         if (!same) {
-            size_t head = 0;
-            while (head < items.size() && (LRESULT)head < nativeCount) {
-                LRESULT n = ::SendMessageW(hwnd, LB_GETTEXTLEN, (WPARAM)head, 0);
-                if (n < 0) break;
-                std::wstring s((size_t)n + 1, L'\0');
-                LRESULT got = ::SendMessageW(hwnd, LB_GETTEXT, (WPARAM)head, (LPARAM)&s[0]);
-                if (got < 0) break;
-                s.resize((size_t)got);
-                if (s != items[head]) break;
-                ++head;
-            }
-            size_t tail = 0;
-            while (tail < items.size() - head &&
-                   tail < (size_t)nativeCount - head) {
-                const size_t mi = items.size() - 1 - tail;
-                const LRESULT ni = nativeCount - 1 - (LRESULT)tail;
-                LRESULT n = ::SendMessageW(hwnd, LB_GETTEXTLEN, (WPARAM)ni, 0);
-                if (n < 0) break;
-                std::wstring s((size_t)n + 1, L'\0');
-                LRESULT got = ::SendMessageW(hwnd, LB_GETTEXT, (WPARAM)ni, (LPARAM)&s[0]);
-                if (got < 0) break;
-                s.resize((size_t)got);
-                if (s != items[mi]) break;
-                ++tail;
-            }
             for (LRESULT i = nativeCount - 1 - (LRESULT)tail; i >= (LRESULT)head; --i)
                 ::SendMessageW(hwnd, LB_DELETESTRING, (WPARAM)i, 0);
             for (size_t i = head; i + tail < items.size(); ++i)
@@ -22631,7 +23245,7 @@ inline Size ListView_::OnMeasure(Size available) {
     const DensityMetrics& m = ActiveMetrics();
     if (fixedWidthDip() > 0) prefW_ = fixedWidthDip();
     else                prefW_ = std::max(m.listWidth, available.w);
-    prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : m.listWidth * 0.9;
+    prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : m.listWidth * detail::kListHeightRatio;
     minW_ = prefW_; minH_ = prefH_;
     return { prefW_, prefH_ };
 }
@@ -22665,24 +23279,8 @@ inline void ListView_::OnCreate(HWND parent, HINSTANCE hi) {
     // notification is only sent when the extended style is set.
     ex |= LVS_EX_INFOTIP;
     ListView_SetExtendedListViewStyle(hwnd, ex);
-    for (int i = 0; i < (int)columns.size(); ++i) {
-        LVCOLUMNW c{};
-        c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM | LVCF_FMT;
-        switch (columns[i].align) {
-            case Align::Center: c.fmt = LVCFMT_CENTER; break;
-            case Align::Right:  c.fmt = LVCFMT_RIGHT;  break;
-            case Align::Left:
-            case Align::Stretch: c.fmt = LVCFMT_LEFT;   break;
-        }
-        // LVCOLUMNW::cx is in PHYSICAL pixels, but `width` is
-        // expressed in DIPs like every other layout value in the SDK.
-        // Inserting the raw DIP value would make every column too narrow on
-        // a high-DPI display.
-        c.cx = detail::DipToPx(columns[i].width);
-        if (c.cx < 1) c.cx = 1;
-        c.pszText = const_cast<wchar_t*>(columns[i].text.c_str());
-        ListView_InsertColumn(hwnd, i, &c);
-    }
+    for (int i = 0; i < (int)columns.size(); ++i)
+        InsertNativeColumn(i);
     for (int i = 0; i < (int)items.size(); ++i) {
         pushRowToHwnd(i, items[i]);
     }
@@ -22799,9 +23397,11 @@ inline void ListView_::ApplyColumnLayout(double availableWidth) {
     if (!hwnd || columns.empty()) return;
     if (availableWidth <= 0) availableWidth = 1;
 
-    // Pass 1 — every column's base width.
+    // Pass 1 — every column's base width. (Scratch buffers reused across
+    // passes so an unchanged tree allocates nothing.)
     const int n = (int)columns.size();
-    std::vector<double> widths(n, 0.0);
+    colWidthsScratch_.assign((size_t)n, 0.0);
+    std::vector<double>& widths = colWidthsScratch_;
     double fixedTotal = 0.0;
     double totalWeight = 0.0;
     for (int i = 0; i < n; ++i) {
@@ -22846,7 +23446,8 @@ inline void ListView_::ApplyColumnLayout(double availableWidth) {
     //
     // The documented behaviour is that with no flexible column the
     // leftover space stays empty on the right, exactly as it always was.
-    std::vector<int> px(n, 1);
+    colPxScratch_.assign((size_t)n, 1);
+    std::vector<int>& px = colPxScratch_;
     int totalPx = 0;
     for (int i = 0; i < n; ++i) {
         px[i] = detail::DipToPx(widths[i]);
@@ -22866,8 +23467,16 @@ inline void ListView_::ApplyColumnLayout(double availableWidth) {
             px[idx] = std::max(std::max(1, basePx), px[idx] + diff);
         }
     }
+    // Write only the columns whose pixel width changed. Runs on every
+    // sync pass, so re-issuing N identical LVM_SETCOLUMNWIDTH messages
+    // per pass was pure message traffic. The cache is invalidated when
+    // the native columns are rebuilt (see OnSync) and simply resizes
+    // here when the column count changes.
+    if ((int)colPxPushed_.size() != n) colPxPushed_.assign((size_t)n, -1);
     for (int i = 0; i < n; ++i) {
+        if (colPxPushed_[(size_t)i] == px[i]) continue;
         ListView_SetColumnWidth(hwnd, i, px[i]);
+        colPxPushed_[(size_t)i] = px[i];
     }
 }
 
@@ -22957,26 +23566,10 @@ inline void ListView_::OnSync() {
             for (int i = have - 1; i >= 0; --i)
                 ListView_DeleteColumn(hwnd, i);
         }
-        for (int i = 0; i < (int)columns.size(); ++i) {
-            LVCOLUMNW lc{};
-            lc.mask = LVCF_TEXT | LVCF_FMT;
-            switch (columns[i].align) {
-                case Align::Center: lc.fmt = LVCFMT_CENTER; break;
-                case Align::Right:  lc.fmt = LVCFMT_RIGHT;  break;
-                case Align::Left:
-                case Align::Stretch: lc.fmt = LVCFMT_LEFT;   break;
-            }
-            // LVCOLUMNW::cx is in PHYSICAL pixels, but `width` is
-            // expressed in DIPs like every other layout value in the SDK.
-            // Inserting the raw DIP value would make every column too
-            // narrow on a high-DPI display. The width itself is set by
-            // ApplyColumnLayout below, which resolves the flex model —
-            // so only a placeholder is needed here.
-            lc.cx = detail::DipToPx(columns[i].width);
-            if (lc.cx < 1) lc.cx = 1;
-            lc.pszText = const_cast<wchar_t*>(columns[i].text.c_str());
-            ListView_InsertColumn(hwnd, i, &lc);
-        }
+        for (int i = 0; i < (int)columns.size(); ++i)
+            InsertNativeColumn(i);
+        // Fresh native columns invalidate the last-written-width cache.
+        colPxPushed_.clear();
         columnsPushed_ = columns;
     }
     // Re-resolve the column widths on every sync. The control may have
@@ -23040,68 +23633,31 @@ inline void ListView_::OnSync() {
     // a comparison would undo the sort on the next layout.
     if (items != itemsPushed_) {
         const LRESULT nativeCount = ::SendMessageW(hwnd, LVM_GETITEMCOUNT, 0, 0);
-        bool same = (nativeCount >= 0 && (size_t)nativeCount == items.size());
-        for (size_t i = 0; same && i < items.size(); ++i) {
-            const ListViewRow& r = items[i];
-            // A row that SHRANK has to be rebuilt, even when every cell
-            // the model still has matches.
-            //
-            // The native control has no "how many cells does this row
-            // have" query (there is no LVM_GETSUBITEMCOUNT), so the
-            // head/tail diff below cannot see the extra cells: it only
-            // compares the cells the model DOES have. A row that went from
-            // three cells to two would compare equal and keep its third
-            // cell — stale text from the old, wider row.
-            //
-            // The model-side evidence is the snapshot: if the row was
-            // wider in the last push and is narrower now, the extra
-            // columns have to go, and the only way to drop them is to
-            // delete the row and insert it again.
-            if (i < itemsPushed_.size() &&
-                r.cells.size() < itemsPushed_[i].cells.size()) {
-                same = false;
-                break;
-            }
-            for (size_t c = 0; same && c < r.cells.size(); ++c) {
-                const std::wstring native = readCellText((int)i, (int)c);
-                if (native != r.cells[c]) same = false;
-            }
+        // One head/tail scan determines both "unchanged" and the splice
+        // bounds -- the old code read every cell for `same`, then read
+        // the head rows AGAIN to find the splice start (2x the native
+        // messages on any change).
+        //
+        // A row that SHRANK has to be rebuilt, even when every remaining
+        // cell matches: there is no LVM_GETSUBITEMCOUNT, so native extra
+        // cells are invisible; the snapshot (last push wider) is the
+        // only evidence, and the row must be deleted and re-inserted.
+        size_t head = 0;
+        while (head < items.size() && (LRESULT)head < nativeCount &&
+               NativeRowMatches(head, (LRESULT)head))
+            ++head;
+        size_t tail = 0;
+        while (tail < items.size() - head &&
+               tail < (size_t)std::max<LRESULT>(0, nativeCount) - head) {
+            const size_t mi = items.size() - 1 - tail;
+            const LRESULT ni = nativeCount - 1 - (LRESULT)tail;
+            if (!NativeRowMatches(mi, ni)) break;
+            ++tail;
         }
+        const bool same = nativeCount >= 0 &&
+                          (size_t)nativeCount == items.size() &&
+                          head + tail >= items.size();
         if (!same) {
-            size_t head = 0;
-            while (head < items.size() && (LRESULT)head < nativeCount) {
-                const ListViewRow& r = items[head];
-                // The same shrink rule applies to the head scan: a row
-                // that narrowed cannot be kept.
-                if (head < itemsPushed_.size() &&
-                    r.cells.size() < itemsPushed_[head].cells.size())
-                    break;
-                bool rowSame = true;
-                for (size_t c = 0; rowSame && c < r.cells.size(); ++c) {
-                    if (readCellText((int)head, (int)c) != r.cells[c])
-                        rowSame = false;
-                }
-                if (!rowSame) break;
-                ++head;
-            }
-            size_t tail = 0;
-            while (tail < items.size() - head &&
-                   tail < (size_t)nativeCount - head) {
-                const size_t mi = items.size() - 1 - tail;
-                const LRESULT ni = nativeCount - 1 - (LRESULT)tail;
-                const ListViewRow& r = items[mi];
-                // And to the tail scan.
-                if (mi < itemsPushed_.size() &&
-                    r.cells.size() < itemsPushed_[mi].cells.size())
-                    break;
-                bool rowSame = true;
-                for (size_t c = 0; rowSame && c < r.cells.size(); ++c) {
-                    if (readCellText((int)ni, (int)c) != r.cells[c])
-                        rowSame = false;
-                }
-                if (!rowSame) break;
-                ++tail;
-            }
             const bool wasSuppressed = suppressSelectionNotify;
             suppressSelectionNotify = true;
             for (LRESULT i = nativeCount - 1 - (LRESULT)tail; i >= (LRESULT)head; --i)
@@ -23266,22 +23822,10 @@ inline void ListView_::OnSync() {
                   // memory (UB) that also corrupts the model: any stray
                   // non-NUL byte inside that tail survives the find(L'\0')
                   // trim below and ends up in `cells[0]`.
-                  std::wstring clean;
-                  size_t cap = (size_t)std::max(1, SubItemTextLength(lv->iItem, 0)) + 1;
-                  for (int attempt = 0; attempt < 8; ++attempt) {
-                      std::wstring buf(cap, L'\0');
-                      LVITEMW it{};
-                      it.iSubItem = 0;
-                      it.cchTextMax = (int)cap;
-                      it.pszText = &buf[0];
-                      const LRESULT copied = ::SendMessageW(hwnd, LVM_GETITEMTEXTW, lv->iItem, (LPARAM)&it);
-                      if (copied < 0) break;
-                      if ((size_t)copied < cap - 1) {
-                          clean.assign(buf, (size_t)copied);
-                          break;
-                      }
-                      cap = cap * 2 + 16;
-                  }
+                  // readCellText sizes from the copied count, never the
+                  // buffer capacity -- building from cchTextMax would
+                  // append uninitialised tail bytes to the label.
+                  std::wstring clean = readCellText(lv->iItem, 0);
                   if (!clean.empty()) {
                       // Trim the trailing NULs the control reports.
                       size_t n = clean.find(L'\0');
@@ -23322,9 +23866,14 @@ inline Size TreeView_::OnMeasure(Size available) {
     const DensityMetrics& m = ActiveMetrics();
     if (fixedWidthDip() > 0) prefW_ = fixedWidthDip();
     else                 prefW_ = std::max(m.listWidth, available.w);
-    prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : m.listWidth * 1.1;
-    if (prefW_ > available.w) prefW_ = available.w;
-    if (prefH_ > available.h) prefH_ = available.h;
+    prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : m.listWidth * detail::kListHeightRatio;
+    // The measured size is NOT clipped to the offered box.
+    //
+    // `prefW_` is `max(listWidth, available.w)`, so clipping it back to
+    // `available.w` left it equal to `available.w` — the tree always
+    // claimed the whole width it was offered. The ListView and the ListBox
+    // do not clip, and a parent that sizes a child to its measured size
+    // expects the measured size to be the child's natural one.
     minW_ = prefW_; minH_ = prefH_;
     return { prefW_, prefH_ };
 }
@@ -23390,8 +23939,10 @@ inline bool ReadTreeItemText(HWND hTv, HTREEITEM item, size_t hint,
     out.clear();
     if (!hTv || !item) return false;
     size_t cap = std::max<size_t>(2, hint + 1);
+    std::wstring buf;
     for (int attempt = 0; attempt < 8; ++attempt) {
-        std::wstring buf(cap, L'\0');
+        // Reuse the allocation across doublings (assign keeps capacity).
+        buf.assign(cap, L'\0');
         TVITEMW it{};
         it.hItem      = item;
         it.mask       = TVIF_TEXT;
@@ -23422,27 +23973,27 @@ inline void RebuildTreeViewIndex(TreeView& tv) {
     tv.nodeHandles.clear();
     tv.handleIndex.clear();
     if (!tv.hwnd) return;
-    // 1) collect handle list in DFS
+    // 1) collect handle list in DFS (iterative, explicit stack)
     std::vector<HTREEITEM> hdfs;
-    std::function<void(HTREEITEM)> visit = [&](HTREEITEM p) {
-        for (HTREEITEM c = TreeView_GetChild(tv.hwnd, p); c;
-             c = TreeView_GetNextItem(tv.hwnd, c, TVGN_NEXT)) {
-            hdfs.push_back(c);
-            visit(c);
+    {
+        std::vector<HTREEITEM> stack;
+        for (HTREEITEM r = TreeView_GetNextItem(tv.hwnd, TVI_ROOT, TVGN_ROOT);
+             r; r = TreeView_GetNextItem(tv.hwnd, r, TVGN_NEXT))
+            stack.push_back(r);
+        std::reverse(stack.begin(), stack.end());
+        while (!stack.empty()) {
+            HTREEITEM item = stack.back(); stack.pop_back();
+            hdfs.push_back(item);
+            std::vector<HTREEITEM> kids;
+            for (HTREEITEM c = TreeView_GetChild(tv.hwnd, item); c;
+                 c = TreeView_GetNextItem(tv.hwnd, c, TVGN_NEXT))
+                kids.push_back(c);
+            for (auto it = kids.rbegin(); it != kids.rend(); ++it)
+                stack.push_back(*it);
         }
-    };
-    for (HTREEITEM r = TreeView_GetNextItem(tv.hwnd, TVI_ROOT, TVGN_ROOT);
-         r; r = TreeView_GetNextItem(tv.hwnd, r, TVGN_NEXT)) {
-        hdfs.push_back(r);
-        visit(r);
     }
-    // 2) collect model DFS count
-    size_t modelCount = 0;
-    std::function<void(const std::vector<TreeNode>&)> countM =
-        [&](const std::vector<TreeNode>& ms) {
-        for (auto& n : ms) { ++modelCount; countM(n.children); }
-    };
-    countM(tv.roots);
+    // 2) collect model DFS count (detail::CountTreeNodes)
+    size_t modelCount = (size_t)detail::CountTreeNodes(tv.roots);
     // 3) pair them up
     size_t n = std::min(modelCount, hdfs.size());
     tv.nodeHandles.reserve(n);
@@ -23529,48 +24080,42 @@ inline void TreeView_::OnSync() {
         // that no longer exist.
         std::vector<int> expandedIndices;
         {
-            int dfsIndex = 0;
-            // The DFS index of a handle, found through the lookup table
-            // the rebuild is about to replace.
+            // The DFS index of a handle comes from handleIndex, the table
+            // the rebuild is about to replace -- O(1) instead of a
+            // linear scan per expanded item.
             auto indexOf = [&](HTREEITEM h) -> int {
-                for (size_t i = 0; i < nodeHandles.size(); ++i) {
-                    if (nodeHandles[i] == h) return (int)i;
-                }
-                return -1;
+                auto it = handleIndex.find(h);
+                return it == handleIndex.end() ? -1 : (int)it->second;
             };
-            std::function<void(HTREEITEM)> visit = [&](HTREEITEM p) {
-                for (HTREEITEM c = TreeView_GetChild(hwnd, p); c;
-                     c = TreeView_GetNextItem(hwnd, c, TVGN_NEXT)) {
-                    ++dfsIndex;
+            {
+                std::vector<HTREEITEM> stack;
+                for (HTREEITEM r = TreeView_GetNextItem(hwnd, TVI_ROOT, TVGN_ROOT);
+                     r; r = TreeView_GetNextItem(hwnd, r, TVGN_NEXT))
+                    stack.push_back(r);
+                std::reverse(stack.begin(), stack.end());
+                while (!stack.empty()) {
+                    HTREEITEM item = stack.back(); stack.pop_back();
                     const bool isExpanded =
-                        (::SendMessageW(hwnd, TVM_GETITEMSTATE, (WPARAM)c,
+                        (::SendMessageW(hwnd, TVM_GETITEMSTATE, (WPARAM)item,
                                         TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
                     if (isExpanded) {
-                        const int idx = indexOf(c);
+                        const int idx = indexOf(item);
                         if (idx >= 0) expandedIndices.push_back(idx);
                     }
-                    visit(c);
+                    std::vector<HTREEITEM> kids;
+                    for (HTREEITEM c = TreeView_GetChild(hwnd, item); c;
+                         c = TreeView_GetNextItem(hwnd, c, TVGN_NEXT))
+                        kids.push_back(c);
+                    for (auto it = kids.rbegin(); it != kids.rend(); ++it)
+                        stack.push_back(*it);
                 }
-            };
-            for (HTREEITEM r = TreeView_GetNextItem(hwnd, TVI_ROOT, TVGN_ROOT);
-                 r; r = TreeView_GetNextItem(hwnd, r, TVGN_NEXT)) {
-                ++dfsIndex;
-                const bool isExpanded =
-                    (::SendMessageW(hwnd, TVM_GETITEMSTATE, (WPARAM)r,
-                                    TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
-                if (isExpanded) {
-                    const int idx = indexOf(r);
-                    if (idx >= 0) expandedIndices.push_back(idx);
-                }
-                visit(r);
             }
         }
         // The DFS index of the selected item, or -1.
         int selIndex = -1;
         if (selBefore) {
-            for (size_t i = 0; i < nodeHandles.size(); ++i) {
-                if (nodeHandles[i] == selBefore) { selIndex = (int)i; break; }
-            }
+            auto sit = handleIndex.find(selBefore);
+            if (sit != handleIndex.end()) selIndex = (int)sit->second;
         }
         // Rebuild the native tree from the model.
         nodeHandles.clear();
@@ -23799,17 +24344,19 @@ namespace detail {
     // Finds the model node at DFS index `index`, or nullptr.
     inline TreeNode* TreeNodeAt(std::vector<TreeNode>& roots, int index) {
         if (index < 0) return nullptr;
+        // Iterative pre-order DFS, same order as TreeNodePath.
         int cur = 0;
-        std::function<TreeNode*(std::vector<TreeNode>&)> find =
-            [&](std::vector<TreeNode>& v) -> TreeNode* {
-            for (auto& n : v) {
-                if (cur == index) return &n;
-                ++cur;
-                if (TreeNode* r = find(n.children)) return r;
-            }
-            return nullptr;
-        };
-        return find(roots);
+        std::vector<TreeNode*> stack;
+        for (auto it = roots.rbegin(); it != roots.rend(); ++it)
+            stack.push_back(&*it);
+        while (!stack.empty()) {
+            TreeNode* node = stack.back(); stack.pop_back();
+            if (cur == index) return node;
+            ++cur;
+            for (auto it = node->children.rbegin(); it != node->children.rend(); ++it)
+                stack.push_back(&*it);
+        }
+        return nullptr;
     }
     inline const TreeNode* TreeNodeAt(const std::vector<TreeNode>& roots, int index) {
         // The const overload walks a copy-free copy of the index space
@@ -24072,12 +24619,13 @@ inline LRESULT TreeView_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[mayb
       // box the body is measured against.
       applyDefaultGrow(fixedWidthDip()  > 0 ? 0.0 : 1.0,
                        fixedHeightDip() > 0 ? 0.0 : 1.0);
+    const DensityMetrics& m = ActiveMetrics();
     if (fixedWidthDip() > 0) prefW_ = fixedWidthDip();
-    else                 prefW_ = std::max(200.0, available.w);
+    else                 prefW_ = std::max(m.listWidth, available.w);
     // The tab strip is accounted for explicitly, using the same constants
     // layoutRoot applies to the body rect (kTabBodyInsetT/B).
     const double chromeH = detail::kTabBodyInsetT + detail::kTabBodyInsetB;
-    const double bodyMinH = 240.0;   // minimum usable page height
+    const double bodyMinH = detail::kTabMinPageHeight;   // minimum usable page height
 
     // Report the TALLEST page body, not `available.h`.
     //
@@ -24128,7 +24676,7 @@ inline LRESULT TreeView_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[mayb
     // approximation, and the only thing knowable at that point — and the
     // arrange pass re-measures against the FINAL box. Both passes then
     // agree on the box that is actually used.
-    const double tcW = (fixedWidthDip()  > 0) ? fixedWidthDip()  : std::max(200.0, available.w);
+    const double tcW = (fixedWidthDip()  > 0) ? fixedWidthDip()  : std::max(m.listWidth, available.w);
     const double tcH = (fixedHeightDip() > 0) ? fixedHeightDip() : available.h;
     double contentH = 0;
     for (auto& tp : tabs) {
@@ -24148,7 +24696,7 @@ inline LRESULT TreeView_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[mayb
     // smaller than the pin.
     if (fixedWidthDip() <= 0 && prefW_ > available.w) prefW_ = available.w;
     if (fixedHeightDip() <= 0 && prefH_ > available.h) prefH_ = available.h;
-    minW_ = std::min(200.0, prefW_);
+    minW_ = std::min(m.listWidth, prefW_);
     minH_ = std::min(bodyMinH + chromeH, prefH_);
     return { prefW_, prefH_ };
 }
@@ -24208,43 +24756,39 @@ inline void TabControl_::OnCreate(HWND parent, HINSTANCE hi) {
     // and the SysLink fires, the message has to traverse both
     // GroupBox AND TabControl to reach the top window.
     detail::InstallNotifyForwarder(hwnd);
-      // With TCS_FIXEDWIDTH the tab control sizes every
-      // tab to the same width. Without an explicit TCM_SETITEMSIZE the
-      // control falls back to a default ~140 DIP tab, and tabs that
-      // don't fit just clip off the right edge — that's what made the
-      // "Advanced" tab title truncate in the showcase. We compute a
-      // tab width that fits all tabs plus a bit of padding, so every
-      // tab label is fully visible regardless of how many tabs there
-      // are.
-      //
-      // Measure the titles with the SDK's own memoized text measurer
-      // (detail::MeasureTextPx) rather than acquiring a DC per tab: it
-      // uses the application font and does not need a GetDC/ReleaseDC
-      // pair for every title.
-      //
-      // TCM_SETITEMSIZE takes PHYSICAL pixels, and MeasureTextPx already
-      // returns physical pixels (it measures with the DPI-scaled font),
-      // so the result must NOT be scaled again — doing so would size
-      // every tab at scale² and overflow the strip on a 200% monitor.
-      int maxTextW = 0;
-      for (auto& p : tabs) {
-          int w = detail::MeasureTextPx(p.title).cx;
-          if (w > maxTextW) maxTextW = w;
-      }
-      int tabW = maxTextW + 24;
-      int tabH = detail::DipToPx(24);
-      ::SendMessageW(hwnd, TCM_SETITEMSIZE, 0, MAKELPARAM(tabW, tabH));
+    // With TCS_FIXEDWIDTH the tab control sizes every tab to the same
+    // width. Without an explicit TCM_SETITEMSIZE the control falls back
+    // to a default ~140 DIP tab, and tabs that don't fit just clip off
+    // the right edge — that's what made the "Advanced" tab title
+    // truncate in the showcase. We compute a tab width that fits all
+    // tabs plus a bit of padding, so every tab label is fully visible
+    // regardless of how many tabs there are.
+    //
+    // Measure the titles with the SDK's own memoized text measurer
+    // (detail::MeasureTextPx) rather than acquiring a DC per tab: it
+    // uses the application font and does not need a GetDC/ReleaseDC
+    // pair for every title.
+    //
+    // TCM_SETITEMSIZE takes PHYSICAL pixels, and MeasureTextPx already
+    // returns physical pixels (it measures with the DPI-scaled font),
+    // so the result must NOT be scaled again — doing so would size
+    // every tab at scale² and overflow the strip on a 200% monitor.
+    int maxTextW = 0;
+    for (auto& p : tabs) {
+        int w = detail::MeasureTextPx(p.title).cx;
+        if (w > maxTextW) maxTextW = w;
+    }
+    int tabW = maxTextW + 24;
+    int tabH = detail::DipToPx(24);
+    ::SendMessageW(hwnd, TCM_SETITEMSIZE, 0, MAKELPARAM(tabW, tabH));
     // The body's inset is the single constant detail::kTabBodyInsetT,
     // declared alongside the other container chrome metrics and referenced
     // by both this file and layoutRoot. If the tab height below ever needs
     // to grow, kTabBodyInsetT is the one number to bump.
     //
-      // (the body rect itself is computed downstream by layoutRoot, using
-      //  detail::kTabBodyInset* — see the note there.)
-    for (int i = 0; i < (int)tabs.size(); ++i) {
-        TCITEMW t{}; t.mask = TCIF_TEXT; t.pszText = (LPWSTR)tabs[i].title.c_str();
-        TabCtrl_InsertItem(hwnd, i, &t);
-    }
+    // (the body rect itself is computed downstream by layoutRoot, using
+    //  detail::kTabBodyInset* — see the note there.)
+    for (int i = 0; i < (int)tabs.size(); ++i) InsertNativeTab(i);
     // The native strip matches the model — record that, so the first
     // OnSync does not treat it as a pending model change and rebuild it.
     for (auto& p : tabs) tabsPushed_.push_back(p.title);
@@ -24274,9 +24818,7 @@ inline void TabControl_::OnCreate(HWND parent, HINSTANCE hi) {
     // A NEGATIVE index means "no tab is selected" (DESIGN.md §3.6) and
     // must NOT be clamped up into tab 0 — the old `std::clamp` did
     // exactly that, so a cleared selection came back on the next pass.
-    int si = (tabs.size() > 0 && selectedIndex >= 0)
-        ? std::min(selectedIndex, (int)tabs.size() - 1)
-        : -1;
+    int si = ClampedSelectedIndex();
     // Push the model's selection into the NATIVE control.
     //
     // Without this the tab strip always highlighted tab 0 (the native
@@ -24295,7 +24837,7 @@ inline void TabControl_::OnCreate(HWND parent, HINSTANCE hi) {
         });
     }
 }
-  inline int TabControl_::InsertTab(int i, const std::wstring& title) {
+inline int TabControl_::InsertTab(int i, const std::wstring& title) {
     if (i < 0) i = 0;
     if (i > (int)tabs.size()) i = (int)tabs.size();
     TabPage tp; tp.title = title; tp.body = nullptr;
@@ -24308,8 +24850,7 @@ inline void TabControl_::OnCreate(HWND parent, HINSTANCE hi) {
     // in step with `tabs`. The new tab has no body yet.
     if (i <= (int)bodyWindows_.size()) bodyWindows_.insert(bodyWindows_.begin() + i, {});
     if (hwnd) {
-        TCITEMW t{}; t.mask = TCIF_TEXT; t.pszText = (LPWSTR)tabs[i].title.c_str();
-        TabCtrl_InsertItem(hwnd, i, &t);
+        InsertNativeTab(i);
         // The new tab is only useful if it can be SEEN. Without this the
         // runtime tab is added to the strip but the control keeps showing
         // the old selection, so the user never notices it appeared.
@@ -24547,9 +25088,7 @@ inline void TabControl_::OnSync() {
 //
 // The clamp therefore only applies to a NON-NEGATIVE index; a negative
 // one means "clear" and is not clamped up into a tab.
-const int want = (selectedIndex < 0 || tabs.empty())
-    ? -1
-    : std::min(selectedIndex, (int)tabs.size() - 1);
+const int want = ClampedSelectedIndex();
 const int cur = TabCtrl_GetCurSel(hwnd);
 if (want >= 0 && want != cur) {
     selectedIndex = want;
@@ -24670,12 +25209,7 @@ if (want >= 0 && want != cur) {
             detail::CollectSubtreeWindows(tabs[i].body.get(), bodyWindows_[i].wins);
         }
         // 3. Insert the strip items.
-        for (int i = 0; i < (int)tabs.size(); ++i) {
-            TCITEMW t{};
-            t.mask = TCIF_TEXT;
-            t.pszText = (LPWSTR)tabs[i].title.c_str();
-            TabCtrl_InsertItem(hwnd, i, &t);
-        }
+        for (int i = 0; i < (int)tabs.size(); ++i) InsertNativeTab(i);
         tabsPushed_ = titles;
         // The strip was rebuilt, so the selection index may no longer
         // point at the same tab, and the bodies have to be re-laid-out
@@ -24686,7 +25220,7 @@ if (want >= 0 && want != cur) {
         // It has to survive the rebuild — forcing it back to 0 made a
         // cleared tab control spring back to the first tab the moment
         // any title changed.
-        if (selectedIndex >= (int)tabs.size()) selectedIndex = (int)tabs.size() - 1;
+        selectedIndex = ClampedSelectedIndex();
         ApplySelection();
         if (app) app->relayout(this);
     }
@@ -24775,9 +25309,7 @@ inline void TabControl_::ApplyBodyVisibility() {
       // (Edit's UpDown buddy, ComboBox's internal Edit, ...). Two separate
       // passes would cost 2× SetWindowPos and risk races between the
       // EnumChildWindows inner walk and the outer WalkDeep.
-    int si = ((int)tabs.size() > 0 && selectedIndex >= 0)
-        ? std::min(selectedIndex, (int)tabs.size() - 1)
-        : -1;
+    int si = ClampedSelectedIndex();
     // EnumChildWindows requires a non-capturing C-style callback.
     // We pass `show` via LPARAM cast to INT_PTR (1=show, 0=hide) and
     // unbox inside the callback. This avoids needing to thread any
@@ -24823,7 +25355,8 @@ inline void TabControl_::ApplyBodyVisibility() {
             // OS-level child windows (comctl32 spawned them, not widgets):
             // hide/show them too so e.g. Edit's UpDown doesn't appear
             // over a hidden tab body.
-            EnumChildWindows(cw.hwnd, enumCb, (LPARAM)lpShow);
+            EnumChildWindows(cw.hwnd, enumCb,
+                (LPARAM)(lpShow != 0 && cw.IsEffectivelyVisible()));
         });
     }
 }
@@ -24901,18 +25434,8 @@ inline LRESULT TabControl_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [[ma
 // ───────────────────── Slider / Progress / Scrollbar ─────────────────────
 
 inline Size Slider::OnMeasure([[maybe_unused]] Size available) {
-    applyDefaultGrow(0, 0);
-    if (vertical) {
-        prefW_ = 32;
-        prefH_ = 120;
-    } else {
-        prefW_ = 280;
-        prefH_ = 32;
-    }
-    if (fixedWidthDip() > 0) prefW_ = fixedWidthDip();
-    if (fixedHeightDip() > 0) prefH_ = fixedHeightDip();
-    minW_ = prefW_; minH_ = prefH_;
-    return { prefW_, prefH_ };
+    return measureBar(vertical, detail::kBarThicknessDip,
+                      ActiveMetrics().listWidth * detail::kBarLengthRatio);
 }
 inline void Slider::OnArrange(Rect final) { bounds_ = final; }
 inline void Slider::OnCreate(HWND parent, HINSTANCE hi) {
@@ -25058,18 +25581,8 @@ inline LRESULT Slider::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w,
 }
 
 inline Size Progress::OnMeasure([[maybe_unused]] Size available) {
-    applyDefaultGrow(0, 0);
-    if (vertical) {
-        prefW_ = 18;
-        prefH_ = 280;
-    } else {
-        prefW_ = 280;
-        prefH_ = 18;
-    }
-    if (fixedWidthDip() > 0) prefW_ = fixedWidthDip();
-    if (fixedHeightDip() > 0) prefH_ = fixedHeightDip();
-    minW_ = prefW_; minH_ = prefH_;
-    return { prefW_, prefH_ };
+    return measureBar(vertical, detail::kBarThicknessDip,
+                      ActiveMetrics().listWidth * detail::kBarLengthRatio);
 }
 inline void Progress::OnArrange(Rect final) { bounds_ = final; }
 inline void Progress::OnCreate(HWND parent, HINSTANCE hi) {
@@ -25182,18 +25695,8 @@ inline void Progress::OnCreate(HWND parent, HINSTANCE hi) {
   }
 
 inline Size Scrollbar_::OnMeasure([[maybe_unused]] Size available) {
-    applyDefaultGrow(0, 0);
-    if (vertical) {
-        prefW_ = 18;
-        prefH_ = 40;
-    } else {
-        prefW_ = 240;
-        prefH_ = 18;
-    }
-    if (fixedWidthDip() > 0) prefW_ = fixedWidthDip();
-    if (fixedHeightDip() > 0) prefH_ = fixedHeightDip();
-    minW_ = prefW_; minH_ = prefH_;
-    return { prefW_, prefH_ };
+    return measureBar(vertical, detail::kBarThicknessDip,
+                      ActiveMetrics().listWidth * detail::kBarLengthRatio);
 }
 inline void Scrollbar_::OnArrange(Rect final) { bounds_ = final; }
 inline void Scrollbar_::OnCreate(HWND parent, HINSTANCE hi) {
@@ -25299,8 +25802,11 @@ inline LRESULT Scrollbar_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARA
 // ───────────────────── Hotkey / DateTime / IpAddress / MonthCalendar ─────────────────────
 
 inline Size Hotkey::OnMeasure([[maybe_unused]] Size available) {
-    // 180 x 22 DIPs is the hotkey control's own default field size.
-    return measureFixedDefault(180.0, 22.0);
+    // The hotkey control's own default field size: the density's field
+    // width and field row height, so it lines up with an Edit or a
+    // ComboBox next to it.
+    return measureFixedDefault(ActiveMetrics().fieldWidth,
+                               detail::FieldRowHeightDip());
 }
 inline void Hotkey::OnArrange(Rect final) { bounds_ = final; }
 inline void Hotkey::OnCreate(HWND parent, HINSTANCE hi) {
@@ -25337,8 +25843,11 @@ inline LRESULT Hotkey::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM w,
 }
 
 inline Size DateTimePicker::OnMeasure([[maybe_unused]] Size available) {
-    // 180 x 22 DIPs is the date-time field's own default size.
-    return measureFixedDefault(180.0, 22.0);
+    // The date-time field's own default size: the density's field width
+    // and field row height, so it lines up with an Edit or a ComboBox
+    // next to it.
+    return measureFixedDefault(ActiveMetrics().fieldWidth,
+                               detail::FieldRowHeightDip());
 }
 inline void DateTimePicker::OnArrange(Rect final) { bounds_ = final; }
 inline void DateTimePicker::OnCreate(HWND parent, HINSTANCE hi) {
@@ -25512,7 +26021,16 @@ inline LRESULT DateTimePicker::OnWin32Message([[maybe_unused]] HWND h, UINT m, [
     if (m == WM_NOTIFY) {
         NMHDR* nm = (NMHDR*)l;
           if (nm->hwndFrom == hwnd && nm->code == DTN_DATETIMECHANGE) {
-              DateTime_GetSystemtime(hwnd, &value);
+              const auto* change = reinterpret_cast<const NMDATETIMECHANGE*>(nm);
+              if (change->dwFlags == static_cast<DWORD>(GDT_ERROR)) return 0;
+              if (change->dwFlags == GDT_NONE) {
+                  value = SYSTEMTIME{};
+                  WriteBackDate();
+                  ChangeEvent ev; ev.sender = this; onChange.emit(ev);
+                  return 0;
+              }
+              if (change->dwFlags != GDT_VALID) return 0;
+              value = change->st;
               // A TIME-only control's SYSTEMTIME carries TODAY's date,
               // because Win32 rejects a dateless value. The model must
               // NOT take that date — the user picked a clock, not a
@@ -25548,7 +26066,7 @@ inline Size IpAddress_::OnMeasure([[maybe_unused]] Size available) {
     } else {
         prefW_ = detail::IpRowNaturalWidthDip() + 8.0;   // + breathing room
     }
-    prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : 22.0;
+    prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : detail::FieldRowHeightDip();
     minW_ = prefW_; minH_ = prefH_;
     return { prefW_, prefH_ };
 }
@@ -25785,11 +26303,10 @@ inline LRESULT IpAddress_::OnWin32Message(HWND /*h*/, UINT /*m*/, WPARAM /*w*/, 
 }
 
 inline Size MonthCalendar_::OnMeasure([[maybe_unused]] Size available) {
-    applyDefaultGrow(0, 0);
-    prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : 220;
-    prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : 190;
-    minW_ = prefW_; minH_ = prefH_;
-    return { prefW_, prefH_ };
+    // The calendar's own default size: a square-ish grid of weeks, so its
+    // width and its height are close to each other.
+    return measureFixedDefault(ActiveMetrics().fieldWidth + 40.0,
+                               ActiveMetrics().fieldWidth + 10.0);
 }
 inline void MonthCalendar_::OnArrange(Rect final) { bounds_ = final; }
 inline std::wstring MonthCalendar_::GetSelectionText() const {
@@ -26042,7 +26559,7 @@ inline LRESULT MonthCalendar_::OnWin32Message([[maybe_unused]] HWND h, UINT m, [
 
 inline Size Toolbar_::OnMeasure(Size available) {
     applyDefaultGrow(0, 0);
-    prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : std::max(100.0, available.w);
+    prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : std::max(detail::kOverlayMinWidth, available.w);
 
     // The height the toolbar's CONTENT needs.
     //
@@ -26381,7 +26898,7 @@ inline LRESULT Toolbar_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM 
 
 inline Size Statusbar_::OnMeasure(Size available) {
     applyDefaultGrow(0, 0);
-    prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : std::max(100.0, available.w);
+    prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : std::max(detail::kOverlayMinWidth, available.w);
     prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : 20.0;
     minW_ = prefW_; minH_ = prefH_;
     return { prefW_, prefH_ };
@@ -26581,7 +27098,7 @@ inline void Statusbar_::OnSync() {
 
 inline Size Rebar_::OnMeasure(Size available) {
     applyDefaultGrow(0, 0);
-    prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : std::max(100.0, available.w);
+    prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : std::max(detail::kOverlayMinWidth, available.w);
     prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : 56.0;
     minW_ = prefW_; minH_ = prefH_;
     return { prefW_, prefH_ };
@@ -26884,7 +27401,7 @@ inline int Rebar_::AddBand(std::unique_ptr<Widget> child, const std::wstring& ti
 
 inline Size Pager_::OnMeasure(Size available) {
     applyDefaultGrow(0, 0);
-    prefW_ = std::max(100.0, available.w);
+    prefW_ = std::max(detail::kOverlayMinWidth, available.w);
     prefH_ = 48;
     // Respect explicit fixedHeight / fixedWidth so callers can
     // constrain the viewport to a specific size. Without this the Pager
@@ -27087,11 +27604,9 @@ inline void Pager_::OnSync() {
 }
 
 inline Size Animate_::OnMeasure([[maybe_unused]] Size available) {
-    applyDefaultGrow(0, 0);
-    prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : 200;
-    prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : 80;
-    minW_ = prefW_; minH_ = prefH_;
-    return { prefW_, prefH_ };
+    // The animation control's default size: a small window onto a clip.
+    return measureFixedDefault(ActiveMetrics().listWidth,
+                               ActiveMetrics().rowHeight * 4.0);
 }
 inline void Animate_::OnArrange(Rect final) { bounds_ = final; }
 inline void Animate_::OnCreate(HWND parent, HINSTANCE hi) {
@@ -27156,11 +27671,10 @@ inline void Animate_::OnSync() {
 // ───────────────────── RichEdit ─────────────────────
 
 inline Size RichEdit_::OnMeasure([[maybe_unused]] Size available) {
-    applyDefaultGrow(0, 0);
-    prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : 300;
-    prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : 190;
-    minW_ = prefW_; minH_ = prefH_;
-    return { prefW_, prefH_ };
+    // The rich edit's default size: a multi-line text area, so it is
+    // sized from the density's field width and its row height.
+    return measureFixedDefault(ActiveMetrics().fieldWidth + 120.0,
+                               ActiveMetrics().rowHeight * 8.0);
 }
 inline void RichEdit_::OnArrange(Rect final) { bounds_ = final; }
 inline void RichEdit_::OnCreate(HWND parent, HINSTANCE hi) {
@@ -27369,7 +27883,7 @@ inline LRESULT RichEdit_::OnWin32Message([[maybe_unused]] HWND h, UINT m, WPARAM
 
 inline Size MenuBar_::OnMeasure(Size available) {
     applyDefaultGrow(0, 0);
-    prefW_ = std::max(100.0, available.w);
+    prefW_ = std::max(detail::kOverlayMinWidth, available.w);
     prefH_ = 0;
     minW_ = prefW_; minH_ = 0;
     return { prefW_, 0 };
@@ -27488,6 +28002,181 @@ inline LRESULT Pager_::OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l)       
 inline LRESULT Animate_::OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l)      { return Widget::OnWin32Message(h, m, w, l); }
 inline LRESULT MenuBar_::OnWin32Message(HWND h, UINT m, WPARAM w, LPARAM l)      { return Widget::OnWin32Message(h, m, w, l); }
 
+} // namespace gui
+
+namespace gui {
+// RAII shell notification icon. Create/use/destroy on the UI thread.
+// HICON is borrowed; caller keeps custom icons alive until Remove().
+class TrayIcon {
+public:
+    std::vector<MenuItem> menu;
+    Signal<ClickEvent> onClick;
+    Signal<ClickEvent> onDoubleClick;
+    TrayIcon() = default;
+    TrayIcon(const TrayIcon&) = delete;
+    TrayIcon& operator=(const TrayIcon&) = delete;
+    ~TrayIcon() { Remove(); if (hwnd_) ::DestroyWindow(hwnd_); }
+    bool Show(HICON icon, const std::wstring& tip, HWND owner = nullptr) {
+        owner_ = owner;
+        if (!hwnd_) {
+            WNDCLASSW cls{}; cls.lpfnWndProc = Proc;
+            cls.hInstance = ::GetModuleHandleW(nullptr); cls.lpszClassName = L"GuiSdkTrayHost";
+            if (!::RegisterClassW(&cls) && ::GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+            hwnd_ = ::CreateWindowExW(0, cls.lpszClassName, L"", WS_POPUP,
+                0,0,0,0,nullptr,nullptr,cls.hInstance,this);
+            if (!hwnd_) return false;
+        }
+        data_ = {}; data_.cbSize = sizeof(data_); data_.hWnd = hwnd_; data_.uID = 1;
+        data_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data_.uCallbackMessage = WM_APP + 71;
+        data_.hIcon = icon ? icon : ::LoadIconW(nullptr, IDI_APPLICATION);
+        ::lstrcpynW(data_.szTip, tip.c_str(), (int)(sizeof(data_.szTip)/sizeof(wchar_t)));
+        const bool ok = ::Shell_NotifyIconW(visible_ ? NIM_MODIFY : NIM_ADD, &data_) != FALSE;
+        if (ok) visible_ = true;
+        return ok;
+    }
+    void Remove() { if (visible_) ::Shell_NotifyIconW(NIM_DELETE, &data_); visible_ = false; }
+    bool IsVisible() const { return visible_; }
+    bool Notify(const std::wstring& title, const std::wstring& text, DWORD icon = NIIF_INFO) {
+        if (!visible_) return false;
+        NOTIFYICONDATAW notice = data_; notice.uFlags = NIF_INFO; notice.dwInfoFlags = icon;
+        ::lstrcpynW(notice.szInfoTitle, title.c_str(), (int)(sizeof(notice.szInfoTitle)/sizeof(wchar_t)));
+        ::lstrcpynW(notice.szInfo, text.c_str(), (int)(sizeof(notice.szInfo)/sizeof(wchar_t)));
+        return ::Shell_NotifyIconW(NIM_MODIFY, &notice) != FALSE;
+    }
+    HWND NativeHandle() const { return hwnd_; }
+    int ShowMenu() {
+        if (!hwnd_ || menu.empty()) return -1;
+        HMENU popup = detail::BuildPopupMenu(menu);
+        if (!popup) return -1;
+        POINT point{}; ::GetCursorPos(&point);
+        ::SetForegroundWindow(hwnd_);
+        const UINT picked = ::TrackPopupMenu(popup, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            point.x, point.y, 0, hwnd_, nullptr);
+        ::PostMessageW(hwnd_, WM_NULL, 0, 0);
+        ::DestroyMenu(popup);
+        if (!picked) return -1;
+        const int index = (int)picked - detail::kPopupMenuIdBase;
+        if (index < 0 || index >= (int)menu.size() || menu[index].disabled || menu[index].separator) return -1;
+        detail::ApplyMenuPick(menu, index);
+        // Copy before invoking: handlers may modify the menu.
+        auto handler = menu[index].onClick;
+        ClickEvent event{};
+        event.screenPos = {(double)point.x, (double)point.y};
+        event.modifiers = detail::CurrentModifiers();
+        handler.emit(event);
+        return index;
+    }
+private:
+    HWND hwnd_ = nullptr, owner_ = nullptr;
+    bool visible_ = false;
+    NOTIFYICONDATAW data_{};
+    static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+        auto* self = reinterpret_cast<TrayIcon*>(::GetWindowLongPtrW(h,GWLP_USERDATA));
+        if (m == WM_NCCREATE) {
+            self = static_cast<TrayIcon*>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams);
+            ::SetWindowLongPtrW(h,GWLP_USERDATA,(LONG_PTR)self);
+        }
+        if (self && m == ::RegisterWindowMessageW(L"TaskbarCreated") && self->visible_)
+            ::Shell_NotifyIconW(NIM_ADD,&self->data_);
+        if (self && m == WM_APP+71) {
+            if (l == WM_RBUTTONUP || l == WM_CONTEXTMENU) self->ShowMenu();
+            else if (l == WM_LBUTTONUP || l == WM_LBUTTONDBLCLK) {
+                ClickEvent event{};
+                auto handler = l == WM_LBUTTONDBLCLK ? self->onDoubleClick : self->onClick;
+                handler.emit(event);
+            }
+            return 0;
+        }
+        return ::DefWindowProcW(h,m,w,l);
+    }
+};
+
+inline void CollapsibleGroup::SetExpanded(bool value) {
+    if (IsExpanded() == value) return;
+    Body().visible = value;
+    static_cast<Button&>(*children[0]).SetText((value ? L"▼ " : L"▶ ") + title_);
+    children[0]->requestRelayout();
+    ChangeEvent event{this}; onChange.emit(event);
+}
+inline void Splitter::SetRatio(double value) {
+    const double next = std::clamp(value, 0.0, 1.0);
+    if (ratio == next) return;
+    ratio = next;
+    OnArrange(bounds_);
+    // Layout-only containers have no registered HWND and therefore no owner_.
+    // The native grip is registered and carries the actual Application owner.
+    Application* app = children[0]->owner_;
+    if (app) {
+        for (auto& win : app->windows) if (win->hwnd == ::GetAncestor(children[0]->hwnd, GA_ROOT)) {
+            app->layoutRoot(*win);
+            app->syncAll(*win);
+            // Moving several sibling HWNDs may copy pixels from positions
+            // another sibling just vacated. Repaint the common parent and
+            // all descendants after the complete layout has been committed.
+            // Include background erase so old control borders cannot survive.
+            HWND surface = ::GetParent(children[0]->hwnd);
+            if (surface) ::RedrawWindow(surface, nullptr, nullptr,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            break;
+        }
+    }
+    ChangeEvent event{this}; onChange.emit(event);
+}
+inline void Splitter::Handle::OnCreate(HWND parent, HINSTANCE hi) {
+    hwnd = ::CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | SS_NOTIFY,
+                              0, 0, 1, 1, parent, nullptr, hi, nullptr);
+    if (hwnd) ::SetWindowSubclass(hwnd, Proc, 1, (DWORD_PTR)this);
+}
+inline LRESULT CALLBACK Splitter::Handle::Proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) {
+    auto* handle = reinterpret_cast<Handle*>(data);
+    auto* s = handle->splitter;
+    std::optional<detail::DpiScaleScope> dpiScope;
+    if (handle->owner_) {
+        const HWND root = ::GetAncestor(h, GA_ROOT);
+        for (const auto& window : handle->owner_->windows) {
+            if (window->hwnd == root) {
+                dpiScope.emplace(Application::ScaleOf(*window));
+                break;
+            }
+        }
+    }
+    if (s) {
+        if (m == WM_SETCURSOR) { ::SetCursor(::LoadCursorW(nullptr, s->horizontal ? IDC_SIZEWE : IDC_SIZENS)); return TRUE; }
+        if (m == WM_PAINT) {
+            PAINTSTRUCT ps{}; HDC dc = ::BeginPaint(h, &ps);
+            RECT rect{}; ::GetClientRect(h, &rect);
+            ::FillRect(dc, &rect, ::GetSysColorBrush(::GetFocus() == h ? COLOR_HIGHLIGHT : COLOR_3DFACE));
+            if (::GetFocus() == h) ::DrawFocusRect(dc, &rect);
+            ::EndPaint(h, &ps); return 0;
+        }
+        if (m == WM_SETFOCUS || m == WM_KILLFOCUS) ::InvalidateRect(h, nullptr, TRUE);
+        if (m == WM_GETDLGCODE) return DLGC_WANTARROWS;
+        if (m == WM_LBUTTONDOWN) { ::SetFocus(h); ::SetCapture(h); return 0; }
+        if (m == WM_LBUTTONUP || m == WM_CANCELMODE) { if (::GetCapture() == h) ::ReleaseCapture(); return 0; }
+        if (m == WM_MOUSEMOVE && ::GetCapture() == h) {
+            POINT pt{}; ::GetCursorPos(&pt); ::ScreenToClient(::GetParent(h), &pt);
+            const double scale = detail::g_dpiScale;
+            const double total = std::max(0.0, s->horizontal ? s->bounds_.w : s->bounds_.h);
+            const double bar = std::min(total, std::max(4.0, s->handleWidth));
+            const double gap = std::min(s->PaneGap(), (total - bar) / 2);
+            const double length = total - bar - gap * 2;
+            if (length > 0) s->SetRatio(((s->horizontal ? pt.x : pt.y) / scale -
+                (s->horizontal ? s->bounds_.x : s->bounds_.y) - gap - bar / 2) / length);
+            return 0;
+        }
+        if (m == WM_KEYDOWN) {
+            if (w == VK_HOME) s->SetRatio(0);
+            else if (w == VK_END) s->SetRatio(1);
+            else if (w == (s->horizontal ? VK_LEFT : VK_UP)) s->SetRatio(s->ratio - 0.02);
+            else if (w == (s->horizontal ? VK_RIGHT : VK_DOWN)) s->SetRatio(s->ratio + 0.02);
+            else return ::DefSubclassProc(h, m, w, l);
+            return 0;
+        }
+    }
+    if (m == WM_NCDESTROY) ::RemoveWindowSubclass(h, Proc, 1);
+    return ::DefSubclassProc(h, m, w, l);
+}
 } // namespace gui
 
 #endif // GUI_HPP

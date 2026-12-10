@@ -204,7 +204,7 @@ int main() {
                            Kind::Checkbox, Kind::Radio, Kind::ComboBox };
 
     for (Kind k : kinds) {
-        std::printf("%s:\n", KindName(k));
+        std::printf("%ls:\n", KindName(k));
         for (int hPx : heightsPx) {
             auto root = std::make_unique<VStack>();
             auto c = MakeControl(k, hPx);
@@ -236,7 +236,7 @@ int main() {
 
             char buf[160];
             std::snprintf(buf, sizeof(buf),
-                          "%s: box %d px, measured %d, reported %d",
+                          "%ls: box %d px, measured %d, reported %d",
                           KindName(k), boxH, measured, reported);
             Check(measured < 0 || measured == reported, buf);
 

@@ -56,8 +56,6 @@ int main() {
     w.content = std::move(root);
     w.show(app);
 
-    HWND top = app.windows.back()->hwnd;
-
     // Find the tab control widget in the tree.
     TabControl_* tc = nullptr;
     for (auto& winRef : app.windows) {

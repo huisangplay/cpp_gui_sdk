@@ -73,7 +73,7 @@ int main() {
     for (int i = 0; i < n; ++i) {
         wchar_t buf[64]{};
         ::SendMessageW(h, CB_GETLBTEXT, (WPARAM)i, (LPARAM)buf);
-        std::printf(" [%d]=%s", i, buf);
+        std::printf(" [%d]=%ls", i, buf);
     }
     std::printf("\n");
 
@@ -94,7 +94,7 @@ int main() {
     ::SendMessageW(top, WM_COMMAND,
                    MAKEWPARAM(1 /* control id */, CBN_SELCHANGE), (LPARAM)h);
 
-    std::printf("  after picking native row 2: model selectedIndex=%d, bound text=%s\n",
+    std::printf("  after picking native row 2: model selectedIndex=%d, bound text=%ls\n",
                 cbw->selectedIndex, text.get().c_str());
 
     // The model must name the ITEM the user picked: "Zebra", which is

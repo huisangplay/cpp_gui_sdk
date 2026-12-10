@@ -20,7 +20,7 @@ setlocal enabledelayedexpansion
 
 set GXX=g++
 set CXXFLAGS=-std=c++20 -O1 -g -D_GLIBCXX_ASSERTIONS -Wall -Wextra -Wshadow -Wsign-compare -I_minbuild
-set LIBS=-lcomctl32 -luser32 -lgdi32 -ladvapi32 -lshell32 -lshlwapi -luxtheme -lgdiplus -lole32 -loleaut32 -loleacc -luuid
+set LIBS=-lcomctl32 -luser32 -lgdi32 -ladvapi32 -lshell32 -lshlwapi -luxtheme -lgdiplus -lole32 -loleaut32 -loleacc -luuid -lbcrypt -lcrypt32
 
 if not exist "_minbuild\gui.hpp" (
     echo ERROR: _minbuild\gui.hpp does not exist -- run build_min_header.bat first.

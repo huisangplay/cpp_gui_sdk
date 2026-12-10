@@ -281,7 +281,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     window.size    = { 1000, 640 };
     window.minWidth  = 700;
     window.minHeight = 480;
-    window.content = std::move(root);
+    auto split = std::make_unique<Splitter>(Splitter::Options{.ratio = 0.75, .minFirst = 400, .minSecond = 120});
+    auto help = std::make_unique<VStack>();
+    help->Add(Label{Label::Options{.text = L"拖动分隔条调整宽度"}},
+              Label{Label::Options{.text = L"Tab 聚焦后用方向键调整"}});
+    split->Add(std::move(root), std::move(help));
+    window.content = std::move(split);
     window.overlays.push_back(std::move(status));
 
     window.show(app);

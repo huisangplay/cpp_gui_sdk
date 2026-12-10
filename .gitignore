@@ -22,3 +22,11 @@ probe_manifest.out.log
 tools/_*.exe
 tools/_*.txt
 tools/_*.log
+
+# The crypto tool's source lives in encrypt\ — the zip is a stale copy of
+# that folder (with a build artefact inside it), so it is not tracked.
+encrypt.zip
+
+# Ad-hoc probe scratch files at the repository root
+_*_out.hpp
+probe*.log

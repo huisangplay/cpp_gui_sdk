@@ -171,9 +171,9 @@ int main() {
                                                           ir.bottom - ir.top);
                 std::printf("   COMBO boxH %-4d itemH %-4d item at +%-3d"
                             "  item baseline %-4d -> combo baseline %-4d\n",
-                            boxH, itemH, ir.top - wr.top, childBaseline,
+                            boxH, itemH, (int)(ir.top - wr.top), childBaseline,
                             (childBaseline < 0 ? -1
-                             : ir.top - wr.top + childBaseline));
+                             : (int)(ir.top - wr.top) + childBaseline));
             } else {
                 const int baseline = MeasureBaseline(top, cb->hwnd,
                                                     wr.right - wr.left, boxH);

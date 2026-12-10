@@ -146,7 +146,7 @@ int main() {
         const int off = cb->TextBaselineOffset((int)std::lround(cb->bounds_.h * detail::Scale()));
         std::printf("dropListOnly=%d hasChild=%d\n", (int)dropListOnly, (int)hasChild);
         std::printf("  combo ink %d..%d  baseline %d   (reported offset %d, combo top %d)\n",
-                    f, l, comboBaseline, off, cwr.top - topOrigin.y);
+                    f, l, comboBaseline, off, (int)(cwr.top - topOrigin.y));
         std::printf("  label baseline %d   delta %d px\n\n",
                     labelBaseline, comboBaseline - labelBaseline);
 

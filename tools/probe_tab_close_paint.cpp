@@ -125,8 +125,8 @@ int main() {
 
     const int onPixels  = DarkPixelsIn(tcOn, brOn);
     const int offPixels = DarkPixelsIn(tcOff, brOff);
-    std::printf("  button box (%d,%d..%d,%d): with=%d dark px, without=%d dark px\n",
-                brOn.left, brOn.top, brOn.right, brOn.bottom, onPixels, offPixels);
+    std::printf("  button box (%ld,%ld..%ld,%ld): with=%d dark px, without=%d dark px\n",
+                (long)brOn.left, (long)brOn.top, (long)brOn.right, (long)brOn.bottom, onPixels, offPixels);
 
     // The X is drawn with a 1px pen in RGB(32,32,32) on the SELECTED tab
     // and RGB(96,96,96) on the others. The first tab is the selected one.

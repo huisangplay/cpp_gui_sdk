@@ -154,11 +154,6 @@ int main() {
         int f = 0, l = 0;
         CaptionInk(target, x0, 100000, f, l);
 
-        // The caption's rectangle, relative to the control's window.
-        RECT tr{};
-        ::GetWindowRect(target, &tr);
-        const int capTopInControl = tr.top - wr.top;
-
         // The client's origin inside the window. A control with a frame
         // (an EDIT's sunken edge) has one, and the caption's ink is
         // relative to the CLIENT area.
@@ -175,7 +170,7 @@ int main() {
         if (ref < 0 && baseline > 0) ref = baseline;
         if (baseline > 0 && ref > 0) maxDelta = std::max(maxDelta, std::abs(baseline - ref));
 
-        std::printf("%-10s %-10d %-12d %-10d %-14d %-12d %d..%d%s\n",
+        std::printf("%-10ls %-10d %-12d %-10d %-14d %-12d %d..%d%s\n",
                     c->kind(), off, boxY, boxH, baseline, predicted, f, l,
                     (baseline < 0) ? "  [no text]" : "");
     }

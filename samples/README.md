@@ -31,10 +31,10 @@ you do not have to guess what a given control is supposed to do.
 
 | Sample | Focus |
 |---|---|
-| `01_controls` | every leaf control in one place, each one reporting its events |
+| `01_controls` | control catalog with FilePickers, collapsible groups, tray icon/menu and a scrollable layout |
 | `02_binding` | `Observable<T>` models driving the UI, and the UI writing back |
 | `03_views` | ListView, TreeView, TabControl, RichEdit |
-| `04_layout` | stacks, Grid tracks, flex ratios, spacing, padding, densities |
+| `04_layout` | draggable keyboard-accessible Splitter; stacks, Grid tracks, flex ratios, spacing, padding, densities |
 | `05_menu_events` | the MenuBar, the Toolbar, and every event source |
 | `06_scrolling` | `ScrollView` (a container) vs `Scrollbar` (a plain control) |
 | `07_childwindows` | containers that own a native window, and runtime additions |

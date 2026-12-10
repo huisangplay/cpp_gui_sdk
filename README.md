@@ -3,6 +3,80 @@
 A single-header, declarative Win32 GUI library. Native controls, v6 visual
 styles, per-monitor DPI.
 
+## Tray icon and collapsible groups
+
+`TrayIcon` owns a hidden notification host and removes its shell icon on
+destruction. Keep it alive through `app.Run()`. `Show(icon, tooltip, owner)` adds
+or updates the icon (null icon uses the application stock icon), `Remove()`
+hides it, and `Notify(title, text)` requests a shell balloon; system notification
+settings determine whether a balloon is displayed. HICON is borrowed.
+Use on the UI thread; the class is noncopyable. The icon is re-added after
+Explorer restarts. `menu` accepts existing `MenuItem` values including disabled,
+checked, radio and separator states. Right-click opens the native menu;
+`onClick` and `onDoubleClick` report activation. Closing the application window
+still exits normally: hiding to tray is an application decision.
+
+`CollapsibleGroup(Options{.title = L"Advanced"})` provides a clickable header.
+Add content through `Body().Add(...)`; use `SetExpanded()` and `IsExpanded()`.
+`onChange` reports expansion changes. Collapsing removes body layout space and
+hides descendants while preserving their state and individual visibility.
+
+Sample 01 demonstrates tray icons and collapsible groups.
+
+## Default spacing, Splitter and messages
+
+Windows reserve a density-aware content inset by default: 12/16/24 DIP for
+Compact/Comfortable/Spacious. `Window::contentPadding = 0` opts into edge-to-edge
+content. Menu and overlay bars retain their edge positions. HStack, VStack and
+Grid gaps inherit 6/8/12 DIP respectively; explicit zero disables the gap.
+Nested container padding remains zero to avoid accumulating insets. Existing
+explicit container padding adds to the window inset.
+
+`Splitter` accepts two panes via `Add(first, second)`. Its options are
+`horizontal` (true for left/right, false for top/bottom), `ratio`, `minFirst`,
+`minSecond`, `handleWidth` (8 DIP), and `paneSpacing` (density default on each
+side of the handle; set 0 for flush panes). Pane minimums exclude these gaps.
+Drag the handle or focus it with Tab and
+use arrows (2%), Home or End. `SetRatio()` clamps to [0,1] and emits `onChange`
+when the requested ratio changes. If the space is smaller than both minimums,
+panes shrink proportionally without overlap. Child index 0 is the internal
+handle; pane indices are 1 and 2. The component retains HStack traversal identity.
+
+`ShowMessage(MessageOptions)` wraps the native message box with a parent HWND,
+text, title, `MessageIcon` and `MessageButtons` (OK, OKCancel, YesNo, YesNoCancel).
+It returns `MessageResult` (OK, Cancel, Yes, No or Error).
+`Confirm(text, owner, title)` returns an explicit Yes/No result. Confirmation
+boxes initially focus the second button. Call these synchronous functions on
+the UI thread and pass the owner HWND. Samples 01 and 04 demonstrate messages
+and Splitter respectively.
+
+## File dialogs and FilePicker
+
+`OpenFile(options)`, `OpenFiles(options)`, `SaveFile(options)` and
+`SelectFolder(options)` use Windows native filesystem dialogs. Call on the UI
+thread. `FileDialogOptions` provides `owner`, `title`, `initialDirectory`,
+`fileName`, `defaultExtension` (without a dot) and `filters` (name/pattern pairs).
+`FileDialogResult` contains `status` (`Accepted`, `Cancelled`, `Error`), an
+HRESULT `error`, and a `paths` vector. Cancellation leaves paths empty; saving
+returns a destination and does not write a file. Pass the application HWND as
+`owner` when using the functions directly. Existing STA initialization is
+balanced; an incompatible COM apartment is returned as an error.
+
+`FilePicker` combines a single-line Edit and a browse Button. Its options include
+`path`, `placeholder`, `buttonText`, `mode` (`FilePickerMode::Open`, `Save`,
+`Folder`), `dialog`, `readOnly` and `bindPath` (an `Observable<std::wstring>*`).
+Use `GetPath()`, `SetPath()`, `SetReadOnly()` and `bind()` at runtime. `onChange`
+reports user edits and successful browsing changes, with the picker as sender;
+programmatic `SetPath()` updates bindings without emitting a user event.
+`onError` exposes dialog failures through `lastResult`; cancellation preserves
+the existing path and emits no event. `Browse()` derives the owner window from
+the input when none is supplied. Paths use wide strings without a fixed
+MAX_PATH buffer. FilePicker keeps the normal HStack layout identity and shares
+Edit/Button density, DPI, disabled-state and tab-order behavior.
+
+See `samples/01_controls.cpp` for all three picker modes. `OpenFiles()` is a
+standalone multi-selection interface; FilePicker deliberately holds one path.
+
 ## Getting started
 
 `gui.hpp` is self-contained — a single include is all you need.
@@ -500,6 +574,28 @@ img->fixedHeight = 64;
 Containers expose `spacing` and `paddingLeft/Top/Right/Bottom`. A value of
 `-1` means "inherit the application's density"; an explicit value (including
 `0`) always wins.
+
+The `Grid` keeps a separate gap per axis (`spacingX` / `spacingY`), because
+a table's column gap and row gap are often different. `Grid::SetSpacing(v)`
+sets both at once, for the common case where they are the same.
+
+### Row heights
+
+The controls that sit in a form row agree on their heights, so the row is not
+ragged: a `Label` and an `Edit` side by side are both "one line of text".
+
+Both heights follow the application's density, so switching the density moves
+every control in the form together:
+
+| | height |
+|---|---|
+| a text row (`Label`, `Checkbox`, `Radio`) | `rowHeight - 4` |
+| a field row (`Edit`, `ComboBox`, `Hotkey`, `DateTimePicker`, `IpAddress`) | `rowHeight - 2` |
+
+The field row is two DIPs shorter on purpose — the native edit control draws a
+3D frame that reaches a pixel or two beyond its text, and giving the frame
+that room is what makes the row look aligned instead of the input box poking
+out of it.
 
 ### Baseline alignment
 
@@ -1527,8 +1623,8 @@ no comments and no empty lines:
 
 | | lines | bytes |
 |---|---|---|
-| `gui.hpp` | 24 686 | 1 215 185 |
-| `gui_min.hpp` | 10 990 | 440 112 |
+| `gui.hpp` | 28 182 | 1 385 857 |
+| `gui_min.hpp` | 12 518 | 503 623 |
 
 The stripper tokenizes the source rather than pattern-matching, so it
 knows the difference between a comment and a `//` inside a string
@@ -1538,7 +1634,7 @@ does not understand `//` and an `#if`/`#endif` block has to keep its
 nesting.
 
 `run_probes_min.bat` builds and runs the whole probe suite against the
-stripped copy — the same 193 probes, the same checks, only a different
+stripped copy — the same 201 probes, the same checks, only a different
 `gui.hpp` on the include path. That is what makes the claim "the
 stripped header behaves identically" a tested one rather than a hopeful
 one.

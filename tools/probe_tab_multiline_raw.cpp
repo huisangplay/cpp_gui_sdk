@@ -46,10 +46,10 @@ static void scenario(const char* label, bool tabStop) {
     HWND ed = ::CreateWindowExW(0, L"EDIT", L"multi",
                                 style, 0, 40, 150, 60, top, nullptr,
                                 ::GetModuleHandleW(nullptr), nullptr);
-    HWND b2 = ::CreateWindowExW(0, L"BUTTON", L"second",
-                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                                 0, 120, 100, 24, top, nullptr,
-                                 ::GetModuleHandleW(nullptr), nullptr);
+    ::CreateWindowExW(0, L"BUTTON", L"second",
+                      WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                      0, 120, 100, 24, top, nullptr,
+                      ::GetModuleHandleW(nullptr), nullptr);
     std::printf("=== %s ===\n", label);
     walk(top, b1, "   tab order from the first button:");
     std::printf("   the multiline edit's WS_TABSTOP: %s\n\n",

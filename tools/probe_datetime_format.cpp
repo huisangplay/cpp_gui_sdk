@@ -111,7 +111,7 @@ int main() {
         w.show(app);
 
         const DWORD bits = FormatBits(p->hwnd);
-        std::printf("   time picker style bits: 0x%02X\n", bits);
+        std::printf("   time picker style bits: 0x%02lX\n", (unsigned long)bits);
         check((bits & kTIME) != 0, "the time picker carries DTS_TIMEFORMAT");
         check((bits & kUPDOWN) == 0,
               "the time picker does NOT carry DTS_UPDOWN");
@@ -163,20 +163,20 @@ int main() {
         w.show(app);
 
         const DWORD longBits = FormatBits(p->hwnd);
-        std::printf("   long-date bits: 0x%02X\n", longBits);
+        std::printf("   long-date bits: 0x%02lX\n", (unsigned long)longBits);
         check((longBits & kLONG) != 0, "created with DTS_LONGDATEFORMAT");
 
         p->longFormat = false;
         app.syncAll(*app.windows.back());
         const DWORD shortBits = FormatBits(p->hwnd);
-        std::printf("   short-date bits: 0x%02X\n", shortBits);
+        std::printf("   short-date bits: 0x%02lX\n", (unsigned long)shortBits);
         check((shortBits & kLONG) == 0,
               "flipping longFormat switches to DTS_SHORTDATEFORMAT");
 
         p->kind_ = DateTimePicker::Kind::Time;
         app.syncAll(*app.windows.back());
         const DWORD timeBits = FormatBits(p->hwnd);
-        std::printf("   time bits: 0x%02X\n", timeBits);
+        std::printf("   time bits: 0x%02lX\n", (unsigned long)timeBits);
         check((timeBits & kTIME) != 0,
               "flipping kind_ to Time switches to DTS_TIMEFORMAT");
 

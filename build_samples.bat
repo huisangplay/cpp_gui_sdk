@@ -33,16 +33,27 @@ if not exist "samples" (
 )
 
 set "BUILT=0"
+set "FAILED=0"
 
 for %%F in ("samples\*.cpp") do (
     set "SRC=%%~fF"
     set "NAME=%%~nF"
     if "%FILTER%"=="" (
         call :build "!SRC!" "!NAME!"
+        if errorlevel 1 set "FAILED=1"
     ) else (
         echo !NAME! | findstr /b /i /c:"%FILTER%" >nul
-        if not errorlevel 1 call :build "!SRC!" "!NAME!"
+        if not errorlevel 1 (
+            call :build "!SRC!" "!NAME!"
+            if errorlevel 1 set "FAILED=1"
+        )
     )
+)
+
+if "!FAILED!"=="1" (
+    echo.
+    echo ERROR: one or more samples failed to build.
+    exit /b 1
 )
 
 if "!BUILT!"=="0" (

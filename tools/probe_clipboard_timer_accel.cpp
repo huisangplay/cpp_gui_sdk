@@ -237,6 +237,26 @@ int main() {
         check(app.timers.find(wid2) == app.timers.end(),
               "the widget's timers are stopped with the widget");
 
+        // A registered native widget clears its timer before unregisterHWND
+        // clears owner_. Exercise the real destructor, not StopWidgetTimers.
+        UINT_PTR scopedId = 0;
+        HWND scopedHwnd = nullptr;
+        {
+            Edit scoped;
+            HWND native = ::CreateWindowExW(0, L"EDIT", L"", WS_CHILD,
+                                           0, 0, 10, 10, top, nullptr,
+                                           ::GetModuleHandleW(nullptr), nullptr);
+            check(native != nullptr, "the scoped widget has a native window");
+            scoped.hwnd = native;
+            app.registerHWND(&scoped, native);
+            scopedId = app.StartTimer(10, [&]() { ++widgetTicks; }, top, &scoped);
+            check(scopedId != 0, "a scoped widget timer is registered");
+            scopedHwnd = native;
+        }
+        if (scopedHwnd) ::DestroyWindow(scopedHwnd);
+        check(app.timers.find(scopedId) == app.timers.end(),
+              "destroying the registered widget stops its timer");
+
         // Stopping a timer that does not exist reports so.
         check(!app.StopTimer(999999), "stopping an unknown timer reports false");
 

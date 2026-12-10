@@ -201,7 +201,7 @@ This file documents performance, functionality, and code-quality optimizations a
 Each optimization should be verified by:
 1. Compile test (`g++ -std=c++20 -c gui.hpp`)
 2. Run affected probe (e.g., `probe_container_sync` for H2, `probe_list_view` for H1)
-3. Run full probe suite: `run_probes.bat` (196 probes)
+3. Run full probe suite: `run_probes.bat` (201 probes)
 4. Smoke test with the crypto tool or samples
 
 
@@ -364,6 +364,6 @@ Each optimization should be verified by:
 Each optimization should be verified by:
 1. Compile test (`g++ -std=c++20 -c gui.hpp`)
 2. Run affected probe (e.g., `probe_container_sync` for H2, `probe_list_view` for H1)
-3. Run full probe suite: `run_probes.bat` (196 probes)
+3. Run full probe suite: `run_probes.bat` (201 probes)
 4. Smoke test with the crypto tool or samples
 

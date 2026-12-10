@@ -144,8 +144,8 @@ int main() {
         const int clientTopInControl = ctl.y - wr.top;
         const int baseline = (f < 0) ? -1 : tl.y + clientTopInControl + l + 1;
 
-        std::printf("%-10s %-8d %-12d %-12d %-14d %d..%d%s\n",
-                    k, row, tl.y, wr.bottom - wr.top, baseline, f, l,
+        std::printf("%-10ls %-8d %-12ld %-12ld %-14d %d..%d%s\n",
+                    k, row, (long)tl.y, (long)(wr.bottom - wr.top), baseline, f, l,
                     (baseline < 0) ? "  [no text]" : "");
 
         // A new row resets the reference.

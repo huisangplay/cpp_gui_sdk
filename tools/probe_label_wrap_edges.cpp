@@ -92,9 +92,9 @@ int main() {
               "every character of the long word survives the break");
 
         // The height the label claims has to match the number of lines.
-        // One row is detail::kTextRowHeight.
+        // One row is detail::TextRowHeightDip().
         const double claimed = p->prefH_;
-        const double needed = detail::kTextRowHeight * (double)(lines > 0 ? lines : 1);
+        const double needed = detail::TextRowHeightDip() * (double)(lines > 0 ? lines : 1);
         std::printf("    claimed height %.1f, %d line(s) need %.1f\n",
                     claimed, lines, needed);
         check(std::abs(claimed - needed) < 0.51,
@@ -103,7 +103,7 @@ int main() {
         // And the control's real height must be at least that.
         RECT rc{};
         ::GetClientRect(p->hwnd, &rc);
-        std::printf("    control height %d px\n", rc.bottom - rc.top);
+        std::printf("    control height %ld px\n", (long)(rc.bottom - rc.top));
     }
 
     // ── 2. an explicit line break in the text ────────────────────────────

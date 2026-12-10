@@ -57,8 +57,8 @@ int main() {
 
     SYSTEMTIME got[2] = {};
     const DWORD flags = (DWORD)::SendMessageW(p->hwnd, DTM_GETRANGE, 0, (LPARAM)got);
-    std::printf("   range flags: 0x%X  min=%04u-%02u-%02u max=%04u-%02u-%02u\n",
-                flags, (unsigned)got[0].wYear, (unsigned)got[0].wMonth,
+    std::printf("   range flags: 0x%lX  min=%04u-%02u-%02u max=%04u-%02u-%02u\n",
+                (unsigned long)flags, (unsigned)got[0].wYear, (unsigned)got[0].wMonth,
                 (unsigned)got[0].wDay, (unsigned)got[1].wYear,
                 (unsigned)got[1].wMonth, (unsigned)got[1].wDay);
     check((flags & GDTR_MIN) != 0 && (flags & GDTR_MAX) != 0,
@@ -73,8 +73,8 @@ int main() {
 
     SYSTEMTIME after[2] = {};
     const DWORD flags2 = (DWORD)::SendMessageW(p->hwnd, DTM_GETRANGE, 0, (LPARAM)after);
-    std::printf("   after rebuild flags: 0x%X  min=%04u-%02u-%02u max=%04u-%02u-%02u\n",
-                flags2, (unsigned)after[0].wYear, (unsigned)after[0].wMonth,
+    std::printf("   after rebuild flags: 0x%lX  min=%04u-%02u-%02u max=%04u-%02u-%02u\n",
+                (unsigned long)flags2, (unsigned)after[0].wYear, (unsigned)after[0].wMonth,
                 (unsigned)after[0].wDay, (unsigned)after[1].wYear,
                 (unsigned)after[1].wMonth, (unsigned)after[1].wDay);
     check((flags2 & GDTR_MIN) != 0 && (flags2 & GDTR_MAX) != 0,

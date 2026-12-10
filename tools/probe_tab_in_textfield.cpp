@@ -77,7 +77,6 @@ int main() {
     multi_h->multiline = true;
 
     auto tail_h = std::make_unique<Edit>();
-    auto* tail = tail_h.get();
 
     root->Add(std::move(single_h));
     root->Add(std::move(multi_h));

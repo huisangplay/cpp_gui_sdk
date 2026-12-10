@@ -219,8 +219,12 @@ int main() {
                     plain.wrapSpacing, built.wrapSpacing);
         check(plain.wrapSpacing == built.wrapSpacing,
               "HStack::wrapSpacing is the same however the widget was built");
-        check(plain.wrapSpacing == 8,
-              "the shared default is 8");
+        check(plain.wrapSpacing == kInherit,
+              "unspecified wrap spacing inherits the density metric");
+        plain.wrap = true;
+        plain.OnMeasure({ 100, 100 });
+        check(plain.wrapSpacing == ActiveMetrics().spacing,
+              "layout resolves inherited wrap spacing to the density default");
     }
 
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);

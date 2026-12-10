@@ -40,6 +40,31 @@ static bool Overlaps(const RECT& a, const RECT& b) {
 int main() {
     Application app;
 
+    std::printf("row content is reserved before weighted Fill expansion\n");
+    {
+        const std::vector<GridLength> cols = { { GridUnit::Fixed, 100 } };
+        const std::vector<GridLength> rows = {
+            { GridUnit::Fixed, 40 }, { GridUnit::Percent, 25 },
+            { GridUnit::Auto, 0 }, { GridUnit::Fill, 1 }, { GridUnit::Fill, 3 }
+        };
+        const std::vector<std::vector<double>> cm(1, std::vector<double>(5, 0));
+        const std::vector<std::vector<double>> rm = { { 0 }, { 0 }, { 30 }, { 20 }, { 10 } };
+        // 440 total - 40 gaps - 40 fixed - 60 content = 300;
+        // Percent gets 75, leaving 225 for weighted Fill expansion.
+        const auto sz = detail::GridSizer::Resolve(cols, rows, cm, rm, 100, 440, 0, 10);
+        const double expected[] = { 40, 75, 30, 76.25, 178.75 };
+        for (size_t i = 0; i < rows.size(); ++i)
+            check(std::fabs(sz.rowH[i] - expected[i]) < 0.001,
+                  "mixed row tracks preserve fixed/percent/content sizes and consume remaining height");
+
+        const auto onlyFill = detail::GridSizer::Resolve(cols,
+            { { GridUnit::Fill, 1 }, { GridUnit::Fill, 1 } },
+            { { 0, 0 } }, { { 20 }, { 60 } }, 100, 200, 0, 0);
+        check(std::fabs(onlyFill.rowH[0] - 80) < 0.001 &&
+              std::fabs(onlyFill.rowH[1] - 120) < 0.001,
+              "Fill distributes free height after reserving unequal content baselines");
+    }
+
     std::printf("tracks plus gaps stay inside the grid's box\n");
     {
         // Two fixed columns and one fill column in a 400-DIP grid with an

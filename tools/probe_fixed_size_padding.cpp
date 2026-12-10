@@ -349,6 +349,65 @@ int main() {
               "the wrap and no-wrap branches offer the same height");
     }
 
+    // Cross-axis alignment must use the width actually assigned, not
+    // offset a stretched box by the child's smaller preferred width.
+    for (Align alignment : { Align::Stretch, Align::Left, Align::Center, Align::Right }) {
+        for (double pinned : { 0.0, 40.0, 300.0 }) {
+            VStack s;
+            s.align = alignment;
+            setPadding(s, 10, 0, 20, 0);
+            auto c = std::make_unique<Fixed>();
+            Fixed* raw = c.get();
+            raw->fixedWidth = pinned;
+            s.Add(std::move(c));
+            s.OnMeasure({ 200, 100 });
+            s.OnArrange({ 7, 0, 200, 100 });
+            const double expectedW = pinned > 0 ? std::min(170.0, pinned)
+                : (alignment == Align::Stretch ? 170.0 : raw->w);
+            const double slack = 170.0 - expectedW;
+            const double expectedX = 17.0 + (alignment == Align::Center ? slack / 2
+                : alignment == Align::Right ? slack : 0);
+            check(std::fabs(raw->bounds_.w - expectedW) < 0.001 &&
+                  std::fabs(raw->bounds_.x - expectedX) < 0.001,
+                  "VStack alignment uses its assigned child width, including clamped pins");
+        }
+    }
+
+    for (double childH : { 0.0, 4.0, 20.0 }) {
+        HStack s;
+        setPadding(s, 0, 7, 0, 11);
+        auto c = std::make_unique<Fixed>();
+        Fixed* raw = c.get();
+        raw->h = childH;
+        s.Add(std::move(c));
+        const Size sz = s.OnMeasure({ 200, 200 });
+        check(std::fabs(sz.h - (childH + 18)) < 0.001 &&
+              std::fabs(s.minH_ - sz.h) < 0.001,
+              "HStack adds vertical padding to preferred and minimum content height");
+        s.OnArrange({ 0, 0, sz.w, sz.h });
+        check(std::fabs(raw->bounds_.h - childH) < 0.001,
+              "HStack arranged at preferred height preserves child height");
+    }
+
+    // A horizontal scroll view constrains its body's height to the viewport,
+    // and its preferred total height must include the bottom gutter.
+    {
+        ScrollView sv;
+        sv.horizontal = true;
+        auto b = std::make_unique<Fractional>();
+        Fractional* raw = b.get();
+        sv.body = std::move(b);
+        const Size sz = sv.OnMeasure({ 200, 100 });
+        check(std::fabs(raw->offeredH - 84) < 0.001,
+              "horizontal ScrollView measures its body against viewport height");
+        check(std::fabs(sz.h - 58) < 0.001,
+              "horizontal ScrollView reports body height plus gutter");
+        raw->fracH = 2;
+        const Size overflow = sv.OnMeasure({ 200, 100 });
+        check(std::fabs(overflow.h - 100) < 0.001,
+              "overflowing horizontal ScrollView retains the full offered height including gutter");
+    }
+
     // ── 5. end to end, in a real window ───────────────────────────────
     {
         auto root = std::make_unique<VStack>();

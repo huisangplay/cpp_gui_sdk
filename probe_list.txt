@@ -1,3 +1,6 @@
+probe_common_widgets
+probe_splitter
+probe_filepicker
 probe_observable
 probe_observable_copy
 probe_observable_unbind
