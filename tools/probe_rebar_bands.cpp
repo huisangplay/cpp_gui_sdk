@@ -101,16 +101,16 @@ int main() {
     // CAN be read back, and it is the part that matters: it is what the
     // band shows.
     {
-        REBARBANDINFO rb{};
-        rb.cbSize = sizeof(rb);
-        rb.fMask = RBBIM_CHILD;
-        const bool got = ::SendMessageW(v->hwnd, RB_GETBANDINFO, 0, (LPARAM)&rb) != 0;
-        check(got && rb.hwndChild && IsWindow(rb.hwndChild),
+        REBARBANDINFO bandInfo{};
+        bandInfo.cbSize = sizeof(bandInfo);
+        bandInfo.fMask = RBBIM_CHILD;
+        const bool got = ::SendMessageW(v->hwnd, RB_GETBANDINFO, 0, (LPARAM)&bandInfo) != 0;
+        check(got && bandInfo.hwndChild && IsWindow(bandInfo.hwndChild),
               "the first native band carries a live child window");
-        if (got && rb.hwndChild) {
+        if (got && bandInfo.hwndChild) {
             // The child must be the widget the model points at.
             Widget* modelChild = v->bands[0].child.get();
-            check(modelChild && modelChild->hwnd == rb.hwndChild,
+            check(modelChild && modelChild->hwnd == bandInfo.hwndChild,
                   "the native band's child is the model's child");
         }
     }

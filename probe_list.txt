@@ -199,3 +199,4 @@ probe_observable_threadsafe
 probe_baseline_matrix
 probe_crypto
 probe_crypto_tool
+probe_overflow_min_size

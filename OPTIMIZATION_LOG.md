@@ -127,6 +127,6 @@ $ g++ -std=c++20 -O1 tools/probe_signal.cpp ... -o probe_test.exe
 - [x] [[nodiscard]] 注解完成
 - [x] Observable 快照缓冲完成
 - [x] 编译检查通过
-- [ ] 完整探针套件运行（>196 probes）
+- [ ] 完整探针套件运行（201 probes，`run_probes.bat`）
 - [ ] 性能基准测试
 

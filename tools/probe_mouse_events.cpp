@@ -19,13 +19,13 @@ int main() {
     btn.text = L"Click Me (Double, Down, Up)";
     
     // Wire new event signals
-    btn.onDoubleClick.connect([&](const ClickEvent& e) {
+    btn.onDoubleClick.connect([&](const ClickEvent&) {
         doubleClickCount++;
     });
-    btn.onMouseDown.connect([&](const ClickEvent& e) {
+    btn.onMouseDown.connect([&](const ClickEvent&) {
         mouseDownCount++;
     });
-    btn.onMouseUp.connect([&](const ClickEvent& e) {
+    btn.onMouseUp.connect([&](const ClickEvent&) {
         mouseUpCount++;
     });
     

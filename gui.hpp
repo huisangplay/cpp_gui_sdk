@@ -1178,6 +1178,12 @@ public:
         // and this table is read/written under its mutex from several
         // threads (notify / disconnect / ~Binding).
         std::vector<char> alive;
+        // Immutable snapshot shared by all notifiers. A watcher set only
+        // grows (indices are never reused), so a cached copy stays valid
+        // until connect() or disconnect() changes the table. Sharing an
+        // immutable vector lets re-entrant and concurrent notify() reuse
+        // the copy without ever overwriting each other's snapshot.
+        std::shared_ptr<const std::vector<std::function<void(const T&)>>> cachedSnap;
         bool orphaned = false;
         // Is this table still usable?
         //
@@ -1281,6 +1287,7 @@ public:
             // shared_ptr, which is this Observable's.
             std::lock_guard<std::mutex> lk(shared_->mutex);
             shared_->orphaned = true;
+            shared_->cachedSnap.reset();
         }
     }
 
@@ -1391,6 +1398,7 @@ public:
         std::lock_guard<std::mutex> lk(shared_->mutex);
         shared_->slots.push_back(std::forward<F>(w));
         shared_->alive.push_back(true);
+        shared_->cachedSnap.reset();
         return (int)shared_->slots.size() - 1;
     }
     void disconnect(int id) {
@@ -1404,6 +1412,7 @@ public:
         // keeps a mismatch from turning into an out-of-bounds write.
         if (id < (int)shared_->alive.size()) shared_->alive[id] = false;
         if (id < (int)shared_->slots.size()) shared_->slots[id] = nullptr;
+        shared_->cachedSnap.reset();
     }
 
     // Snapshot the watcher closures before iterating. A watcher that
@@ -1448,14 +1457,18 @@ public:
         // The lock is released before ANY watcher runs — a watcher may
         // connect, disconnect, or destroy the Observable, and holding the
         // table lock across that would deadlock on the re-entrant call.
-        // A local snapshot, not a member buffer: a watcher may re-enter
-        // notify() on the same Observable, and two threads may notify at
-        // once. A shared buffer would be overwritten under the loop below.
-        std::vector<std::function<void(const T&)>> snap;
+        // A shared, immutable snapshot (not a member scratch buffer): a
+        // watcher may re-enter notify() on the same Observable, and two
+        // threads may notify at once. An immutable vector shared by
+        // shared_ptr cannot be overwritten under either loop.
+        std::shared_ptr<const std::vector<std::function<void(const T&)>>> snap;
         {
             std::lock_guard<std::mutex> lk(map->mutex);
             if (map->orphaned) return;
-            snap = map->slots;
+            if (!map->cachedSnap)
+                map->cachedSnap = std::make_shared<std::vector<std::function<void(const T&)>>>(
+                    map->slots);
+            snap = map->cachedSnap;
         }
         
         // Keep the value alive for the duration of the dispatch.
@@ -1474,7 +1487,7 @@ public:
             std::lock_guard<std::mutex> lk(valueMutex_);
             v = value_;
         }
-        for (size_t i = 0; i < snap.size(); ++i) {
+        for (size_t i = 0; i < snap->size(); ++i) {
             // `alive` is re-read under the lock before every call: a
             // watcher is allowed to disconnect itself (or another slot)
             // during this same notify(), and the slot table is only
@@ -1484,9 +1497,9 @@ public:
             {
                 std::lock_guard<std::mutex> lk(map->mutex);
                 if (i >= map->alive.size()) break;
-                live = map->alive[i] && (bool)snap[i];
+                live = map->alive[i] && (bool)(*snap)[i];
             }
-            if (live) snap[i](v);
+            if (live) (*snap)[i](v);
         }
     }
 };
@@ -2716,6 +2729,7 @@ struct Widget {
                 std::lock_guard<std::mutex> lk(sp->mutex);
                 if (id < (int)sp->alive.size()) sp->alive[id] = false;
                 if (id < (int)sp->slots.size()) sp->slots[id] = nullptr;
+                sp->cachedSnap.reset();
             }
         };
         return b;
@@ -4299,8 +4313,19 @@ struct Splitter : HStack {
         if (horizontal) w += separator; else h += separator;
         prefW_ = fixedWidthDip() > 0 ? fixedWidthDip() : w;
         prefH_ = fixedHeightDip() > 0 ? fixedHeightDip() : h;
-        minW_ = fixedWidthDip() > 0 ? prefW_ : 0;
-        minH_ = fixedHeightDip() > 0 ? prefH_ : 0;
+        // Declare the panes' declared minima (+ handle/gaps) as the floor
+        // on the split axis, so a parent stack's overflow pass honours
+        // minFirst/minSecond instead of crushing a pane to ~0 (the same
+        // defect family as the HStack/VStack sample-03 bug). The cross
+        // axis keeps the content height as its floor too.
+        const double axisMin = std::max(0.0, minFirst) + std::max(0.0, minSecond) + separator;
+        if (horizontal) {
+            minW_ = std::max(axisMin, fixedWidthDip() > 0 ? prefW_ : 0.0);
+            minH_ = prefH_;
+        } else {
+            minH_ = std::max(axisMin, fixedHeightDip() > 0 ? prefH_ : 0.0);
+            minW_ = prefW_;
+        }
         applyDefaultGrow(fixedWidthDip() > 0 ? 0 : 1, fixedHeightDip() > 0 ? 0 : 1);
         return {prefW_, prefH_};
     }
@@ -7107,6 +7132,26 @@ namespace detail {
         return n;
     }
 
+    // Collect native handles in the same pre-order DFS as the model's
+    // TreeNodeAt: node, then its children, then the next sibling.
+    inline void CollectTreeNodeHandles(HWND tv, HTREEITEM root,
+                                       std::vector<HTREEITEM>& out,
+                                       std::vector<HTREEITEM>& stack) {
+        stack.clear();
+        stack.push_back(root);
+        while (!stack.empty()) {
+            HTREEITEM item = stack.back(); stack.pop_back();
+            if (!item) continue;
+            out.push_back(item);
+            std::vector<HTREEITEM> kids;
+            for (HTREEITEM c = TreeView_GetChild(tv, item); c;
+                 c = TreeView_GetNextItem(tv, c, TVGN_NEXT))
+                kids.push_back(c);
+            for (auto it = kids.rbegin(); it != kids.rend(); ++it)
+                stack.push_back(*it);
+        }
+    }
+
     inline std::wstring TreeNodePath(const std::vector<TreeNode>& roots, int index) {
         if (index < 0) return std::wstring();
         // Iterative pre-order DFS (node, then children, then next
@@ -8004,6 +8049,11 @@ struct Slider : Widget {
     // pass idempotent (re-issuing TBM_SETTICFREQ on every layout repaints
     // the track for no reason).
     int  appliedTickFreq_ = -1;
+    // The range can be cached just like tickFreq: TBM_GETRANGEMIN/MAX
+    // are cross-thread message round-trips, and model fields are the
+    // authoritative pushed values. A recreated/reparented control is
+    // initialized in OnCreate, which resets the cache.
+    int  appliedMin_ = -1, appliedMax_ = -1;
     // Trackbar behavior styles
     bool noThumb = false;         // TBS_NOTHUMB — render as bare track, no draggable thumb
     bool selectionRange = false;  // TBS_ENABLESELRANGE — show a selection bar, see SetSel()
@@ -18415,12 +18465,27 @@ struct GridSizer {
             sum += out[i];
         }
         // Last-resort clamp: content/fill tracks that could not shrink
-        // above can still sum past the box (there is no
-        // LVM_GETSUBITEMCOUNT-style query to see extra content), so scale
-        // proportionally rather than paint outside the given rect.
+        // above can still sum past the box, so scale proportionally
+        // rather than paint outside the given rect. Fixed tracks are
+        // EXEMPT: the Fixed pass above already scaled them to fit when
+        // they alone over-subscribed, so scaling them again here would
+        // shrink a declared 100-DIP track because OTHER tracks overflowed
+        // (a Fixed 50 next to an 80-wide Auto in a 200 box came out 36).
+        // Non-fixed tracks absorb the excess instead; if they cannot,
+        // the grid overflows its box — preferable to silently breaking
+        // an explicit Fixed declaration.
         if (sum > avail && sum > 0) {
-            const double k = avail / sum;
-            for (int i = 0; i < n; ++i) out[i] *= k;
+            double fixedSum = 0, flexSum = 0;
+            for (int i = 0; i < n; ++i) {
+                if (tracks[i].unit == GridUnit::Fixed) fixedSum += out[i];
+                else flexSum += out[i];
+            }
+            if (flexSum > 0 && fixedSum < sum) {
+                const double flexBudget = std::max(0.0, avail - fixedSum);
+                const double k = flexBudget / flexSum;
+                for (int i = 0; i < n; ++i)
+                    if (tracks[i].unit != GridUnit::Fixed) out[i] *= k;
+            }
         }
     }
 
@@ -18461,10 +18526,16 @@ struct GridSizer {
                 rowContent[r] = std::max(rowContent[r], rowMin[r][c]);
 
         // Columns: Auto tracks are both content-sized AND star tracks
-        // (they grow past their content); their content minimum is NOT
-        // subtracted from the free space the Percent/Star tracks divide.
+        // (they grow past their content). Their content minimum IS
+        // subtracted from the free space the Percent/Star tracks divide
+        // (subtractBase=true, like rows): the old `false` left the base
+        // in `remaining`, and the star pass then ADDED a share on top of
+        // the base already seeded into out[i] — double-counting content
+        // (an 80-DIP Auto column in a 200-DIP box came out 164 DIPs and
+        // squeezed the Fixed neighbour to 36). With the base reserved,
+        // the star share is grown-from-free-space only.
         ResolveAxis(columns, colContent, availW,
-                    /*subtractBase=*/false, /*starIncludesAuto=*/true,
+                    /*subtractBase=*/true, /*starIncludesAuto=*/true,
                     out.colW);
         // Rows: only Fill is a star track; Auto rows keep exactly their
         // content height, and Auto+Fill content baselines are reserved
@@ -19199,6 +19270,18 @@ inline void VStack::OnArrange(Rect final) {
     //   * fixedHeight == 0 — merely measured to a preferred size; no promise
     //                        was made, so its floor is 0 and it can absorb
     //                        the entire shortfall.
+    //
+    // The minH_ qualification matters in practice, though. A lone
+    // flexible child (an HStack of buttons, say) was the ONLY member of
+    // the flexible pool, so a modest overflow consumed its entire
+    // height and its buttons were arranged into a 1-pixel-high box —
+    // their text clipped away even though the fixed siblings could have
+    // absorbed the same shortfall by giving up a few DIPs each. So the
+    // flexible pass now stops at each child's declared minH_ first; the
+    // fixed children and the gap budget take the remainder, and only a
+    // still-overflowing stack squeezes flexible children below their
+    // minimum as the final guard. minH_ == 0 children (spacers, plain
+    // stacks) keep the old "may go to 0" behaviour in the first pass.
     std::vector<double> heights;
     heights.reserve(children.size());
     for (size_t i = 0; i < children.size(); ++i) {
@@ -19219,28 +19302,64 @@ inline void VStack::OnArrange(Rect final) {
         //   3. the gap budget itself — final guard so we never push a child
         //      past the bottom edge no matter what the children ask for
         if (used > remaining && remaining > 0) {
-            auto shrink = [&](bool fixed) {
+            auto shrinkFixed = [&]() {
                 double pool = 0;
-                for (size_t i = 0; i < children.size(); ++i) {
-                    if (!children[i]->visible) continue;
-                    if ((children[i]->fixedHeight > 0) == fixed) pool += heights[i];
-                }
+                for (size_t i = 0; i < children.size(); ++i)
+                    if (children[i]->visible && children[i]->fixedHeight > 0) pool += heights[i];
                 if (pool <= 0) return;
-                double take = std::min(used - remaining, pool);
-                double k = take / pool;
+                const double take = std::min(used - remaining, pool);
+                const double k = take / pool;
                 for (size_t i = 0; i < children.size(); ++i) {
-                    if (!children[i]->visible) continue;
-                    if ((children[i]->fixedHeight > 0) == fixed) heights[i] -= heights[i] * k;
+                    if (!children[i]->visible || children[i]->fixedHeight <= 0) continue;
+                    heights[i] -= heights[i] * k;
                 }
                 used -= take;
             };
-            shrink(/*fixed=*/false);
-            if (used > remaining) shrink(/*fixed=*/true);
+            auto shrinkFlexibleToZero = [&]() {
+                double pool = 0;
+                for (size_t i = 0; i < children.size(); ++i)
+                    if (children[i]->visible && children[i]->fixedHeight <= 0) pool += heights[i];
+                if (pool <= 0) return;
+                const double take = std::min(used - remaining, pool);
+                const double k = take / pool;
+                for (size_t i = 0; i < children.size(); ++i) {
+                    if (!children[i]->visible || children[i]->fixedHeight > 0) continue;
+                    heights[i] -= heights[i] * k;
+                }
+                used -= take;
+            };
+            // Pass 1: flexible children down to their declared minima,
+            // so one flexible row cannot absorb a whole overflow.
+            {
+                const double shortfall = used - remaining;
+                double room = 0;
+                for (size_t i = 0; i < children.size(); ++i) {
+                    if (!children[i]->visible || children[i]->fixedHeight > 0) continue;
+                    const double fl = std::min(heights[i], std::max(0.0, children[i]->minH_));
+                    room += heights[i] - fl;
+                }
+                if (room > 0) {
+                    const double take = std::min(shortfall, room);
+                    const double k = take / room;
+                    for (size_t i = 0; i < children.size(); ++i) {
+                        if (!children[i]->visible || children[i]->fixedHeight > 0) continue;
+                        const double fl = std::min(heights[i], std::max(0.0, children[i]->minH_));
+                        heights[i] -= (heights[i] - fl) * k;
+                    }
+                    used -= take;
+                }
+            }
+            // Pass 2: fixed children give up a proportional share.
+            if (used > remaining) shrinkFixed();
+            // Pass 3: trim the gap budget.
             if (used > remaining && gaps > 0) {
                 double trim = std::min(used - remaining, gaps);
                 gaps -= trim;
                 used -= trim;
             }
+            // Final guard: flexible children may still go below their
+            // minimum rather than paint outside the parent.
+            if (used > remaining) shrinkFlexibleToZero();
         }
 
     double usedAfter = 0;
@@ -19602,11 +19721,11 @@ inline Size HStack::OnMeasure(Size available) {
     } else {
         totalW += maxRowW;
     }
-    prefW_ = totalW; prefH_ = totalH; minW_ = 0; minH_ = 0;
+    prefW_ = totalW; prefH_ = totalH; minW_ = 0; minH_ = prefH_;
     // Honour a caller-pinned size in wrap mode as well, and stop clobbering
     // a caller-set growX_ (see the no-wrap branch above).
-    if (fixedHeightDip() > 0) prefH_ = fixedHeightDip();
-    if (fixedWidthDip() > 0) { prefW_ = fixedWidthDip(); defaultGrowX = 0; }
+    if (fixedHeightDip() > 0) { prefH_ = fixedHeightDip(); minH_ = prefH_; }
+    if (fixedWidthDip() > 0) { prefW_ = fixedWidthDip(); minW_ = prefW_; defaultGrowX = 0; }
     applyDefaultGrow(defaultGrowX, 0);
     return { prefW_, prefH_ };
 }
@@ -19635,14 +19754,17 @@ inline void HStack::OnArrange(Rect final) {
         for (auto& c : children) if (c->visible) ++nVisible;
         double gaps = detail::GapBudget::Make(nVisible, spacing).total;
 
-        // Three-pass overflow shrink — same shape as VStack, mirrored so
-        // the failure mode ("row overflows client area, offscreen buttons
-        // are still hit-testable") doesn't recur on the horizontal axis.
-        //   1. flexible children (no fixedWidth) may go to 0
-        //   2. fixedWidth children are squeezed proportionally if that is
-        //      still not enough — staying in-bounds is a stronger promise
-        //      than honouring a caller hint
-        //   3. trim the gap budget itself as a final guard
+        // Overflow shrink — same shape as VStack, mirrored so the failure
+        // mode ("row overflows client area, offscreen buttons are still
+        // hit-testable") doesn't recur on the horizontal axis. It honours
+        // declared minima first (the VStack lesson from sample 03: a lone
+        // flexible child used to absorb the whole overflow and be squeezed
+        // to ~1px while fixed siblings kept their full size):
+        //   1. flexible children (no fixedWidth) down to their minW_
+        //   2. fixedWidth children squeezed proportionally
+        //   3. trim the gap budget itself
+        //   4. final guard: flexible children below minW_ rather than
+        //      painting outside the row
         std::vector<double> widths;
         widths.reserve(children.size());
         for (size_t i = 0; i < children.size(); ++i) {
@@ -19654,28 +19776,43 @@ inline void HStack::OnArrange(Rect final) {
         for (double w : widths) used += w;
 
         if (used > availW && availW > 0) {
-            auto shrink = [&](bool fixed) {
+            auto shrinkPool = [&](auto&& pred, auto&& floorOf) {
                 double pool = 0;
                 for (size_t i = 0; i < children.size(); ++i) {
-                    if (!children[i]->visible) continue;
-                    if ((children[i]->fixedWidth > 0) == fixed) pool += widths[i];
+                    if (!children[i]->visible || !pred(i)) continue;
+                    pool += std::max(0.0, widths[i] - floorOf(i));
                 }
                 if (pool <= 0) return;
-                double take = std::min(used - availW, pool);
-                double k = take / pool;
+                const double take = std::min(used - availW, pool);
+                const double k = take / pool;
                 for (size_t i = 0; i < children.size(); ++i) {
-                    if (!children[i]->visible) continue;
-                    if ((children[i]->fixedWidth > 0) == fixed) widths[i] -= widths[i] * k;
+                    if (!children[i]->visible || !pred(i)) continue;
+                    widths[i] -= std::max(0.0, widths[i] - floorOf(i)) * k;
                 }
                 used -= take;
             };
-            shrink(/*fixed=*/false);
-            if (used > availW) shrink(/*fixed=*/true);
+            // Pass 1: flexible children down to minW_ first.
+            shrinkPool([](size_t) { return true; },
+                       [&](size_t i) {
+                           Widget& c = *children[i];
+                           return c.fixedWidth > 0
+                               ? widths[i] // fixed: no room in this pass
+                               : std::min(widths[i], std::max(0.0, c.minW_));
+                       });
+            // Pass 2: fixedWidth children proportionally.
+            if (used > availW)
+                shrinkPool([&](size_t i) { return children[i]->fixedWidth > 0; },
+                           [](size_t) { return 0.0; });
+            // Pass 3: trim the gap budget itself.
             if (used > availW && gaps > 0) {
                 double trim = std::min(used - availW, gaps);
                 gaps -= trim;
                 used -= trim;
             }
+            // Final guard: flexible children may go below minW_.
+            if (used > availW)
+                shrinkPool([&](size_t i) { return children[i]->fixedWidth <= 0; },
+                           [](size_t) { return 0.0; });
         }
         // The overflow pass may have trimmed the gap budget; advance by the
         // trimmed per-child share so the trailing children stay inside the
@@ -20033,7 +20170,13 @@ inline Size GroupBox_::OnMeasure(Size available) {
         prefW_ = body->prefW_ + 2 * detail::kGroupBoxSideInset;
         prefH_ = body->prefH_ + detail::kGroupBoxChrome;
         minW_ = prefW_;
-        minH_ = 0;
+        // The frame + caption strip are non-negotiable chrome: a parent
+        // stack must never squeeze a GroupBox below them (caption clipped
+        // in half) — and with a body, below its full measured height.
+        // minH_=0 here was the same defect family as sample 03: the
+        // GroupBox reported no floor, so an overflowing VStack could
+        // crush it to nothing while declaring prefH_ correctly.
+        minH_ = std::max(detail::kGroupBoxChrome, prefH_);
     } else { prefW_ = prefH_ = 0; }
     applyDefaultGrow(1, 0);
 
@@ -20726,9 +20869,11 @@ inline void ScrollView_::OnSync() {
             // Size the batch exactly. Asking for more slots than the count
             // is fine; asking for fewer makes DeferWindowPos return NULL
             // once the batch fills up.
-            int nWidgets = 0;
-            detail::Walk(body.get(), [&](Widget&) { ++nWidgets; });
-            HDWP hdwp = BeginDeferWindowPos(nWidgets + 8);
+            // Collect created children once: `Walk` twice would traverse
+            // the same subtree a second time on every sync.
+            int cap = 8;
+            detail::Walk(body.get(), [&](Widget& cw) { if (cw.hwnd) ++cap; });
+            HDWP hdwp = BeginDeferWindowPos(cap);
             if (hdwp) {
                 detail::Walk(body.get(), [&](Widget& cw) {
                     if (!cw.hwnd) return;
@@ -22205,8 +22350,9 @@ inline void Checkbox::OnSync() {
     // for every checkbox (see `detail::RepaintIfChanged`).
     detail::RepaintIfChanged(hwnd, painted);
     // Read the hwnd state into checkState (so tristate values
-    // round-trip correctly across OnSync).
-    cur = ::SendMessageW(hwnd, BM_GETCHECK, 0, 0);
+    // round-trip correctly across OnSync). Reuse the value read at the
+    // start unless BM_SETCHECK was issued above.
+    if (curState != want) cur = ::SendMessageW(hwnd, BM_GETCHECK, 0, 0);
     int newState = (cur == BST_CHECKED) ? 1
                  : (cur == BST_INDETERMINATE) ? 2
                  : 0;
@@ -23463,7 +23609,10 @@ inline void ListView_::ApplyColumnLayout(double availableWidth) {
             if (columns[i].weight > 0) { idx = i; break; }
         }
         if (idx >= 0) {
-            const int basePx = detail::DipToPx(MeasureColumn(columns[idx], idx));
+            // widths[idx] already holds the measured base width from
+            // pass 1; re-measuring a large auto-size column here walked
+            // every row a second time.
+            const int basePx = detail::DipToPx(widths[idx]);
             px[idx] = std::max(std::max(1, basePx), px[idx] + diff);
         }
     }
@@ -23973,24 +24122,25 @@ inline void RebuildTreeViewIndex(TreeView& tv) {
     tv.nodeHandles.clear();
     tv.handleIndex.clear();
     if (!tv.hwnd) return;
-    // 1) collect handle list in DFS (iterative, explicit stack)
+    // Reuse scratch capacity: full rebuilds only happen on creation and on
+    // a wholesale `roots` replacement, but those paths may carry thousands
+    // of nodes and should not allocate a fresh vector per stack level.
     std::vector<HTREEITEM> hdfs;
-    {
-        std::vector<HTREEITEM> stack;
-        for (HTREEITEM r = TreeView_GetNextItem(tv.hwnd, TVI_ROOT, TVGN_ROOT);
-             r; r = TreeView_GetNextItem(tv.hwnd, r, TVGN_NEXT))
-            stack.push_back(r);
-        std::reverse(stack.begin(), stack.end());
-        while (!stack.empty()) {
-            HTREEITEM item = stack.back(); stack.pop_back();
-            hdfs.push_back(item);
-            std::vector<HTREEITEM> kids;
-            for (HTREEITEM c = TreeView_GetChild(tv.hwnd, item); c;
-                 c = TreeView_GetNextItem(tv.hwnd, c, TVGN_NEXT))
-                kids.push_back(c);
-            for (auto it = kids.rbegin(); it != kids.rend(); ++it)
-                stack.push_back(*it);
-        }
+    std::vector<HTREEITEM> stack;
+    std::vector<HTREEITEM> kids;
+    for (HTREEITEM r = TreeView_GetNextItem(tv.hwnd, TVI_ROOT, TVGN_ROOT);
+         r; r = TreeView_GetNextItem(tv.hwnd, r, TVGN_NEXT))
+        stack.push_back(r);
+    std::reverse(stack.begin(), stack.end());
+    while (!stack.empty()) {
+        HTREEITEM item = stack.back(); stack.pop_back();
+        hdfs.push_back(item);
+        kids.clear();
+        for (HTREEITEM c = TreeView_GetChild(tv.hwnd, item); c;
+             c = TreeView_GetNextItem(tv.hwnd, c, TVGN_NEXT))
+            kids.push_back(c);
+        for (auto it = kids.rbegin(); it != kids.rend(); ++it)
+            stack.push_back(*it);
     }
     // 2) collect model DFS count (detail::CountTreeNodes)
     size_t modelCount = (size_t)detail::CountTreeNodes(tv.roots);
@@ -24002,6 +24152,40 @@ inline void RebuildTreeViewIndex(TreeView& tv) {
         tv.handleIndex[hdfs[i]] = i;
     }
 }
+}
+// Keep the handle/model index in sync after an incremental native
+// edit. Insert shifts the old indices at and after `at`; erase shifts
+// the ones after the removed range back.
+inline void TreeIndexInsert(TreeView& tv, size_t at,
+                            const std::vector<HTREEITEM>& inserted) {
+    if (inserted.empty()) return;
+    std::vector<std::pair<size_t, HTREEITEM>> shifted;
+    shifted.reserve(tv.nodeHandles.size() - std::min(at, tv.nodeHandles.size()));
+    for (size_t i = at; i < tv.nodeHandles.size(); ++i)
+        shifted.emplace_back(i, tv.nodeHandles[i]);
+    for (auto& e : shifted) {
+        auto it = tv.handleIndex.find(e.second);
+        if (it != tv.handleIndex.end()) it->second += inserted.size();
+    }
+    tv.nodeHandles.insert(tv.nodeHandles.begin() + (std::ptrdiff_t)at,
+                          inserted.begin(), inserted.end());
+    for (size_t i = 0; i < inserted.size(); ++i)
+        tv.handleIndex[inserted[i]] = at + i;
+}
+inline void TreeIndexErase(TreeView& tv, size_t at, size_t count) {
+    if (count == 0) return;
+    const size_t end = std::min(at + count, tv.nodeHandles.size());
+    for (size_t i = at; i < end; ++i) tv.handleIndex.erase(tv.nodeHandles[i]);
+    std::vector<std::pair<size_t, HTREEITEM>> shifted;
+    shifted.reserve(tv.nodeHandles.size() - end);
+    for (size_t i = end; i < tv.nodeHandles.size(); ++i)
+        shifted.emplace_back(i, tv.nodeHandles[i]);
+    for (auto& e : shifted) {
+        auto it = tv.handleIndex.find(e.second);
+        if (it != tv.handleIndex.end()) it->second -= count;
+    }
+    tv.nodeHandles.erase(tv.nodeHandles.begin() + (std::ptrdiff_t)at,
+                         tv.nodeHandles.begin() + (std::ptrdiff_t)end);
 }
 inline void TreeView_::OnCreate(HWND parent, HINSTANCE hi) {
     DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | TVS_HASBUTTONS | TVS_HASLINES |
@@ -24160,44 +24344,41 @@ inline void TreeView_::OnSync() {
     // is already reflected in the model by the notification handler, and
     // the native state agrees with it, so nothing is pushed.
     if (checkboxes) {
-        for (size_t idx = 0; idx < nodeHandles.size(); ++idx) {
-            const TreeNode* n = detail::TreeNodeAt(roots, (int)idx);
-            if (!n) continue;
+        // Walk the model once in DFS order instead of calling TreeNodeAt
+        // per handle (which restarted the DFS and allocated a stack every
+        // iteration). `nodeHandles` is kept in exactly this order.
+        size_t idx = 0;
+        std::vector<const TreeNode*> stack;
+        for (auto it = roots.rbegin(); it != roots.rend(); ++it) stack.push_back(&*it);
+        while (!stack.empty() && idx < nodeHandles.size()) {
+            const TreeNode* n = stack.back(); stack.pop_back();
+            for (auto it = n->children.rbegin(); it != n->children.rend(); ++it)
+                stack.push_back(&*it);
             const UINT state = (UINT)::SendMessageW(hwnd, TVM_GETITEMSTATE,
                 (WPARAM)nodeHandles[idx], TVIS_STATEIMAGEMASK);
-            if (detail::TreeItemChecked(state) == n->checked) continue;
-            TVITEMW it{};
-            it.mask = TVIF_STATE;
-            it.hItem = nodeHandles[idx];
-            it.state = INDEXTOSTATEIMAGEMASK(n->checked
-                ? detail::kTreeStateImageChecked
-                : detail::kTreeStateImageUnchecked);
-            it.stateMask = TVIS_STATEIMAGEMASK;
-            ::SendMessageW(hwnd, TVM_SETITEM, 0, (LPARAM)&it);
+            if (detail::TreeItemChecked(state) != n->checked) {
+                TVITEMW it{};
+                it.mask = TVIF_STATE;
+                it.hItem = nodeHandles[idx];
+                it.state = INDEXTOSTATEIMAGEMASK(n->checked
+                    ? detail::kTreeStateImageChecked
+                    : detail::kTreeStateImageUnchecked);
+                it.stateMask = TVIS_STATEIMAGEMASK;
+                ::SendMessageW(hwnd, TVM_SETITEM, 0, (LPARAM)&it);
+            }
+            ++idx;
         }
     }
 }
 inline HTREEITEM TreeView_::AddNode(const TreeNode& n, HTREEITEM parent, int* parentRootIdx) {
     // The index is rebuilt here so RemoveNode (model-side) can find the
     // right TreeNode.
-    if (parent == TVI_ROOT) {
-        roots.push_back(n);
-        if (parentRootIdx) *parentRootIdx = (int)roots.size() - 1;
-    } else {
-        // Non-root insertion: find the parent's slot in `roots` and
-        // add the new node to that parent's children list so the model
-        // matches the hwnd tree. We resolve `parent` via handleIndex
-        // back to a nodeHandles index, then walk roots DFS to find the
-        // matching TreeNode, and append to its children.
+    size_t at = nodeHandles.size();
+    TreeNode* parentNode = nullptr;
+    if (parent != TVI_ROOT) {
         auto it = handleIndex.find(parent);
-        if (it == handleIndex.end()) {
-            // Parent unknown — can't keep model in sync. Caller should
-            // either pass parent=TVI_ROOT or build the chain via
-            // construction-time `roots`.
-            return nullptr;
-        }
-        size_t targetIdx = it->second;
-        // Walk roots in DFS to find the targetIdx-th TreeNode.
+        if (it == handleIndex.end()) return nullptr;
+        const size_t targetIdx = it->second;
         size_t cur = 0;
         std::function<TreeNode*(std::vector<TreeNode>&)> find =
             [&](std::vector<TreeNode>& v) -> TreeNode* {
@@ -24209,12 +24390,40 @@ inline HTREEITEM TreeView_::AddNode(const TreeNode& n, HTREEITEM parent, int* pa
             }
             return nullptr;
         };
-        TreeNode* parentNode = find(roots);
-        if (parentNode) parentNode->children.push_back(n);
+        parentNode = find(roots);
+        if (!parentNode) return nullptr;
+        parentNode->children.push_back(n);
+    } else {
+        roots.push_back(n);
+        if (parentRootIdx) *parentRootIdx = (int)roots.size() - 1;
     }
     if (!hwnd) return nullptr;
     HTREEITEM h = detail::AddTreeNodeAndReturn(hwnd, parent, n);
-    detail::RebuildTreeViewIndex(*this);  // re-zip after insertion
+    if (!h) return nullptr;
+    // Re-zip only the inserted subtree. The model and native item were
+    // updated together, so a full DFS rebuild here would only repeat work
+    // and discard nothing useful.
+    if (parent != TVI_ROOT) {
+        auto pit = handleIndex.find(parent);
+        if (pit == handleIndex.end()) {
+            // Defensive: the parent was validated above. If the native
+            // insert still changed the table out from under us, fall back
+            // to a full rebuild rather than leaving a stale index.
+            detail::RebuildTreeViewIndex(*this);
+            rootsPushed_ = roots;
+            return h;
+        }
+        // The parent's subtree starts immediately after the parent. Its
+        // OLD size is (new model size - 1), because the new node has just
+        // been appended to parentNode->children.
+        const size_t oldSubtree =
+            parentNode ? (size_t)detail::CountTreeNodes(parentNode->children) - 1 : 0;
+        at = pit->second + 1 + oldSubtree;
+    }
+    std::vector<HTREEITEM> inserted;
+    std::vector<HTREEITEM> stack;
+    detail::CollectTreeNodeHandles(hwnd, h, inserted, stack);
+    TreeIndexInsert(*this, at, inserted);
     // The model and the native tree were updated together, so the
     // snapshot has to follow — otherwise the next sync would see a
     // "change" and rebuild the whole tree, throwing away the expansion
@@ -24224,13 +24433,16 @@ inline HTREEITEM TreeView_::AddNode(const TreeNode& n, HTREEITEM parent, int* pa
 }
 inline void TreeView_::RemoveNode(HTREEITEM h) {
     if (!hwnd || !h) return;
-    // Locate the corresponding TreeNode via handleIndex,
-    // remove it from the model, then delete the hwnd item. After
-    // deletion the index needs a rebuild so callers don't hold stale
-    // HTREEITEMs into a tree that's been shrunk.
     auto it = handleIndex.find(h);
+    if (it == handleIndex.end()) return;  // unknown handle: foreign edit
+    size_t targetIdx = 0;
+    size_t removedCount = 0;
     if (it != handleIndex.end()) {
-        const size_t targetIdx = it->second;
+            targetIdx = it->second;
+            const TreeNode* node = detail::TreeNodeAt(roots, (int)targetIdx);
+            // The native delete removes the whole subtree, so the model
+            // and the index must remove the same contiguous DFS range.
+            if (node) removedCount = (size_t)detail::CountTreeNodes({ *node });
         // Find the VECTOR that holds the node at DFS index `targetIdx`,
         // and the node's position in it, so the node can be erased from
         // exactly that vector.
@@ -24289,12 +24501,10 @@ inline void TreeView_::RemoveNode(HTREEITEM h) {
         TreeView_DeleteItem(hwnd, h);
         suppressSelectNotify = wasSuppressed;
     }
-    // Drop our handle from the index BEFORE rebuilding, so the
-    // rebuild doesn't list this dead HTREEITEM.
-    handleIndex.erase(h);
-    auto hit = std::find(nodeHandles.begin(), nodeHandles.end(), h);
-    if (hit != nodeHandles.end()) nodeHandles.erase(hit);
-    detail::RebuildTreeViewIndex(*this);
+    if (removedCount > 0 && targetIdx < nodeHandles.size())
+        TreeIndexErase(*this, targetIdx, removedCount);
+    else
+        detail::RebuildTreeViewIndex(*this);
     // The model and the native tree were updated together, so the
     // snapshot has to follow — otherwise the next sync would see a
     // "change" and rebuild the whole tree for nothing.
@@ -25457,6 +25667,8 @@ inline void Slider::OnCreate(HWND parent, HINSTANCE hi) {
     if (!ticksTop && !ticksBottom && ticks) style |= TBS_AUTOTICKS;
     hwnd = CreateWindowDip(0, TRACKBAR_CLASS, nullptr, style, bounds_, parent, hi);
     detail::PushTrackbarRange(hwnd, minValue, maxValue);
+    appliedMin_ = minValue;
+    appliedMax_ = maxValue;
     ::SendMessageW(hwnd, TBM_SETPOS, TRUE, value);
     if (tickFreq > 0) ::SendMessageW(hwnd, TBM_SETTICFREQ, tickFreq, 0);
 }
@@ -25478,8 +25690,8 @@ inline void Slider::OnSync() {
     // The range is only re-sent when it actually changed. Sending it on
     // every layout pass would move the thumb and repaint the track for
     // no reason — visible as a flicker during a window resize.
-    const int curMin = (int)::SendMessageW(hwnd, TBM_GETRANGEMIN, 0, 0);
-    const int curMax = (int)::SendMessageW(hwnd, TBM_GETRANGEMAX, 0, 0);
+    const int curMin = appliedMin_;
+    const int curMax = appliedMax_;
     if (curMin != minValue || curMax != maxValue) {
         // A new range can strand the model's value: `value` is a public
         // field, so it may still hold a position that the new range does
@@ -25494,6 +25706,8 @@ inline void Slider::OnSync() {
         //
         value = detail::ClampToRange(value, minValue, maxValue);
         detail::PushTrackbarRange(hwnd, minValue, maxValue);
+        appliedMin_ = minValue;
+        appliedMax_ = maxValue;
         // The clamp may have moved the value — tell the model.
         //
         // The bound model OWNS the value, so a range change that moved the
@@ -26822,14 +27036,18 @@ inline void Toolbar_::OnSync() {
     //
     // The comparison walks the model and the stored signature side by
     // side, so an unchanged toolbar costs no allocation at all.
+    bool rebuilt = false;
     if (!MatchesSignature(buttonsPushed_)) {
         RebuildButtons();
         buttonsPushed_ = Signature();
+        rebuilt = true;
     }
     // TB_AUTOSIZE re-lays-out the toolbar's buttons to fit the new
     // bounds. Without this, after a window resize the toolbar keeps
     // its old button-row size and leaves a blank row or clips.
-    ::SendMessageW(hwnd, TB_AUTOSIZE, 0, 0);
+    // It is a no-op on an unchanged rect, so skip the cross-thread
+    // message when SyncPosAndEnable() reports no size change.
+    if (sizeChanged_ || rebuilt) ::SendMessageW(hwnd, TB_AUTOSIZE, 0, 0);
 }
 inline void Toolbar_::InsertButton(int i, const ToolbarButton& b) {
     if (i < 0) i = 0;
@@ -26929,8 +27147,9 @@ inline void Statusbar_::SyncParts() {
         Observable<std::wstring>* obs = parts[i].bindText;
         if (!obs) continue;
         if (!obs->alive()) continue;
-        if (parts[i].text == obs->get()) continue;
-        parts[i].text = obs->get();
+        const std::wstring value = obs->get();
+        if (parts[i].text == value) continue;
+        parts[i].text = value;
     }
     // An EMPTY model is a real state, not "nothing to do": the caller
     // cleared `parts` to say "this bar has no parts any more", and the
